@@ -18,6 +18,10 @@ from .operations import (
 	remove_duplicate_polygons, orient_polygons_consistently,
 )
 from .spatial import ClosestPointResult, MeshSpatialIndex, RaycastResult
+from .ray_intersection import (
+	CLASSIFICATION_TOLERANCE, HIT_EDGE, HIT_VERTEX, MeshRayIntersections,
+	cast_mesh_rays, intersect_mesh_rays,
+)
 from .intersection import (
 	IntersectionContour, IntersectionGraph, PlaneIntersectionResult,
 	contours_to_annotation_paths, intersect_mesh_plane,
@@ -81,6 +85,8 @@ __all__ = [
 	"analyze_topology", "remove_degenerate_polygons", "remove_unused_vertices",
 	"BarrierIncidence", "EdgeBarrierSegmentation", "segment_mesh_by_edge_barriers",
 	"ClosestPointResult", "MeshSpatialIndex", "RaycastResult",
+	"MeshRayIntersections", "cast_mesh_rays", "intersect_mesh_rays",
+	"HIT_EDGE", "HIT_VERTEX", "CLASSIFICATION_TOLERANCE",
 	"IntersectionContour", "IntersectionGraph", "PlaneIntersectionResult",
 	"intersect_mesh_plane", "contours_to_annotation_paths",
 	"MeshTriangleContact", "MeshIntersectionSegment", "MeshIntersectionStatistics",

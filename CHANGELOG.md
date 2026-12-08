@@ -2,6 +2,12 @@
 
 Public version numbering continues from the original 1.0.0 baseline.
 
+## [1.53.0] - Improve scene interaction, rendering and geometric picking
+
+- Add sibling reordering and improve the integrated Python console and its layout.
+- Introduce context-aware mesh rendering and explicit view projection, ray and picking APIs.
+- Add direct and prepared mesh ray intersections, mesh and point-cloud picking, and point-cloud properties.
+
 ## [1.40.0] - Add mesh segmentation and mesh-to-mesh cutting
 
 - Introduce edge-barrier segmentation and mesh-to-mesh cutting with local face subdivision.

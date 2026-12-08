@@ -7,6 +7,7 @@ Created on Thu Nov 23 20:04:44 2023
 from PyQt5.QtCore import *
 from PyQt5.QtWidgets import *
 from PyQt5.QtGui import *
+from PyQt5 import sip
 
 from OpenGL.GL import *
 from OpenGL.GLU import *
@@ -19,6 +20,13 @@ from enum import Enum
 import weakref
 
 from .. import AP, Transform
+from ..view_transform import (
+	ViewTransformSnapshot,
+	look_at_matrix,
+	millimeters_to_display_scale,
+	orthographic_projection_matrix,
+	perspective_frustum_matrix,
+)
 
 class Camera:
 	positionChanged = pyqtSignal(list)
@@ -81,6 +89,7 @@ class GLViewer(QOpenGLWidget):
 		self._mouse_gesture_button = None
 		self._mouse_gesture_destroyed_callback = None
 		self._mouse_gesture_object_id = None
+		self._mesh_context_cleanup_ids = set()
 		
 		self.m_drawAxes = True
 
@@ -114,6 +123,7 @@ class GLViewer(QOpenGLWidget):
 
 		# _fAspect potrzebny przez recalcView(); właściwa wartość ustawiana w resizeGL
 		self._fAspect = 1.0
+		self._render_viewport = None
 
 		self._projection = GLViewer.Projection.PERSPECTIVE
 
@@ -138,6 +148,43 @@ class GLViewer(QOpenGLWidget):
 		"""Współczynnik skali µm → jednostka viewera (do wbudowania w MVP)."""
 		return 1.0 / self._UNIT_SCALES.get(self.display_unit, 1_000.0)
 
+	def view_transform_snapshot(self) -> ViewTransformSnapshot:
+		"""Return detached matrices for the ordinary mono scene view.
+
+		The snapshot covers the camera, viewer transform and millimeter display
+		scale used by ``renderScene``. It does not describe axes, WBOIT's
+		composite pass, stereo or the commented multi-view render paths. Sizes
+		separate Qt logical screen coordinates from framebuffer pixels.
+		"""
+		if self._projection == GLViewer.Projection.ORTHOGONAL:
+			projection_mode = "orthographic"
+			projection_function = orthographic_projection_matrix
+		elif self._projection == GLViewer.Projection.PERSPECTIVE:
+			projection_mode = "perspective"
+			projection_function = perspective_frustum_matrix
+		else:
+			raise ValueError(f"unsupported viewer projection: {self._projection!r}")
+		projection = projection_function(
+			self._left, self._right, self._bottom, self._top, self._near, self._far)
+		view = look_at_matrix(self._camera.pos, self._camera.dir, self._camera.up)
+		logical_size = (self.width(), self.height())
+		dpr = float(self.devicePixelRatioF())
+		estimated_framebuffer_size = tuple(int(round(value * dpr)) for value in logical_size)
+		framebuffer_size = (estimated_framebuffer_size if self._render_viewport is None
+		                    else self._render_viewport[2:])
+		return ViewTransformSnapshot(
+			projection=projection,
+			view=view,
+			viewer_transform=self.transform.toNumPy(),
+			display_scale=millimeters_to_display_scale(self.display_unit),
+			display_unit=self.display_unit,
+			projection_mode=projection_mode,
+			logical_size=logical_size,
+			framebuffer_size=framebuffer_size,
+			viewport=(0, 0, *framebuffer_size),
+			framebuffer_size_source=("dpr_estimate" if self._render_viewport is None else "resizeGL"),
+		)
+
 	# def resetGeometry(self):
 	# 	m_transform.translation() = CVector3d(0.0, 0.0, 0.0);
 	# 	m_transform.scale() = CPoint3d(1.0, 1.0, 1.0);
@@ -151,6 +198,7 @@ class GLViewer(QOpenGLWidget):
 	def initializeGL(self):
 		#QOpenGLWidget.initializeGL(self)
 		print("initializeGL")
+		self._register_mesh_context_cleanup()
 		
 		format = QSurfaceFormat()
 
@@ -180,6 +228,36 @@ class GLViewer(QOpenGLWidget):
 		glEnable(GL_NORMALIZE)
 
 		self.setMouseTracking(True)
+
+	def _register_mesh_context_cleanup(self):
+		"""Connect one viewer-owned cleanup callback for its native GL context."""
+		context = self.context()
+		context_id = int(sip.unwrapinstance(context))
+		if context_id in self._mesh_context_cleanup_ids:
+			return
+		self._mesh_context_cleanup_ids.add(context_id)
+		viewer_ref = weakref.ref(self)
+
+		def forget_context_records(native_id=context_id, viewer_ref=viewer_ref):
+			viewer = viewer_ref()
+			if viewer is not None:
+				viewer._forget_mesh_context_records(native_id)
+
+		try:
+			context.aboutToBeDestroyed.connect(forget_context_records)
+		except RuntimeError:
+			self._mesh_context_cleanup_ids.discard(context_id)
+
+	def _forget_mesh_context_records(self, context_id):
+		"""Clear Mesh VAO records when this viewer's native context is destroyed."""
+		self._mesh_context_cleanup_ids.discard(context_id)
+		workspace = getattr(self.mainWindow, 'workspace', None)
+		if workspace is None:
+			return
+		from ..mesh import Mesh
+		for obj in workspace._get_all_objects_recursive():
+			if isinstance(obj, Mesh):
+				obj._forget_context_resources(context_id)
 
 	def recalcView(self):
 		if (self._fAspect >= 1.0):
@@ -253,6 +331,7 @@ class GLViewer(QOpenGLWidget):
 		# sH=h;
 	
 		glViewport( 0, 0, w, h )
+		self._render_viewport = (0, 0, int(w), int(h))
 		glScissor( 0, 0, w, h )
 	
 		self._fAspect = float(w) / h

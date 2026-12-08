@@ -5,15 +5,18 @@ Created on Mon Nov 27 11:53:31 2023
 @author: pojdulos
 """
 from PyQt5.QtGui import *
+from PyQt5 import sip
 from OpenGL.GL import *
 import numpy as np
 import math
+from PyQt5.QtGui import QOpenGLContext
 
 from .pointCloud import PointCloud
 from .shaders import load_and_compile_shader
 
 def Face(a,b,c):
 	return np.array([a, b, c], dtype=np.uint)
+
 
 class Mesh(PointCloud):
 	class Material:
@@ -75,9 +78,18 @@ class Mesh(PointCloud):
 		self.vBuf = None
 		self.iBuf = None
 		self.cBuf = None
+
 		self.nBuf = None
 		self.tBuf = None
 		self._gpu_uploaded = False
+		# Buffer objects are shared by Qt contexts in one share group, while VAOs
+		# are context-local. Keep one VAO configuration per live context.
+		self._context_vaos = {}
+		self._mock_context_resources = {'vao': None, 'configured_revision': -1}
+		self._share_group = None
+		self._share_group_is_mock_context = False
+		self._gpu_data_revision = 0
+		self._edge_context_vaos = {}
 		self._gpu_attributes = set()
 		self._texture_uploaded = False
 		self._render_layout_key = None
@@ -89,6 +101,46 @@ class Mesh(PointCloud):
 		self.currentMaterial = ''
 		self._pending_texture_release = []
 
+	def pick(self, context):
+		"""Return the nearest exact surface hit for a finite picking context.
+
+		The query uses the direct NumPy MeshOps backend and the composed
+		object-to-world transform. The returned face ID is the source polygon ID;
+		metadata identifies the derived triangle and its barycentric boundary
+		classification. Degenerate triangles are skipped by MeshOps. Invalid,
+		non-finite, or singular object transforms raise ``ValueError``. This is
+		geometric object-level picking and does not test visibility or occlusion.
+		"""
+		from .picking import PickHit, PickingContext
+		from .meshops.ray_intersection import (
+			HIT_EDGE, HIT_VERTEX, cast_mesh_rays,
+		)
+
+		if not isinstance(context, PickingContext):
+			raise TypeError("context must be a PickingContext")
+		object_to_world = np.asarray(self.getGlobalTransformation(), dtype=np.float64)
+		result = cast_mesh_rays(
+			self, context.ray.origin, context.ray.direction,
+			t_min=context.ray.t_min, t_max=context.ray.t_max,
+			transform=object_to_world,
+		)
+		if not result.hit[0]:
+			return ()
+		triangle_id = int(result.triangle_ids[0])
+		source_polygon_id = int(result.source_polygon_ids[0])
+		flags = int(result.flags[0])
+		metadata = {
+			"triangle_id": triangle_id,
+			"source_polygon_id": source_polygon_id,
+			"barycentric": tuple(float(value) for value in result.barycentric[0]),
+			"hit_edge": bool(flags & int(HIT_EDGE)),
+			"hit_vertex": bool(flags & int(HIT_VERTEX)),
+		}
+		return (PickHit(
+			self, result.points[0], "face", element_id=source_polygon_id,
+			screen_distance=0.0, ray_parameter=float(result.t[0]),
+			metadata=metadata,
+		),)
 	@property
 	def m_faces(self):
 		"""Triangle connectivity; writable and aliased in traditional mode."""
@@ -150,6 +202,7 @@ class Mesh(PointCloud):
 				setattr(self, name, None)
 		if hasattr(self, '_gpu_uploaded'):
 			self._gpu_uploaded = False
+			self._gpu_data_revision += 1
 			self._gpu_attributes = set()
 			self._texture_uploaded = False
 			self._render_layout_key = None
@@ -157,6 +210,134 @@ class Mesh(PointCloud):
 			self._render_layout_refs = ()
 		self._edge_coordinate_key = None
 		self._edge_vertex_uploaded = False
+
+	def _current_context_resources(self):
+		"""Return context-local VAO state using Qt's actual share-group identity."""
+		context = QOpenGLContext.currentContext()
+		if context is None:
+			# Retain support for deterministic mocked GL tests without a Qt context.
+			self._mock_context_resources['vao'] = self.vao
+			return None, self._mock_context_resources, False
+		context_id = self._context_native_id(context)
+		if context_id not in self._context_vaos and self._context_vaos:
+			self._purge_destroyed_context_resources()
+		resources = self._context_vaos.get(context_id)
+		if resources is not None and self._context_was_destroyed(resources.get('_context')):
+			self._forget_context_resources(context_id)
+		share_group = context.shareGroup()
+		mock_context_group = share_group is None
+		if share_group is None:
+			# Minimal compatibility for mocked contexts used in headless tests.
+			share_group = context
+		if self._share_group is not None:
+			same_group = share_group is self._share_group
+			if not same_group:
+				try:
+					same_group = share_group == self._share_group
+				except RuntimeError:
+					same_group = False
+			if not same_group:
+				if self._share_group_is_mock_context:
+					# Test doubles expose no QOpenGLContextGroup. Their context
+					# object is still the only valid sharing comparison operand.
+					old_members = (self._share_group,)
+				else:
+					try:
+						old_members = self._share_group.shares()
+					except RuntimeError as error:
+						if (sip.isdeleted(self._share_group)
+								or 'has been deleted' in str(error)):
+							old_members = ()
+						else:
+							raise RuntimeError("Unable to inspect a live Mesh OpenGL share group")
+				if self._share_group_is_mock_context:
+					same_group = QOpenGLContext.areSharing(context, old_members[0])
+				else:
+					contexts = (member for member in old_members
+						if isinstance(member, QOpenGLContext) and not sip.isdeleted(member))
+					same_group = any(QOpenGLContext.areSharing(context, member)
+						for member in contexts)
+				if not same_group and old_members:
+					raise RuntimeError("Mesh GPU buffers cannot be used from a non-sharing OpenGL context")
+				if not same_group:
+					self._context_vaos.clear()
+					self._edge_context_vaos.clear()
+					self.vao = self._edge_vao = None
+					self._reset_share_group_resources()
+		self._share_group = share_group
+		self._share_group_is_mock_context = mock_context_group
+		resources = self._context_vaos.get(context_id)
+		if resources is None:
+			resources = {
+				'vao': None,
+				'configured_revision': -1,
+				'_context': context,
+			}
+			self._context_vaos[context_id] = resources
+		return context, resources, True
+
+	@staticmethod
+	def _context_native_id(context):
+		"""Return native Qt context identity, with object identity for test doubles."""
+		try:
+			return int(sip.unwrapinstance(context))
+		except (TypeError, RuntimeError):
+			return id(context)
+
+	def _purge_destroyed_context_resources(self):
+		"""Drop VAO records whose native Qt context has been destroyed."""
+		dead_context_ids = set()
+		for context_id, resources in self._context_vaos.items():
+			if self._context_was_destroyed(resources.get('_context')):
+				dead_context_ids.add(context_id)
+		for context_id in dead_context_ids:
+			self._context_vaos.pop(context_id, None)
+			self._edge_context_vaos.pop(context_id, None)
+
+	@staticmethod
+	def _context_was_destroyed(context):
+		"""Check Qt wrapper invalidation without inspecting test doubles."""
+		if not isinstance(context, QOpenGLContext):
+			return False
+		try:
+			return sip.isdeleted(context)
+		except RuntimeError:
+			return True
+
+	def _forget_context_resources(self, context_id):
+		"""Forget context-local VAOs when their owning viewer destroys its context."""
+		self._context_vaos.pop(context_id, None)
+		self._edge_context_vaos.pop(context_id, None)
+
+	def _reset_share_group_resources(self):
+		"""Forget handles destroyed with the final context in a share group."""
+		self.v_vbo = self.c_vbo = self.n_vbo = self.t_vbo = self.ebo = None
+		self._edge_vbo = self._edge_ebo = None
+		self.vao = self._edge_vao = None
+		self._gpu_uploaded = False
+		self._gpu_attributes = set()
+		self._edge_vertex_uploaded = False
+		self._edge_index_uploaded = False
+		self._texture_uploaded = False
+		self.shader_program = self.wboit_shader = self._edge_program = None
+		self.uniform_locs = self.wboit_uniform_locs = self._edge_uniforms = {}
+		self._shader_failed = False
+		self._pending_texture_release.clear()
+		for material in self.materials.values():
+			material.dTexture = None
+
+	def _surface_vao(self):
+		"""Return the surface VAO belonging to the current context."""
+		context = QOpenGLContext.currentContext()
+		if context is None:
+			return self.vao
+		context_id = self._context_native_id(context)
+		resources = self._context_vaos.get(context_id)
+		if resources is not None:
+			owner = resources.get('_context')
+			if owner is None or self._context_native_id(owner) != context_id:
+				return None
+		return None if resources is None else resources['vao']
 
 	@property
 	def edge_display_mode(self):
@@ -495,16 +676,33 @@ void main() { FragColor = vec4(edgeColor, 1.0); }
 		indices = self._ensure_edge_indices()
 		if not len(indices):
 			return
+		context, _, has_context = self._current_context_resources()
 		if self._edge_program is None:
 			self._compile_edge_program()
-		if self._edge_vao is None:
-			self._edge_vao = glGenVertexArrays(1)
+		if has_context:
+			context_id = self._context_native_id(context)
+			edge_resources = self._edge_context_vaos.get(context_id)
+			if edge_resources is None:
+				edge_resources = {'vao': None, '_context': context}
+				self._edge_context_vaos[context_id] = edge_resources
+			edge_vao = edge_resources['vao']
+		else:
+			edge_resources = None
+			edge_vao = self._edge_vao
+		if edge_vao is None:
+			edge_vao = glGenVertexArrays(1)
+			if edge_resources is None:
+				self._edge_vao = edge_vao
+			else:
+				edge_resources['vao'] = edge_vao
+		if self._edge_vbo is None:
 			self._edge_vbo = glGenBuffers(1)
+		if self._edge_ebo is None:
 			self._edge_ebo = glGenBuffers(1)
 		old_vao = int(glGetIntegerv(GL_VERTEX_ARRAY_BINDING))
 		old_array_buffer = int(glGetIntegerv(GL_ARRAY_BUFFER_BINDING))
 		old_program = int(glGetIntegerv(GL_CURRENT_PROGRAM))
-		glBindVertexArray(self._edge_vao)
+		glBindVertexArray(edge_vao)
 		glBindBuffer(GL_ARRAY_BUFFER, self._edge_vbo)
 		if not self._edge_vertex_uploaded:
 			glBufferData(GL_ARRAY_BUFFER, self.m_vertices.nbytes,
@@ -575,6 +773,19 @@ void main() { FragColor = vec4(edgeColor, 1.0); }
 		clone._edge_uniforms = {}
 		clone._edge_vertex_uploaded = False
 		clone._edge_index_uploaded = False
+		clone._context_vaos = {}
+		clone._edge_context_vaos = {}
+		clone._mock_context_resources = {'vao': None, 'configured_revision': -1}
+		clone._share_group = None
+		clone._share_group_is_mock_context = False
+
+	def _is_runtime_attribute(self, name):
+		"""Exclude per-context caches and context references from deep copies."""
+		context_attributes = (
+			'_context_vaos', '_edge_context_vaos', '_mock_context_resources',
+			'_share_group', '_share_group_is_mock_context',
+		)
+		return name in context_attributes or super()._is_runtime_attribute(name)
 
 	def _copy_attribute(self, name, value, memo):
 		"""Copy material values while dropping context-owned texture objects."""
@@ -900,16 +1111,25 @@ void main() { FragColor = vec4(edgeColor, 1.0); }
 					self.tBuf = self.m_tcoords[self.m_tindices].reshape(-1, 2).astype(np.float32)
 
 		# Wgraj dane do GPU tylko raz (nie przy każdej klatce)
-		if not self._gpu_uploaded:
+		context, context_resources, has_context = self._current_context_resources()
+		vao = context_resources['vao']
+		needs_configuration = (not self._gpu_uploaded or
+			context_resources['configured_revision'] != self._gpu_data_revision)
+		if needs_configuration:
+			upload_data = not self._gpu_uploaded
 			# Tworzenie VAO - przechowuje cały stan vertex attributes
-			if self.vao is None:
-				self.vao = glGenVertexArrays(1)
-			glBindVertexArray(self.vao)
+			if vao is None:
+				vao = glGenVertexArrays(1)
+				context_resources['vao'] = vao
+				if not has_context:
+					self.vao = vao
+			glBindVertexArray(vao)
 
 			if self.v_vbo is None:
 				self.v_vbo = glGenBuffers(1)
 			glBindBuffer(GL_ARRAY_BUFFER, self.v_vbo)
-			glBufferData(GL_ARRAY_BUFFER, self.vBuf.nbytes, self.vBuf, GL_STATIC_DRAW)
+			if upload_data:
+				glBufferData(GL_ARRAY_BUFFER, self.vBuf.nbytes, self.vBuf, GL_STATIC_DRAW)
 			glVertexAttribPointer(0, 3, GL_FLOAT, False, 0, None)
 			glEnableVertexAttribArray(0)
 			self._gpu_attributes.add(0)
@@ -918,13 +1138,16 @@ void main() { FragColor = vec4(edgeColor, 1.0); }
 			if self.ebo is None:
 				self.ebo = glGenBuffers(1)
 			glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, self.ebo)
-			glBufferData(GL_ELEMENT_ARRAY_BUFFER, self.iBuf.nbytes, self.iBuf, GL_STATIC_DRAW)
+			if upload_data:
+				glBufferData(GL_ELEMENT_ARRAY_BUFFER, self.iBuf.nbytes, self.iBuf, GL_STATIC_DRAW)
 
 			if drawC:
+				new_color_buffer = self.c_vbo is None
 				if self.c_vbo is None:
 					self.c_vbo = glGenBuffers(1)
 				glBindBuffer(GL_ARRAY_BUFFER, self.c_vbo)
-				glBufferData(GL_ARRAY_BUFFER, self.cBuf.nbytes, self.cBuf, GL_STATIC_DRAW)
+				if upload_data or new_color_buffer:
+					glBufferData(GL_ARRAY_BUFFER, self.cBuf.nbytes, self.cBuf, GL_STATIC_DRAW)
 				glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, True, 0, None)
 				glEnableVertexAttribArray(1)
 				self._gpu_attributes.add(1)
@@ -932,10 +1155,12 @@ void main() { FragColor = vec4(edgeColor, 1.0); }
 				glDisableVertexAttribArray(1)
 
 			if drawN:
+				new_normal_buffer = self.n_vbo is None
 				if self.n_vbo is None:
 					self.n_vbo = glGenBuffers(1)
 				glBindBuffer(GL_ARRAY_BUFFER, self.n_vbo)
-				glBufferData(GL_ARRAY_BUFFER, self.nBuf.nbytes, self.nBuf, GL_STATIC_DRAW)
+				if upload_data or new_normal_buffer:
+					glBufferData(GL_ARRAY_BUFFER, self.nBuf.nbytes, self.nBuf, GL_STATIC_DRAW)
 				glVertexAttribPointer(2, 3, GL_FLOAT, True, 0, None)
 				glEnableVertexAttribArray(2)
 				self._gpu_attributes.add(2)
@@ -944,10 +1169,11 @@ void main() { FragColor = vec4(edgeColor, 1.0); }
 
 			glBindVertexArray(0)  # Unbind VAO
 			self._gpu_uploaded = True
+			context_resources['configured_revision'] = self._gpu_data_revision
 
 		# Tekstury mogą być ładowane dynamicznie, więc upload osobno
 		if drawT:
-			glBindVertexArray(self.vao)
+			glBindVertexArray(vao)
 			if self.t_vbo is None:
 				self.t_vbo = glGenBuffers(1)
 			glBindBuffer(GL_ARRAY_BUFFER, self.t_vbo)
@@ -959,7 +1185,7 @@ void main() { FragColor = vec4(edgeColor, 1.0); }
 			self._texture_uploaded = True
 			glBindVertexArray(0)
 		else:
-			glBindVertexArray(self.vao)
+			glBindVertexArray(vao)
 			glDisableVertexAttribArray(3)
 			self._gpu_attributes.discard(3)
 			glBindVertexArray(0)
@@ -970,6 +1196,7 @@ void main() { FragColor = vec4(edgeColor, 1.0); }
 	def renderWithShaders2(self):
 		if getattr(self, '_shader_failed', False):
 			return
+		self._current_context_resources()
 		self._ensure_current_material_texture()
 
 		# Usuń flagę blokady - problem był w tym że nie pozwalała na normalne renderowanie
@@ -1040,7 +1267,7 @@ void main() { FragColor = vec4(edgeColor, 1.0); }
 		glUniform1i(self.uniform_locs['useFlatShading'], 0 if self.b_renderSmooth else 1)
 
 		# Bindujemy VAO - automatycznie ustawia wszystkie vertex attributes
-		glBindVertexArray(self.vao)
+		glBindVertexArray(self._surface_vao())
 
 		# Pobierz macierze z OpenGL (konieczne dla poprawnego wyświetlania)
 		model = np.empty((4,4), dtype=np.float32)
@@ -1259,6 +1486,7 @@ void main() { FragColor = vec4(edgeColor, 1.0); }
 
 		if not len(self.m_faces):
 			return
+		self._current_context_resources()
 		self._ensure_current_material_texture()
 
 		if getattr(self, '_shader_failed', False):
@@ -1268,9 +1496,8 @@ void main() { FragColor = vec4(edgeColor, 1.0); }
 		if self.wboit_shader is None:
 			return
 		# Refresh identical geometry/attribute buffers before either opaque or WBOIT drawing.
-		if not self._gpu_uploaded or self._render_layout_needs_refresh():
-			self._prepare_render_buffers()
-		if self.vao is None:
+		self._prepare_render_buffers()
+		if self._surface_vao() is None:
 			return
 
 		# Workspace ustawia stan OpenGL - mesh tylko używa
@@ -1316,7 +1543,7 @@ void main() { FragColor = vec4(edgeColor, 1.0); }
 
 		glPolygonMode(GL_FRONT, GL_FILL)
 		glPolygonMode(GL_BACK, GL_FILL)
-		glBindVertexArray(self.vao)
+		glBindVertexArray(self._surface_vao())
 
 		# Workspace ustawia culling - mesh tylko rysuje
 		# (Nie robimy tutaj włączania/wyłączania culling ani dwóch draw calls)

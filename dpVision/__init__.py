@@ -33,7 +33,7 @@ from .transform import Transform
 from .virtualTransform import VirtualTransform
 # VirtualXRay and the RTG backend now live in plugins/virtRTG.
 from .volumetric import Volumetric, SliceMetadata
-from .workspace import Workspace
+from .workspace import Workspace, move_sibling
 # Legacy direct RTG exports stay disabled here because plugin loading owns that integration.
 # from .xrayProjection import (
 # 	XRayProjectionGeometry,
@@ -85,6 +85,7 @@ __all__ = [
 			# "VirtualXRay" is provided by plugins/virtRTG/pluginMain.py at runtime.
 			"Volumetric", "SliceMetadata",
 			"Workspace",
+			"move_sibling",
 			# "XRayProjectionGeometry", "XRayPhysicsModel", "XRayProjectionQualityProfile", "XRayProjectionConfig", "XRayProjectionStats", "ProjectedTrianglePixelStack",
 			# "XRayScalarPreprocessor", "ensure_xray_source_config",
 			# "XRayPresentationModel", "RawPresentationModel", "FilmLikePresentationModel", "DigitalRadiographyPresentationModel",

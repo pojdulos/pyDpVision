@@ -44,6 +44,100 @@ class PointCloud(Object):
 		self._estimated_spacing = None
 		self._cached_local_bb = None
 
+	def pick(self, context):
+		"""Return the closest projected point center within the query tolerance.
+
+		This deterministic object-level policy ranks candidates by logical-pixel
+		distance, then NDC depth, then original vertex index. It is not a test of
+		rendered visibility or occlusion. Rows with non-finite coordinates are
+		skipped; malformed coordinate arrays and invalid or singular composed
+		transforms raise ``ValueError``. The source cloud is never modified.
+		"""
+		from .picking import PickHit, PickingContext
+		from .view_transform import inverse_affine, project_points, transform_points
+
+		if not isinstance(context, PickingContext):
+			raise TypeError("context must be a PickingContext")
+		try:
+			vertices = np.asarray(self.m_vertices)
+		except (TypeError, ValueError) as error:
+			raise ValueError("point coordinates must be a numeric (N, 3) array") from error
+		if (vertices.ndim != 2 or vertices.shape[1] != 3 or
+				vertices.dtype.kind not in "iuf"):
+			raise ValueError("point coordinates must be a real numeric (N, 3) array")
+		if not len(vertices):
+			return ()
+
+		try:
+			object_to_world = np.asarray(self.getGlobalTransformation(), dtype=np.float64)
+			# Point projection does not mathematically require an inverse, but a
+			# singular scene transform is invalid for the established object contract.
+			inverse_affine(object_to_world)
+		except (TypeError, ValueError, OverflowError, np.linalg.LinAlgError) as error:
+			raise ValueError("composed point-cloud transform must be finite, affine, and invertible") from error
+
+		best = None
+		chunk_size = 65536
+		for start in range(0, len(vertices), chunk_size):
+			end = min(start + chunk_size, len(vertices))
+			chunk = vertices[start:end]
+			finite = np.isfinite(chunk).all(axis=1)
+			if not finite.any():
+				continue
+			source_rows = np.flatnonzero(finite)
+			try:
+				projected = project_points(
+					context.snapshot, chunk[finite], object_to_world=object_to_world)
+			except (TypeError, ValueError, OverflowError, np.linalg.LinAlgError) as error:
+				raise ValueError("point-cloud projection failed") from error
+			# The closed square is a conservative superset of the tolerance disk;
+			# exact Euclidean acceptance below preserves the public contract.
+			query_x, query_y = context.screen_position
+			within = projected.valid & projected.inside_clip
+			within &= np.abs(projected.screen[:, 0] - query_x) <= context.tolerance_pixels
+			within &= np.abs(projected.screen[:, 1] - query_y) <= context.tolerance_pixels
+			candidate_rows = np.flatnonzero(within)
+			if not len(candidate_rows):
+				continue
+			candidate_screen = projected.screen[candidate_rows]
+			with np.errstate(over="ignore", invalid="ignore"):
+				distances = np.hypot(candidate_screen[:, 0] - query_x,
+				                     candidate_screen[:, 1] - query_y)
+			accepted = np.isfinite(distances) & (distances <= context.tolerance_pixels)
+			if not accepted.any():
+				continue
+			candidate_rows = candidate_rows[accepted]
+			distances = distances[accepted]
+			depths = projected.depth[candidate_rows]
+			minimum = distances.min()
+			tied = distances == minimum
+			minimum_depth = depths[tied].min()
+			winner = tied & (depths == minimum_depth)
+			winner_rows = candidate_rows[winner]
+			winner_local = int(np.argmin(winner_rows))
+			winner_row = int(winner_rows[winner_local])
+			candidate_id = start + int(source_rows[winner_row])
+			candidate = (float(minimum), float(minimum_depth), candidate_id,
+			             tuple(float(value) for value in projected.screen[winner_row]))
+			if best is None or candidate[:3] < best[:3]:
+				best = candidate
+
+		if best is None:
+			return ()
+		distance, depth, point_id, screen_coordinates = best
+		try:
+			world_position = transform_points(object_to_world, np.asarray(vertices[point_id], dtype=np.float64))
+		except (TypeError, ValueError, OverflowError, np.linalg.LinAlgError) as error:
+			raise ValueError("selected point has an invalid world-space position") from error
+		metadata = {
+			"screen_coordinates": screen_coordinates,
+			"ndc_depth": depth,
+		}
+		return (PickHit(
+			self, world_position, "point", element_id=point_id,
+			screen_distance=distance, ray_parameter=None, metadata=metadata,
+		),)
+
 	def addVertex(self, x, y, z):
 		self.m_vertices = np.vstack([self.m_vertices, Vertex(x, y, z)])
 		self.invalidate_bb()

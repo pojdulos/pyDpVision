@@ -9,6 +9,63 @@ from PyQt5.QtCore import QObject
 import OpenGL.GL as gl
 import numpy as np
 
+
+def move_sibling(moved, anchor=None, *, after=False, workspace=None):
+	"""Move one scene node within its existing sibling list.
+
+	Pass ``anchor=None`` to insert at the beginning, or at the end when
+	``after=True``. Top-level moves require their owning ``Workspace``. Invalid
+	membership or parent state raises ``ValueError``; a valid no-op returns False.
+	This operation only changes the scene list. Scripted callers with an existing
+	workspace tree must synchronize it separately, for example by calling
+	``DockWidgetWorkspace.rebuildTree()``; ``refreshAll()`` updates item content
+	but does not synchronize sibling order.
+	"""
+	from .baseObject import BaseObject
+
+	if not isinstance(moved, BaseObject):
+		raise ValueError("moved must be a scene object")
+
+	parent = moved.parent
+	if parent is None:
+		if workspace is None or not isinstance(workspace, Workspace):
+			raise ValueError("top-level moves require their Workspace")
+		siblings = workspace.m_data
+	else:
+		if not isinstance(parent, BaseObject):
+			raise ValueError("scene object has an invalid parent")
+		siblings = parent.children()
+
+	if not isinstance(siblings, list):
+		raise ValueError("sibling storage must be a list")
+	if sum(item is moved for item in siblings) != 1:
+		raise ValueError("moved object must occur exactly once in its sibling list")
+	if len({id(item) for item in siblings}) != len(siblings):
+		raise ValueError("sibling list contains duplicate object identities")
+	if any(not isinstance(item, BaseObject) or item.parent is not parent for item in siblings):
+		raise ValueError("sibling list and parent references are inconsistent")
+
+	if anchor is moved:
+		return False
+	if anchor is not None:
+		if not isinstance(anchor, BaseObject):
+			raise ValueError("anchor must be a scene object or None")
+		if anchor.parent is not parent or sum(item is anchor for item in siblings) != 1:
+			raise ValueError("anchor must be a sibling of the moved object")
+
+	remaining = [item for item in siblings if item is not moved]
+	if anchor is None:
+		new_index = len(remaining) if after else 0
+	else:
+		anchor_index = next(i for i, item in enumerate(remaining) if item is anchor)
+		new_index = anchor_index + int(after)
+
+	remaining.insert(new_index, moved)
+	if all(current is proposed for current, proposed in zip(siblings, remaining)):
+		return False
+	siblings[:] = remaining
+	return True
+
 class Workspace(QObject):
 	def __init__(self):
 		super( Workspace, self ).__init__()
@@ -109,4 +166,3 @@ class Workspace(QObject):
 				gl.glPopMatrix()
 		finally:
 			AP.wboit_pass = None
-

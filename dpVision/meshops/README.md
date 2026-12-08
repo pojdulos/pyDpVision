@@ -1749,9 +1749,95 @@ Launch the bounded visual demonstration from the repository root:
 
 ## Prepared spatial queries
 
-`MeshSpatialIndex` builds a reusable closest-point and first-hit ray index over
-the mesh's current derived triangles. Open3D is an optional runtime dependency;
-install the tested backend with `python -m pip install open3d==0.20.0`. Importing
+### Direct ray queries
+
+`cast_mesh_rays()` and `intersect_mesh_rays()` scan derived triangles directly
+with NumPy float64 arithmetic and do not import or require Open3D. Use them for
+isolated queries, frequently modified meshes, or when every intersected
+primitive must be retained. Use `MeshSpatialIndex` for repeated nearest-hit or
+closest-point queries against static geometry, where preparation can be
+amortized.
+
+```python
+import numpy as np
+from dpVision.meshops import (
+    HIT_EDGE, HIT_VERTEX, cast_mesh_rays, intersect_mesh_rays,
+)
+
+# One arbitrary ray; direction is deliberately not normalized.
+nearest = cast_mesh_rays(mesh, [0.2, 0.3, 2.0], [0.0, 0.0, -2.0])
+assert nearest.hit.shape == (1,)
+print(nearest.t, nearest.points, nearest.source_polygon_ids)
+
+# A finite segment has direction end-start and parameter interval [0, 1].
+start, end = np.array([0.2, 0.3, 2.0]), np.array([0.2, 0.3, -1.0])
+segment_hits = intersect_mesh_rays(mesh, start, end - start, t_max=1.0)
+
+# A ray batch can use one interval or one lower/upper bound per ray.
+all_hits = intersect_mesh_rays(
+    mesh, [[0.2, 0.3, 2.0], [0.8, 0.2, 2.0]],
+    [[0.0, 0.0, -1.0], [0.0, 0.0, -2.0]],
+    t_min=[0.25, 0.0], t_max=[10.0, 1.0],
+)
+ray = 0
+lo, hi = all_hits.ray_splits[ray:ray + 2]
+print(all_hits.t[lo:hi], all_hits.triangle_ids[lo:hi])
+print(all_hits.source_polygon_ids[lo:hi], all_hits.barycentric[lo:hi])
+print((all_hits.flags[lo:hi] & HIT_EDGE) != 0)
+print((all_hits.flags[lo:hi] & HIT_VERTEX) != 0)
+```
+
+The direct NumPy all-hit result is CSR: `ray_splits` has `ray_count + 1`
+entries and each other array has one row per primitive hit. It retains coincident triangles and
+separate hits on shared derived edges and vertices. These are raw primitive
+intersections, not unique geometric surface events or material crossings.
+`HIT_EDGE` and `HIT_VERTEX` classify barycentric coordinates within
+`CLASSIFICATION_TOLERANCE` (currently `1e-12`); this tolerance does not widen
+the accepted triangle. A derived-triangle edge can be an internal diagonal of
+an original polygon. Flags neither establish multiplicity nor certify the
+absence of other special cases. `HIT_VERTEX` is set when at least two weights
+are near zero and is combined with `HIT_EDGE`; an edge hit has at least one
+near-zero weight. Coplanar overlap intervals are not represented.
+
+Nearest-hit `RaycastResult.flags` classifies only the chosen representative
+triangle. Direct nearest misses have zero flags because classification was
+available and found no hit. The existing `RaycastResult` constructor keeps its
+original six required fields and defaults `flags` to `None`; that value means a
+legacy producer did not provide classification. Prepared Open3D and direct
+NumPy ray producers both provide flags, using their documented backend-specific
+barycentric tolerances.
+
+The default frame is mesh-local. To query in world coordinates, pass an
+invertible affine local-to-world `transform`; rays are transformed back to
+mesh-local coordinates without normalizing directions, so `t` is preserved
+under nonuniform scaling. The module does not inspect scene hierarchy. Apply
+the composed transform from the host transformation API explicitly. `t` is a
+parameter, not generally a physical distance; it equals distance only when the
+query direction is unit length.
+
+The kernel is two-sided Moller-Trumbore. Parallelism uses exact floating-point
+zero determinant rejection, not an absolute epsilon or an exact predicate.
+Finite closed intervals include both endpoints. Repeated-index triangles and
+triangles whose finite edge-vector cross product has all-zero components are
+skipped; malformed connectivity, nonfinite inputs, and nonfinite edge/cross
+arithmetic are rejected. Degeneracy classification does not square cross
+components, avoiding avoidable norm underflow or overflow. Coplanar rays return
+no discrete hit.
+Chunking bounds triangle temporaries (`chunk_size`, default 32,768); each
+triangle chunk's edges and degeneracy mask are prepared once and reused across
+the ray batch. Computation is vectorized over triangles and does not allocate
+the rays-by-triangles Cartesian product. Returned arrays are owned, read-only
+float64/int64/uint8 arrays. Nearest results use the existing `RaycastResult`
+miss sentinels and retain a leading ray dimension. Exact ties choose the lowest
+triangle ID.
+Source polygon IDs follow the Mesh triangle-to-polygon map; legacy triangle
+meshes use identity IDs.
+
+`MeshSpatialIndex` builds a reusable closest-point index and prepared ray
+query interface over the mesh's current derived triangles. It supports nearest
+hits and Open3D-reported multiple intersections. Open3D is an optional runtime
+dependency; install the tested backend with
+`python -m pip install open3d==0.20.0`. Importing
 `dpVision.meshops` and using its other APIs does not require Open3D. Constructing
 an index without it raises an `ImportError` with this installation command.
 
@@ -1765,6 +1851,12 @@ rays = index.cast_rays(
     np.array([[0.2, 0.3, 2.0]]), np.array([[0.0, 0.0, -2.0]]))
 print(closest.points, closest.distances, closest.source_polygon_ids)
 print(rays.hit, rays.t, rays.points)
+
+# Closed parameter interval; a finite segment uses [0, 1].
+bounded = index.cast_rays([0.2, 0.3, 2.0], [0.0, 0.0, -2.0],
+                         t_min=0.25, t_max=1.0)
+reported = index.list_intersections(
+    [[0.2, 0.3, 2.0]], [[0.0, 0.0, -2.0]], t_min=0.25, t_max=1.0)
 ```
 
 The index accepts an individual `(3,)` coordinate or a batch `(N, 3)` for
@@ -1774,10 +1866,15 @@ single query. Coordinates and distances use float64 NumPy arrays; IDs use
 int64, and hit masks use bool. `ClosestPointResult` fields are `points`,
 `distances`, `triangle_ids`, `source_polygon_ids`, and `barycentric`.
 `RaycastResult` fields are `hit`, `t`, `points`, `triangle_ids`,
-`source_polygon_ids`, and `barycentric`. Result arrays are read-only. Barycentric
+`source_polygon_ids`, `barycentric`, and `flags`. Result arrays are read-only. Barycentric
 rows are weights for triangle vertices 0, 1, and 2, sum to one, and reconstruct
 the reported point from those vertices. At shared edges, vertices, or tied
-nearest regions, a valid triangle ID may vary.
+nearest regions, a valid triangle ID may vary. `flags` uses `HIT_EDGE` and
+`HIT_VERTEX`; a vertex sets both. Prepared-index classification uses
+barycentric proximity tolerance `1e-5`, chosen to cover float32 backend
+interpolation error. It classifies only the reported derived triangle and never
+changes hit acceptance. Miss flags are zero. Flags do not establish source
+polygon boundary membership or primitive multiplicity.
 
 The default index frame is mesh-local. To query in world coordinates, pass an
 explicit finite affine local-to-world matrix as `transform=...`; the index
@@ -1787,11 +1884,46 @@ directions are then expressed in that transformed frame. The class does not
 inspect parent transforms; use the composed matrix from the host transformation
 API. Transformed ray parameters preserve `origin + t * direction`, and `t` is
 Euclidean distance only for normalized directions. Rays are two-sided and
-return only the first hit.
+`cast_rays()` returns only the nearest hit in the query interval. To reuse a local-frame index with world rays, apply
+the inverse composed world transform to both the ray origin and direction;
+affine transforms, including nonuniform scale, preserve `t` when neither
+direction is normalized.
+
+Backward compatibility: existing `cast_rays(origins, directions)` calls keep
+their signature behavior, hit fields and miss sentinels. The optional bounds
+and `list_intersections()` are additive. The trailing `RaycastResult.flags`
+field remains optional for older producers; prepared-index results now provide
+classified flags, while legacy six-argument construction still defaults to
+`None`.
+
+`cast_rays(origins, directions, *, t_min=0, t_max=inf)` retains the existing
+unbounded forward behavior when bounds are omitted. Bounds may be scalars or
+one value per ray and define closed intervals `0 <= t_min <= t_max`; a finite
+segment is `[0, 1]`. Positive lower bounds shift the query origin by
+`t_min * direction`, then convert the backend parameter back to the original
+ray convention. This lets a later eligible hit survive an earlier excluded
+hit. The shifted origin and ray still pass through float32 conversion. Rounding
+the shifted origin across a surface can change whether an endpoint hit is
+reported, so interval predicates are not exact, including at finite endpoints.
+Float64 output arrays do not imply float64 backend accuracy.
+
+`list_intersections(...)` supports the same arguments and returns
+`MeshRayIntersections` in CSR form: `ray_splits` has length `R+1`; each interval
+`[ray_splits[i], ray_splits[i+1])` contains that ray's sorted hits. The other
+arrays provide original-convention `t`, positions, representative derived
+triangle IDs, source polygon IDs, barycentrics and classification flags.
+Batches are merged into global offsets and sorted by ray, `t`, then triangle
+ID. These are intersections Open3D reported, not direct raw primitive hits.
+Open3D may suppress coincident triangles and shared edges or vertices;
+representative selection among suppressed hits is not guaranteed. No complete
+multiplicity, universal deduplication, unique surface event, entry/exit,
+watertight volume crossing, or coplanar overlap semantics are promised. Reported
+hits are not additionally deduplicated.
 
 At construction the index copies its coordinates, triangles, mapping, and
-backend geometry. It is a snapshot: later mesh edits do not update it. Build a
-new `MeshSpatialIndex` to reflect edits. Both query methods split work into
+backend geometry. It is a geometry snapshot: later source coordinate or
+topology edits do not update it. Build a new `MeshSpatialIndex` to reflect
+edits. All query methods split work into
 `batch_size` chunks (default 65,536) and return complete results in input order.
 The index retains the scene for repeated calls and does not retain the Mesh
 object. Traditional triangle meshes map triangle ID `i` to source polygon `i`;
@@ -1805,9 +1937,10 @@ stores float32 geometry, so the index subtracts the transformed
 bounding-box center in float64 before conversion, then restores result
 coordinates in float64. This reduces loss for large absolute offsets but cannot
 preserve arbitrary detail across extreme coordinate ranges. Closest distances
-are recomputed from float64 query and returned coordinates. Ray `t` is the
-backend float32 parameter. Open surfaces are supported; no signed distance or
-watertightness behavior is implied. Misses have `hit=False`, IDs `-1`, `t=inf`,
+are recomputed from float64 query and returned coordinates. Ray `t` is derived
+from backend float32 parameters and the shifted origin. Open surfaces are
+supported; no signed distance or watertightness behavior is implied. Misses
+have `hit=False`, IDs `-1`, `t=inf`,
 and NaN point/barycentric values. Invalid arrays raise `TypeError` or
 `ValueError`; backend construction and query failures raise `RuntimeError` with
 operation and batch size context. Native allocation failures may not always be

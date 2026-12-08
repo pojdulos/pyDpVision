@@ -1,4 +1,5 @@
 """Optional Open3D-backed prepared spatial queries for Mesh surfaces."""
+from __future__ import annotations
 
 from dataclasses import dataclass
 from numbers import Integral
@@ -21,7 +22,12 @@ class ClosestPointResult:
 
 @dataclass(frozen=True)
 class RaycastResult:
-	"""First-hit ray results, with misses represented by NaN/inf/-1 sentinels."""
+	"""First-hit rays; optional flags are ``None`` when classification is unavailable.
+
+	The default preserves the six-argument constructor and existing producers.
+	Direct MeshOps queries provide per-ray flags; legacy producers may leave them
+	unset without implying a classified ordinary hit.
+	"""
 
 	hit: np.ndarray
 	t: np.ndarray
@@ -29,6 +35,7 @@ class RaycastResult:
 	triangle_ids: np.ndarray
 	source_polygon_ids: np.ndarray
 	barycentric: np.ndarray
+	flags: np.ndarray | None = None
 
 
 def _readonly(array):
@@ -193,18 +200,47 @@ class MeshSpatialIndex:
 			locations, distances, triangle_ids,
 			self.source_polygon_ids[triangle_ids], barycentric)))
 
-	def cast_rays(self, origins, directions) -> RaycastResult:
+	def _ray_inputs(self, origins, directions, t_min, t_max):
+		orig = _queries(origins, "origins")
+		dirs = _queries(directions, "directions")
+		if len(orig) != len(dirs):
+			raise ValueError("origins and directions must have the same number of rows")
+		if np.any(np.all(dirs == 0., axis=1)):
+			raise ValueError("ray directions must be nonzero")
+		lo = np.asarray(t_min, dtype=np.float64)
+		hi = np.asarray(t_max, dtype=np.float64)
+		if lo.ndim == 0: lo = np.full(len(orig), lo)
+		if hi.ndim == 0: hi = np.full(len(orig), hi)
+		if lo.shape != (len(orig),) or hi.shape != (len(orig),):
+			raise ValueError("interval bounds must be scalars or have one value per ray")
+		if (not np.isfinite(lo).all() or np.isnan(hi).any() or np.isneginf(hi).any()
+			or np.any(lo < 0.) or np.any(lo > hi)):
+			raise ValueError("intervals must satisfy finite 0 <= t_min <= t_max (t_max may be +inf)")
+		if np.any(lo > np.finfo(np.float32).max):
+			raise ValueError("t_min exceeds the representable Open3D float32 parameter range")
+		return orig, dirs, lo, hi
+
+	def _ray_batch(self, origins, directions, lower, start, end):
+		# Shifting makes Open3D's first hit the first eligible hit. Float32 conversion
+		# means this cannot promise exact endpoint inclusion.
+		with np.errstate(over="ignore", invalid="ignore"):
+			shifted = (origins[start:end] - self._origin) + lower[start:end, None] * directions[start:end]
+			rays = np.column_stack((shifted, directions[start:end]))
+		if not np.isfinite(rays).all() or np.max(np.abs(rays), initial=0.) > np.finfo(np.float32).max:
+			raise ValueError("ray coordinate range cannot be represented by Open3D float32 values")
+		rays = np.ascontiguousarray(rays, dtype=np.float32)
+		if np.any(np.all(rays[:, 3:] == 0., axis=1)):
+			raise ValueError("ray direction magnitude underflows Open3D float32 precision")
+		return np.ascontiguousarray(rays, dtype=np.float32)
+
+	def cast_rays(self, origins, directions, *, t_min=0., t_max=np.inf) -> RaycastResult:
 		"""Return first forward ray hit; directions are not normalized implicitly.
 
 		The ray equation is ``origin + t * direction`` for ``t >= 0``. On misses,
 		``hit=False``, IDs are -1, ``t=inf``, and points/barycentrics are NaN.
 		"""
-		orig = _queries(origins, "origins")
-		dirs = _queries(directions, "directions")
-		if len(orig) != len(dirs):
-			raise ValueError("origins and directions must have the same number of rows")
-		if np.any(np.linalg.norm(dirs, axis=1) == 0):
-			raise ValueError("ray directions must be nonzero")
+		from .ray_intersection import _classify_barycentric
+		orig, dirs, lower, upper = self._ray_inputs(origins, directions, t_min, t_max)
 		count = len(orig)
 		hit = np.zeros(count, dtype=bool)
 		t = np.full(count, np.inf, dtype=np.float64)
@@ -213,29 +249,84 @@ class MeshSpatialIndex:
 		bary = np.full((count, 3), np.nan, dtype=np.float64)
 		for start, end in self._batches(count):
 			try:
-				shifted_origins = orig[start:end] - self._origin
-				rays = np.column_stack((shifted_origins, dirs[start:end]))
-				if not np.all(np.isfinite(rays)) or np.max(np.abs(rays), initial=0.) > np.finfo(np.float32).max:
-					raise ValueError("ray coordinate range cannot be represented by Open3D float32 values")
-				rays = np.ascontiguousarray(rays, dtype=np.float32)
-				if np.any(np.linalg.norm(rays[:, 3:], axis=1) == 0):
-					raise ValueError("ray direction magnitude underflows Open3D float32 precision")
+				rays = self._ray_batch(orig, dirs, lower, start, end)
 				answer = self._scene.cast_rays(self._o3d.core.Tensor(rays))
 			except ValueError:
 				raise
 			except (RuntimeError, MemoryError) as exc:
 				raise RuntimeError(f"ray-casting query failed for {end-start} rays: {exc}") from exc
-			batch_t = answer["t_hit"].numpy().astype(np.float64)
+			raw_t = answer["t_hit"].numpy().astype(np.float64)
 			batch_ids = answer["primitive_ids"].numpy().astype(np.int64)
-			valid = np.isfinite(batch_t) & (batch_ids >= 0) & (batch_ids < self.triangle_count)
+			uv = answer["primitive_uvs"].numpy().astype(np.float64)
+			if (raw_t.shape != (end-start,) or batch_ids.shape != (end-start,)
+				or uv.shape != (end-start, 2)):
+				raise RuntimeError("Open3D returned inconsistent nearest-hit arrays")
+			backend_hit = (batch_ids >= 0) & (batch_ids < self.triangle_count)
+			if (np.any(backend_hit & ~np.isfinite(raw_t))
+				or np.any(backend_hit[:, None] & ~np.isfinite(uv))
+				or np.any(~backend_hit & np.isfinite(raw_t))):
+				raise RuntimeError("Open3D returned inconsistent nearest-hit values")
+			batch_t = raw_t + lower[start:end]
+			valid = (np.isfinite(batch_t) & (batch_t >= lower[start:end])
+				& (batch_t <= upper[start:end]) & backend_hit)
 			section = slice(start, end)
 			hit[section] = valid
 			t[section][valid] = batch_t[valid]
 			ids[section][valid] = batch_ids[valid]
-			uv = answer["primitive_uvs"].numpy().astype(np.float64)
 			bary[section][valid] = np.column_stack((1. - uv[valid].sum(axis=1), uv[valid]))
 			locations[section][valid] = orig[start:end][valid] + batch_t[valid, None] * dirs[start:end][valid]
+			if not np.isfinite(locations[section][valid]).all():
+				raise ValueError("ray hit positions overflow float64")
 		source_ids = np.full(count, -1, dtype=np.int64)
 		source_ids[hit] = self.source_polygon_ids[ids[hit]]
+		flags = np.zeros(count, dtype=np.uint8)
+		flags[hit] = _classify_barycentric(bary[hit], tolerance=1e-5)
 		return RaycastResult(*(_readonly(a) for a in (
-			hit, t, locations, ids, source_ids, bary)))
+			hit, t, locations, ids, source_ids, bary, flags)))
+
+	def list_intersections(self, origins, directions, *, t_min=0., t_max=np.inf) -> MeshRayIntersections:
+		"""Return the Open3D-reported intersections in CSR arrays with read-only fields.
+
+		The backend may suppress coincident primitives and shared boundaries; this
+		is not a raw primitive-multiplicity query.
+		"""
+		from .ray_intersection import MeshRayIntersections, _classify_barycentric
+		orig, dirs, lower, upper = self._ray_inputs(origins, directions, t_min, t_max)
+		ray_parts, t_parts, id_parts, uv_parts = [], [], [], []
+		for start, end in self._batches(len(orig)):
+			try:
+				rays = self._ray_batch(orig, dirs, lower, start, end)
+				answer = self._scene.list_intersections(self._o3d.core.Tensor(rays))
+			except (RuntimeError, MemoryError) as exc:
+				raise RuntimeError(f"ray-intersection query failed for {end-start} rays: {exc}") from exc
+			local_splits = answer["ray_splits"].numpy().astype(np.int64, copy=False)
+			local_ids = answer["primitive_ids"].numpy().astype(np.int64, copy=False)
+			if (local_splits.shape != (end-start+1,) or local_splits[0] != 0
+				or local_splits[-1] != len(local_ids) or np.any(np.diff(local_splits) < 0)):
+				raise RuntimeError("Open3D returned inconsistent ray-intersection splits")
+			counts = np.diff(local_splits)
+			local_t = answer["t_hit"].numpy().astype(np.float64, copy=False) + np.repeat(lower[start:end], counts)
+			uv = answer["primitive_uvs"].numpy().astype(np.float64, copy=False)
+			local_ray = np.repeat(np.arange(start, end, dtype=np.int64), counts)
+			if (len(local_t) != len(local_ids) or uv.shape != (len(local_ids), 2)
+				or np.any(local_ids < 0) or np.any(local_ids >= self.triangle_count)
+				or not np.isfinite(local_t).all() or not np.isfinite(uv).all()):
+				raise RuntimeError("Open3D returned inconsistent ray-intersection arrays")
+			keep = (local_t >= lower[local_ray]) & (local_t <= upper[local_ray])
+			if np.any(keep):
+				ray_parts.append(local_ray[keep]); t_parts.append(local_t[keep])
+				id_parts.append(local_ids[keep]); uv_parts.append(uv[keep])
+		ray_ids = np.concatenate(ray_parts) if ray_parts else np.empty(0, dtype=np.int64)
+		t = np.concatenate(t_parts) if t_parts else np.empty(0, dtype=np.float64)
+		ids = np.concatenate(id_parts) if id_parts else np.empty(0, dtype=np.int64)
+		uv = np.concatenate(uv_parts) if uv_parts else np.empty((0, 2), dtype=np.float64)
+		order = np.lexsort((ids, t, ray_ids)) if len(t) else np.empty(0, dtype=np.int64)
+		ray_ids, t, ids, uv = (a[order] for a in (ray_ids, t, ids, uv))
+		counts = np.bincount(ray_ids, minlength=len(orig)) if len(t) else np.zeros(len(orig), dtype=np.int64)
+		splits = np.concatenate(([0], np.cumsum(counts))).astype(np.int64)
+		bary = np.column_stack((1. - uv.sum(axis=1), uv)) if len(t) else np.empty((0, 3), dtype=np.float64)
+		flags = _classify_barycentric(bary, tolerance=1e-5)
+		points = orig[ray_ids] + t[:, None] * dirs[ray_ids] if len(t) else np.empty((0, 3), dtype=np.float64)
+		if not np.isfinite(points).all(): raise ValueError("intersection positions overflow float64")
+		return MeshRayIntersections(*(_readonly(a) for a in (
+			splits, t, points, ids, self.source_polygon_ids[ids], bary, flags)))

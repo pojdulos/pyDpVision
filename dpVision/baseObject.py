@@ -321,6 +321,19 @@ class BaseObject(QObject):
 	def on_mouse_move(self, x, y):
 		pass
 
+	def pick(self, context):
+		"""Return this object's hits for a :class:`dpVision.picking.PickingContext`.
+
+		Implementations return an iterable of :class:`dpVision.picking.PickHit`
+		instances in scene/world millimeters. The context supplies a Qt logical
+		screen position, finite near-to-far world segment and ray, and a logical-
+		pixel tolerance. Object types choose their own hit geometry and may return
+		zero, one, or multiple hits. Screen-proximity hits need not lie on the ray;
+		those hits should omit ``ray_parameter``. This default keeps existing object
+		and plugin subclasses optional and does not participate in mouse handling.
+		"""
+		return ()
+
 	def on_mouse_press(self, viewer, event):
 		"""Handle a mouse press offered by the active GLViewer.
 

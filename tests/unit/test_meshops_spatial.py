@@ -107,6 +107,119 @@ def test_rays_return_only_the_nearest_forward_hit():
 	assert answer.source_polygon_ids[0] == 1
 
 
+def test_prepared_ray_intervals_batches_csr_flags_and_provenance():
+	_open3d_or_skip()
+	mesh = Mesh.createFromPolygons(
+		[[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
+		 [0, 0, -1], [1, 0, -1], [1, 1, -1], [0, 1, -1]],
+		[[0, 1, 2, 3], [4, 5, 6, 7]])
+	index = MeshSpatialIndex(mesh, batch_size=1)
+	origins = [[.25, .25, 1], [.5, .5, 1], [3, 3, 1], [.25, .25, 1]]
+	directions = [[0, 0, -1]] * len(origins)
+	nearest = index.cast_rays(origins, directions, t_min=[1.5, 0, 0, 3], t_max=[2, 1, 1, 4])
+	assert nearest.hit.tolist() == [True, True, False, False]
+	assert nearest.t[:2].tolist() == pytest.approx([2, 1])
+	assert np.isinf(nearest.t[2:]).all()
+	assert nearest.source_polygon_ids[:2].tolist() == [1, 0]
+	assert nearest.flags.dtype == np.uint8 and nearest.flags[2:].tolist() == [0, 0]
+	hits = index.list_intersections(origins, directions,
+		t_min=[1.5, 0, 0, 3], t_max=[2, 1, 1, 4])
+	assert hits.ray_splits.tolist() == [0, 1, 2, 2, 2]
+	assert hits.t.tolist() == pytest.approx([2, 1])
+	assert hits.source_polygon_ids.tolist() == [1, 0]
+	assert hits.triangle_ids.dtype == np.int64
+	assert np.allclose(hits.points, np.asarray(origins[:2]) + hits.t[:, None] * np.asarray(directions[:2]))
+	triangles = mesh.m_vertices[mesh.m_faces[hits.triangle_ids]]
+	assert np.allclose(np.einsum('ij,ijk->ik', hits.barycentric, triangles), hits.points, atol=2e-6)
+	for array in (nearest.flags, hits.ray_splits, hits.t, hits.points,
+			hits.triangle_ids, hits.source_polygon_ids, hits.barycentric, hits.flags):
+		assert not array.flags.writeable
+	assert index.list_intersections(np.empty((0, 3)), np.empty((0, 3))).ray_splits.tolist() == [0]
+	with pytest.raises(ValueError, match="intervals"):
+		index.cast_rays([0, 0, 1], [0, 0, -1], t_min=1, t_max=0)
+	with pytest.raises(ValueError, match="float32 parameter"):
+		index.cast_rays([0, 0, 1], [0, 0, -1], t_min=float(np.finfo(np.float32).max) * 2)
+
+
+def test_prepared_boundary_classification_and_local_frame_reuse():
+	_open3d_or_skip()
+	mesh = Mesh()
+	mesh.m_vertices = np.asarray([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
+	mesh.m_faces = np.asarray([[0, 1, 2]], dtype=np.uint32)
+	index = MeshSpatialIndex(mesh)
+	vertex = index.cast_rays([0, 0, 1], [0, 0, -1])
+	assert vertex.flags.tolist() == [3]
+	assert index.list_intersections([.5, 0, 1], [0, 0, -1]).flags.tolist() == [1]
+	near_edge = index.cast_rays([1e-6, .25, 1], [0, 0, -1])
+	assert near_edge.hit.tolist() == [True] and near_edge.flags.tolist() == [1]
+	assert index.cast_rays([-1e-4, .25, 1], [0, 0, -1]).hit.tolist() == [False]
+	matrix = np.diag([3., 2., .5, 1.]); matrix[:3, 3] = [10., -4., 7.]
+	world_origin = matrix[:3, :3] @ np.array([.2, .2, 2.]) + matrix[:3, 3]
+	world_direction = matrix[:3, :3] @ np.array([0., 0., -1.])
+	local = index.cast_rays([.2, .2, 2], [0, 0, -1])
+	# Transform the world ray back explicitly; t is preserved by affine ray mapping.
+	inverse = np.linalg.inv(matrix)
+	reused = index.cast_rays(inverse[:3, :3] @ (world_origin - matrix[:3, 3]), inverse[:3, :3] @ world_direction)
+	assert reused.t[0] == pytest.approx(local.t[0], abs=2e-6)
+
+
+def test_prepared_multiple_hits_report_backend_multiplicity_only():
+	_open3d_or_skip()
+	mesh = Mesh()
+	mesh.m_vertices = np.asarray([
+		[0, 0, 0], [1, 0, 0], [0, 1, 0],
+		[0, 0, -1], [1, 0, -1], [0, 1, -1],
+		[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
+	mesh.m_faces = np.asarray([[0, 1, 2], [3, 4, 5], [6, 7, 8]], dtype=np.uint32)
+	index = MeshSpatialIndex(mesh, batch_size=1)
+	all_reported = index.list_intersections([.2, .2, 1], [0, 0, -1])
+	assert all_reported.t.tolist() == pytest.approx([1, 2])
+	assert len(all_reported.t) < 3  # Open3D suppresses one coincident primitive.
+	assert index.cast_rays([.2, .2, 1], [0, 0, -1], t_min=1.5).t.tolist() == pytest.approx([2])
+
+
+def test_prepared_large_offset_positive_lower_bound_centered_before_shift():
+	_open3d_or_skip()
+	base = 1e16
+	mesh = Mesh()
+	mesh.m_vertices = np.array([
+		[base, base, base], [base + 8, base, base], [base, base + 8, base]], dtype=np.float64)
+	mesh.m_faces = np.array([[0, 1, 2]], dtype=np.uint32)
+	index = MeshSpatialIndex(mesh)
+	origin = [base + 2, base + 2, base + 4]
+	nearest = index.cast_rays(origin, [0, 0, -1], t_min=3.5)
+	multiple = index.list_intersections(origin, [0, 0, -1], t_min=3.5)
+	assert nearest.t.tolist() == pytest.approx([4.], abs=2e-6)
+	assert multiple.t.tolist() == pytest.approx([4.], abs=2e-6)
+
+
+def test_prepared_nonunit_thin_layers_inside_closed_surface_and_nearest_consistency():
+	_open3d_or_skip()
+	vertices = []
+	faces = []
+	for layer, z in enumerate([0., -.1, -.2, -.3]):
+		base = 3 * layer
+		vertices.extend([[0, 0, z], [1, 0, z], [0, 1, z]])
+		faces.append([base, base + 1, base + 2])
+	layers = Mesh(); layers.m_vertices = np.asarray(vertices, dtype=np.float32)
+	layers.m_faces = np.asarray(faces, dtype=np.uint32)
+	index = MeshSpatialIndex(layers, batch_size=2)
+	origin, direction = [.2, .2, .8], [0., 0., -2.]
+	nearest = index.cast_rays(origin, direction)
+	all_hits = index.list_intersections(origin, direction)
+	assert all_hits.t == pytest.approx([.4, .45, .5, .55], abs=2e-6)
+	assert nearest.t[0] == pytest.approx(all_hits.t[0], abs=1e-7)
+	assert nearest.triangle_ids[0] == all_hits.triangle_ids[0]
+	tetra = Mesh()
+	tetra.m_vertices = np.asarray([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=np.float32)
+	tetra.m_faces = np.asarray([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]], dtype=np.uint32)
+	inside_index = MeshSpatialIndex(tetra)
+	inside_nearest = inside_index.cast_rays([.1, .1, .1], [0, 0, 2])
+	inside_hits = inside_index.list_intersections([.1, .1, .1], [0, 0, 2])
+	assert len(inside_hits.t) == 1
+	assert inside_nearest.t.tolist() == pytest.approx(inside_hits.t.tolist(), abs=1e-7)
+
+
 def test_world_transform_indexes_transformed_triangles_with_nonuniform_scale():
 	_open3d_or_skip()
 	mesh = Mesh()

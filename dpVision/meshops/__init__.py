@@ -9,6 +9,9 @@ from .topology import (
 	BoundaryBranch, BoundaryChain, MeshTopology, analyze_topology,
 	trace_boundary_edges,
 )
+from .edge_barrier_segmentation import (
+	BarrierIncidence, EdgeBarrierSegmentation, segment_mesh_by_edge_barriers,
+)
 from .operations import (
 	MeshOperationReport, MeshOperationResult, extract_submesh,
 	remove_degenerate_polygons, remove_unused_vertices, split_connected_components,
@@ -68,6 +71,7 @@ from .alternative_edge_repair import (
 	AlternativeNetworkSearch, AlternativeNonmanifoldEdgeRepairPlan,
 	plan_alternative_nonmanifold_edge_repair,
 )
+from .mesh_cutting import MeshCutError, MeshCutResult, MeshCutSideResult, cut_mesh_by_mesh
 
 __all__ = [
 	"BoundaryBranch", "BoundaryChain", "MeshDiagnostics", "MeshTopology",
@@ -75,6 +79,7 @@ __all__ = [
 	"split_connected_components", "analyze_mesh",
 	"remove_duplicate_polygons", "orient_polygons_consistently",
 	"analyze_topology", "remove_degenerate_polygons", "remove_unused_vertices",
+	"BarrierIncidence", "EdgeBarrierSegmentation", "segment_mesh_by_edge_barriers",
 	"ClosestPointResult", "MeshSpatialIndex", "RaycastResult",
 	"IntersectionContour", "IntersectionGraph", "PlaneIntersectionResult",
 	"intersect_mesh_plane", "contours_to_annotation_paths",
@@ -106,4 +111,5 @@ __all__ = [
 	"AutomaticNonmanifoldEdgeRepairPlan", "plan_automatic_nonmanifold_edge_repair",
 	"AlternativeNetworkSearch", "AlternativeNonmanifoldEdgeRepairPlan",
 	"plan_alternative_nonmanifold_edge_repair",
+	"MeshCutError", "MeshCutResult", "MeshCutSideResult", "cut_mesh_by_mesh",
 ]

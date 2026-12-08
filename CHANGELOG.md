@@ -2,6 +2,11 @@
 
 Public version numbering continues from the original 1.0.0 baseline.
 
+## [1.40.0] - Add mesh segmentation and mesh-to-mesh cutting
+
+- Introduce edge-barrier segmentation and mesh-to-mesh cutting with local face subdivision.
+- Preserve detached results, source provenance and explicit validation of cut topology.
+
 ## [1.38.0] - Introduce mesh topology diagnostics and nonmanifold repair
 
 - Extend mesh diagnostics and add duplicate polygon removal, consistent orientation, and controlled vertex welding and separation.

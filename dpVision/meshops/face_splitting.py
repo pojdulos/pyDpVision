@@ -272,6 +272,22 @@ def _float32_rounding_bound(point):
 		8*np.finfo(np.float64).eps*max(float(np.linalg.norm(point)),np.finfo(float).tiny)))
 
 
+def _predicate_rounding_bound(triangle, point):
+	"""Bound length error from float64 plane and barycentric predicates.
+
+	The bound scales with the local triangle and its edge-matrix conditioning;
+	it covers arithmetic residuals only and is separate from float32 storage
+	error and caller subdivision tolerance.
+	"""
+	tri=np.asarray(triangle,dtype=np.float64)
+	edges=np.column_stack((tri[1]-tri[0],tri[2]-tri[0]))
+	scale=max(float(np.max(np.linalg.norm(edges,axis=0))),
+		float(np.linalg.norm(np.asarray(point,dtype=np.float64)-tri[0])),
+		np.finfo(float).tiny)
+	condition=float(np.linalg.cond(edges))
+	return 64*np.finfo(float).eps*scale*max(1.0,condition)
+
+
 def _recover_constraints(points, triangles, constraints):
 	"""Recover noncrossing PSLG edges by bounded local triangle flips."""
 	faces = [tuple(map(int, row)) for row in triangles]
@@ -749,7 +765,8 @@ def split_mesh_faces(mesh, constraints, *, tolerance=None):
 			w2=np.linalg.lstsq(np.column_stack((tri[1]-tri[0],tri[2]-tri[0])),stored[vid]-tri[0],rcond=None)[0]
 			weights=np.array((1-w2.sum(),w2[0],w2[1]));edge_lengths=np.asarray([np.linalg.norm(tri[(i+1)%3]-tri[(i+2)%3]) for i in range(3)])
 			signed=weights*np.linalg.norm(np.cross(tri[1]-tri[0],tri[2]-tri[0]))/edge_lengths
-			if plane_distance>bound or np.min(signed)<-bound:
+			predicate_bound=_predicate_rounding_bound(tri,stored[vid])
+			if plane_distance>bound+predicate_bound or np.min(signed)<-(bound+predicate_bound):
 				raise ValueError(f"stored triangle-provenance vertex {vid} left its source triangle")
 	for ti in affected_triangles:
 		tri=vertices[faces[ti]];normal=np.cross(tri[1]-tri[0],tri[2]-tri[0]);normal/=np.linalg.norm(normal)
@@ -760,7 +777,9 @@ def split_mesh_faces(mesh, constraints, *, tolerance=None):
 			w2=np.linalg.lstsq(np.column_stack((tri[1]-tri[0],tri[2]-tri[0])),point-tri[0],rcond=None)[0]
 			weights=np.asarray((1-w2.sum(),w2[0],w2[1]))
 			signed=weights*np.linalg.norm(np.cross(tri[1]-tri[0],tri[2]-tri[0]))/edge_lengths
-			if abs(float(np.dot(point-tri[0],normal)))>bound or np.min(signed)<-bound:
+			predicate_bound=_predicate_rounding_bound(tri,point)
+			if (abs(float(np.dot(point-tri[0],normal)))>bound+predicate_bound
+					or np.min(signed)<-(bound+predicate_bound)):
 				raise ValueError(f"stored propagated vertex {vid} left affected derived triangle {ti}")
 	# Only vertices that coexist in an affected derived triangle can represent a
 	# new local collapse. Coincident IDs in independent components remain distinct.

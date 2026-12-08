@@ -6,7 +6,7 @@ from dpVision.mesh import Mesh
 from dpVision.meshops import FaceConstraint, analyze_topology, intersect_meshes, split_mesh_faces
 from dpVision.meshops.face_splitting import (
 	_local_triangulation_topology_error, _local_uv_from_provenance,
-	_recover_constraints,
+	_predicate_rounding_bound, _recover_constraints,
 	_remove_roundoff_boundary_slivers, _validate_component_membership,
 	_validate_new_internal_edges,
 )
@@ -446,6 +446,36 @@ def test_many_affected_faces_keep_source_local_storage_area_validation():
 	assert set(result.report.affected_source_polygons)==set(range(12))
 	assert result.report.output_triangle_count>len(faces)
 	assert area(result.mesh)==pytest.approx(area(mesh),rel=2e-7)
+
+
+def test_desktop_b2_constraints_split_source_shared_edge_in_adjacent_triangles():
+	from dpVision.meshops.mesh_cutting import _constraints
+	from dpVision.meshops import intersect_meshes
+	a=Mesh.create([[-2,-2,0],[2,-2,0],[2,2,0],[-2,2,0]],[[0,1,2],[0,2,3]])
+	b=Mesh.create([[0,-3,-2],[0,4,-2],[0,4,2],[0,-3,2]],[[0,1,2],[0,2,3]])
+	intersection=intersect_meshes(a,b)
+	result=split_mesh_faces(a,_constraints(a,"a",intersection))
+	assert result.report.inserted_vertex_count>0
+	assert any(row[0]=="source_edge" for row in result.report.vertex_provenance)
+	assert area(result.mesh)==pytest.approx(area(a),rel=2e-7)
+	assert all(len(poly)==3 for poly in result.mesh.getPolygons())
+
+
+def test_float64_predicate_roundoff_is_bounded_separately_from_storage_rounding():
+	tri=np.asarray([[-2,-2,0],[2,-2,0],[2,2,0]],dtype=np.float64)
+	point=np.asarray([0,0,0],dtype=np.float64)
+	w2=np.linalg.lstsq(np.column_stack((tri[1]-tri[0],tri[2]-tri[0])),point-tri[0],rcond=None)[0]
+	weights=np.asarray([1-w2.sum(),w2[0],w2[1]])
+	lengths=np.asarray([np.linalg.norm(tri[(i+1)%3]-tri[(i+2)%3]) for i in range(3)])
+	signed=weights*np.linalg.norm(np.cross(tri[1]-tri[0],tri[2]-tri[0]))/lengths
+	assert np.min(signed)<0
+	assert abs(float(np.dot(point-tri[0],[0,0,1])))==0
+	assert np.min(signed)>=-_predicate_rounding_bound(tri,point)
+	outside=point+np.asarray([0,1e-8,0])
+	w2=np.linalg.lstsq(np.column_stack((tri[1]-tri[0],tri[2]-tri[0])),outside-tri[0],rcond=None)[0]
+	weights=np.asarray([1-w2.sum(),w2[0],w2[1]])
+	signed=weights*np.linalg.norm(np.cross(tri[1]-tri[0],tri[2]-tri[0]))/lengths
+	assert np.min(signed)<-_predicate_rounding_bound(tri,outside)
 
 
 def test_closed_tetrahedron_split_keeps_closed_boundary():

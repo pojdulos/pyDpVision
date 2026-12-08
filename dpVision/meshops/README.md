@@ -842,6 +842,42 @@ to the threshold. A polygon with repeated vertex IDs is reported as a
 topological degeneracy and is not also tested for zero area. The combined
 degenerate IDs are the sorted union of repeated-index and zero-area IDs.
 
+#### `segment_mesh_by_edge_barriers(mesh, barrier_edges) -> EdgeBarrierSegmentation`
+
+Returns deterministic regions of authoritative source polygon IDs after
+blocking selected source edges. `regions` are internally sorted tuples and
+ordered by minimum polygon ID; `polygon_to_region` gives the resulting region
+ID for each source polygon. `barrier_edges` are normalized, deduplicated and
+lexicographically sorted. Each `BarrierIncidence` reports the sorted distinct
+incident polygons and the sorted distinct resulting regions incident to that
+edge. `source_component_count` describes the original edge-connected polygon
+components before barriers.
+
+The input must be an iterable of two-integer endpoint pairs. Boolean,
+non-integral, out-of-range, self, and absent source edges are rejected; repeated
+and reversed edges normalize to one barrier. Boundary and nonmanifold source
+edges are valid. All incident polygons connect across an unblocked
+nonmanifold edge and all connectivity through a blocked edge is removed.
+Alternative paths may keep a blocked edge's incident polygons in one region.
+Triangles, quads, and mixed source topology use polygon boundaries; rendering
+diagonals, vertex-only contacts, and geometrically coincident distinct vertex
+IDs do not connect polygons. Malformed repeated traversal keeps the existing
+`analyze_topology()` distinct-polygon incidence semantics.
+
+```python
+from dpVision.meshops import extract_submesh, segment_mesh_by_edge_barriers
+
+segmentation = segment_mesh_by_edge_barriers(mesh, [(12, 18), (18, 24)])
+parts = tuple(extract_submesh(mesh, ids).mesh for ids in segmentation.regions)
+```
+
+This operation is read-only and reports connectivity only. It does not detect
+intersections, physically cut edges, duplicate vertices, or classify regions
+spatially. A barrier can remain internal to one extracted region; segmentation
+does not imply a physical cut or exactly two fragments. Its preparation cost
+includes `analyze_topology()`; region construction then unions incident
+polygons once per source edge rather than expanding nonmanifold edge pairs.
+
 #### `analyze_extended_mesh(mesh) -> ExtendedMeshDiagnostics`
 
 Additive read-only diagnostics reuse `analyze_topology()` source-polygon
@@ -2227,3 +2263,112 @@ Backward compatibility: the reusable context is additive. Standalone planning
 functions and all existing plan execution and timing semantics are preserved;
 only context-based accounting excludes the already incurred one-time
 preparation from per-request timing.
+
+## Mesh-to-mesh cutting workflow
+
+`cut_mesh_by_mesh(mesh_a, mesh_b, *, targets="both", transform_a=None,
+transform_b=None, intersection_tolerance=None,
+subdivision_tolerance_a=None, subdivision_tolerance_b=None)` composes the
+existing `intersect_meshes()`, `split_mesh_faces()`,
+`segment_mesh_by_edge_barriers()` and `extract_submesh()` operations. It computes
+the intersection once. `targets` is exactly `"a"`, `"b"` or `"both"`; only
+requested sides are subdivided and segmented. The additive API does not change
+any existing operation signature or behavior.
+
+`MeshCutResult` exposes the existing `MeshMeshIntersectionResult`, requested
+side results (`a` and `b`, with `None` for unrequested sides), requested target
+names, overall status and phase timings. Status is `"no_intersection"`,
+`"embedded_separating"` or `"embedded_non_separating"`. The latter two describe
+whether the embedded barriers increase polygon-region count over the input
+component count. They do not claim that the geometry was physically cut.
+`has_transverse_intersection` reflects whether the intersection contains
+segments. Intersection diagnostics remain available on the nested result.
+
+Each `MeshCutSideResult` exposes `subdivision`, `split_result`, `mesh`,
+`segmentation`, `transform`, `region_count`, `extract_region()` and
+`extract_all_regions()`. `split_result` is the existing `FaceSplitResult` for
+an embedded intersection and is `None` for no intersection. In the latter
+case, `subdivision` is the existing `MeshOperationResult` from extracting all
+polygons without vertex compaction; it provides a detached copy with unchanged
+topology and index mapping. An empty intersection still segments the existing
+source components with an empty barrier set.
+
+Intersection transforms map each input's local XYZ coordinates to one explicit
+calculation frame. `None` means identity. Matrices must be finite, invertible
+and affine; no scene parent is inspected. The operation reconstructs constraints
+from every pair-specific barycentric record in float64 and keeps output
+coordinates, polygons, attributes and winding in each source mesh's local
+frame. The result's immutable transform snapshot records the supplied frame.
+Intersection tolerance is absolute in the shared calculation frame. Each
+subdivision tolerance is absolute in its own target's local frame; when omitted,
+the underlying operation's default applies independently. Nonuniform scaling
+and shear can change conditioning and metric tolerance behavior.
+
+The integrated operation rejects ambiguous triangle pairs or endpoint
+associations, unresolved or incomplete intersection graphs, coplanar contacts,
+degenerate input triangles, and any requested-side subdivision,
+constraint-chain or segmentation failure. A point-only triangle-pair contact
+is accepted only when it is a redundant graph vertex of degree at least two,
+and each incident segment's pair-specific barycentrics identify the same
+source vertex or edge on both meshes. Graph-point coincidence alone is not
+sufficient. Isolated contacts, contacts missing either source-side feature
+provenance, and mixed configurations containing any unrepresented contact are
+rejected. `MeshCutError` identifies the failed
+phase and target, retains the computed intersection when available, and chains
+the underlying exception. A failed second side does not return a partial result.
+Input meshes and scene state are never modified. Open or branching contours are
+not rejected solely for being open or branching; they must pass the existing
+intersection and subdivision diagnostics. Mixed supported and unsupported
+contacts reject the complete operation.
+
+Transverse subdivision does not support textured meshes with populated UV
+coordinates or texture associations; use an untextured mesh for this operation.
+
+Constraint identities are `(segment_id, triangle_pair)` and graph vertex IDs
+remain endpoint identities. Every submitted identity must be present in the
+subdivision's recovered chain report. Barriers are all consecutive output
+vertex pairs from those chains, normalized, deduplicated and sorted. A chain can
+contain multiple edges and chains can share edges; chain and edge counts need
+not match.
+
+Region IDs and `FaceSplitResult` provenance refer to the output topology created
+by the operation. Extraction is on demand and returns existing
+`MeshOperationResult` records. Extracted meshes and cut-side meshes are
+detached. The result records are immutable, but their contained `Mesh` objects
+are mutable. If a caller changes an output mesh, its stored segmentation and
+region mappings may become stale; do not use them after modifying that mesh.
+This API performs no physical edge cutting, inside/outside classification,
+Boolean operation, hole filling or topology repair.
+
+```python
+from dpVision.meshops import cut_mesh_by_mesh
+
+result = cut_mesh_by_mesh(a, b)
+print(len(result.a.segmentation.regions))
+print(len(result.b.segmentation.regions))
+part = result.a.extract_region(0).mesh
+
+# Supply scene transforms explicitly when the meshes are positioned in a scene.
+result_a = cut_mesh_by_mesh(
+    a, b,
+    transform_a=a.getGlobalTransformation(),
+    transform_b=b.getGlobalTransformation(),
+    targets="a",
+)
+part_a = result_a.a.extract_region(0).mesh
+```
+
+In the desktop Python Console, selected detached fragments can be added to the
+scene with the existing application service:
+
+```python
+from dpVision.globals import AP
+
+for region_id in (0, 1):
+    fragment = result.a.extract_region(region_id).mesh
+    fragment.label = f"A region {region_id}"
+    AP.addObject(fragment)
+```
+
+The API and result-record behavior are additive. Existing intersection,
+subdivision, segmentation and extraction contracts remain unchanged.

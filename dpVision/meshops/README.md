@@ -6,6 +6,11 @@ read-only. Geometry operations return new detached meshes and never modify or at
 the input or output to scene management. The algorithms do not depend on a
 viewer, OpenGL context or properties panel.
 
+Nonmanifold topology is a structural property of a mesh, not necessarily an
+error. Whether it is undesirable depends on the intended representation and
+downstream algorithms. MeshOps diagnostics describe topology, while
+topology-changing operations are explicitly requested by the caller.
+
 ## Architectural scope: host versus plugins
 
 `dpVision.meshops` is the home for reusable, application-independent mesh
@@ -84,6 +89,307 @@ performed.
 The package exports topology analysis, cleanup and extraction, spatial query, intersection,
 projection, local patching and boundary bridging operations, together with
 their result data classes.
+
+### Duplicate polygon removal and relative orientation
+
+`remove_duplicate_polygons(mesh, *, opposite_winding="preserve",
+attribute_conflicts="reject", triangulation_conflicts="preserve")` returns a
+detached `MeshOperationResult`.
+Duplicate identity is cyclic source-vertex connectivity: rotations and reversed
+cycles match, while arbitrary quad permutations and geometrically coincident
+polygons with different vertex IDs do not. Triangle, quad and mixed source
+topology are retained. Within each safely equivalent subset, the lowest source
+polygon ID is the representative, and retained polygons remain in source
+order. For uncertified alternate-diagonal groups, each distinct derived
+triangle-connectivity subset has its own representative. This lets cyclic
+nonplanar quads sharing a diagonal collapse while retaining alternate
+piecewise-planar surfaces. The same partitioning applies when
+`opposite_winding="collapse"`; a subset may include either winding. Vertex IDs,
+coordinates, attributes and unused vertices remain unchanged.
+
+The default `opposite_winding="preserve"` removes duplicates within each
+winding class, retaining one representative of each direction and reporting
+the remaining representative IDs for opposite-winding pairs. The explicit
+`"collapse"` option applies the same safely equivalent subsets across both
+directions, retaining the lowest ID per subset when the geometry policy allows
+removal. Same-winding duplicate quads with the same
+derived triangle connectivity are equivalent. If cyclically shifted quads use
+different diagonals, the default removes them across diagonals only when both
+source sequences are certified planar and convex, for which either diagonal
+covers the same flat disk. Within each identical-diagonal subset, duplicates
+still collapse to its lowest ID. Nonplanar, concave, degenerate or otherwise
+uncertified alternate diagonal representatives are retained and reported. Explicit
+`triangulation_conflicts="representative"` permits removal and records each
+geometry-changing choice; it uses the representative's piecewise-planar
+surface. This is not a general surface-equivalence test.
+
+Derived-triangle colors and normals are compared by undirected triangle
+connectivity, not row order. Expected opposite-winding face normals are sign
+adjusted during comparison. When alternate diagonals prevent triangle matching,
+only uniform per-polygon face rows can be compared safely. Effective texture
+associations are compared by source vertex and UV coordinate; unresolved
+internal-diagonal UV seams and conflicting associations are reported as
+`m_tindices`. When populated UV associations accompany alternate quad
+diagonals, matching corner UVs do not establish matching piecewise-affine
+interpolation. The default reports
+`m_tindices:alternate_diagonal_interpolation` and rejects removal; explicit
+`attribute_conflicts="representative"` is required to select one diagonal's
+texture interpolation. No general UV interpolation equivalence test is done.
+`attribute_conflicts="reject"` rejects conflicting rows;
+`"representative"` explicitly keeps the selected representative's face and
+texture rows. Differences between two retained opposite-winding representatives
+do not count as conflicts under the default preserve policy. Vertex attributes
+are unaffected. Reports distinguish removed IDs and their duplicate-to-
+representative mappings from actual retained representative IDs, ambiguous
+duplicates, remaining opposite-winding representatives, topology incidence
+changes, boundary/nonmanifold edges, component counts, polygon/triangle counts,
+policy and elapsed time. Actual retained-polygon provenance remains in
+`polygon_new_to_old`; removed IDs map to `-1` in `polygon_old_to_new`.
+Topology summary incidence counts distinct source polygon IDs per undirected
+edge, matching `analyze_topology()` even when malformed legacy connectivity
+traverses the same edge repeatedly within one polygon. Components are computed
+with union-find without expanding incident polygon pairs.
+
+`orient_polygons_consistently(mesh)` returns a detached
+`MeshOperationResult` after parity propagation on authoritative source edges.
+Boundary edges add no constraint. Nonmanifold, malformed and other unresolved
+incidence configurations remain barriers and are reported; consistency is only
+claimed within eligible groups. Contradictory parity systems reject the whole
+operation. For each orientable group the algorithm chooses the parity
+complement with fewer reversed polygons; ties keep the lowest source polygon
+ID unchanged. This establishes relative winding only and does not infer an
+outward direction or certify a solid.
+
+Polygon IDs, vertex IDs, sizes, coordinates, undirected edges, edge incidence
+and edge-connected components are preserved. Reversed quads keep their first
+vertex fixed, so the host's 0-to-2 fan diagonal and piecewise-planar surface
+remain unchanged. Vertex colors are preserved. `vertex_normals="preserve"`
+(default) keeps externally supplied shared normals unchanged; they can encode
+custom smoothing and may not agree with corrected winding. The explicit
+`vertex_normals="recompute"` option calls the host's area-weighted
+`Mesh.calcVN()` on corrected derived triangles. No shared normals are blindly
+negated. `face_normals="preserve"` (default) maps stored derived-face normals
+by triangle connectivity and negates rows on reversed polygons;
+`face_normals="recompute"` calls `Mesh.calcFN()`. Face colors map by the same
+triangle connectivity. Populated texture coordinates or indices are rejected
+for orientation because corner remapping is unsupported.
+Custom dynamic state and malformed supported attribute layouts follow the
+shared detached-output rejection policy. The report records groups, per-group
+and global barriers, reversals, actual inconsistent orientation edges before
+and after, eligible inconsistent edges after barrier exclusion, parity
+contradictions after propagation, remaining barriers, normal handling and
+elapsed time. The output is rejected if any eligible edge remains inconsistent,
+even when a parity assignment is still otherwise solvable. Outward orientation
+is a separate future capability.
+
+These APIs are independent operations; no automatic repair pipeline is
+provided. Backward compatibility: both are additive exports and do not change
+existing diagnostic behavior or signatures. New operation keyword policies are
+opt-in; the conservative defaults preserve ambiguous alternate quad surfaces,
+reject conflicting removed-polygon attributes and preserve externally supplied
+vertex normals.
+
+```python
+from dpVision.mesh import Mesh
+from dpVision.meshops import orient_polygons_consistently, remove_duplicate_polygons
+
+checked_meshes = [obj for obj in checked() if isinstance(obj, Mesh)]
+if not checked_meshes:
+    raise ValueError("Check a Mesh in the workspace first")
+source = checked_meshes[0]
+# Independent operations, each retaining its detached result in the console.
+duplicate_result = remove_duplicate_polygons(source)
+orientation_result = orient_polygons_consistently(source)
+print(duplicate_result.report, orientation_result.report)
+```
+
+The two results above are computed independently from the checked source. Keep
+`source`, `duplicate_result.mesh` and `orientation_result.mesh` in the console
+namespace for separate inspection. The demo below writes separately loadable
+source and result OBJ files.
+
+This compact live-console example creates a known duplicate pair and a separate
+misoriented pair, computes both detached results independently, adds all three
+meshes to the workspace, and leaves complete reports in the persistent
+namespace:
+
+```python
+from dpVision.globals import AP
+from dpVision.mesh import Mesh
+from dpVision.meshops import analyze_extended_mesh, analyze_topology
+from dpVision.meshops import orient_polygons_consistently, remove_duplicate_polygons
+
+live_source = Mesh.createFromPolygons(
+    [[0, 0, 0], [1, 0, 0], [0, 1, 0], [4, 0, 0], [5, 0, 0], [4, 1, 0], [5, 1, 0]],
+    [[0, 1, 2], [1, 2, 0], [3, 4, 5], [4, 5, 6]])
+live_source.label = "0.31 source: duplicate and reversed winding"
+live_before = analyze_extended_mesh(live_source)
+live_duplicate_result = remove_duplicate_polygons(live_source)
+live_orientation_result = orient_polygons_consistently(live_source)
+live_duplicate_after = analyze_extended_mesh(live_duplicate_result.mesh)
+live_orientation_after = analyze_extended_mesh(live_orientation_result.mesh)
+print({
+    "source_polygons": live_source.polygonCount(),
+    "duplicate_groups_before_after": (
+        len(live_before.duplicate_polygon_groups),
+        len(live_duplicate_after.duplicate_polygon_groups)),
+    "duplicate_result_polygons": live_duplicate_result.mesh.polygonCount(),
+    "orientation_reversed_ids": live_orientation_result.report.reversed_polygon_ids,
+    "inconsistent_edges_before_after": (
+        len(analyze_topology(live_source).inconsistent_orientation_edges),
+        len(analyze_topology(live_orientation_result.mesh).inconsistent_orientation_edges)),
+    "orientation_result_polygons": live_orientation_result.mesh.polygonCount(),
+})
+live_duplicate_result.mesh.label = "0.31 duplicate removal result"
+live_orientation_result.mesh.label = "0.31 orientation result"
+AP.addObject(live_source)
+AP.addObject(live_duplicate_result.mesh)
+AP.addObject(live_orientation_result.mesh)
+```
+
+`live_before`, `live_duplicate_after`, `live_orientation_after`,
+`live_duplicate_result.report` and `live_orientation_result.report` remain
+available for full inspection. The orientation result is intentionally
+independent of the duplicate-removal result.
+
+Run `.venv/Scripts/python.exe dev/meshops_polygon_repair_demo.py` to create
+separate source/result OBJ files, before/after diagnostics, reload checks and
+bounded operation timings under `experiment-results/` for application
+inspection.
+
+### Controlled vertex welding
+
+The additive APIs find_weld_candidates(mesh, *, tolerance, vertex_ids=None)
+and weld_vertices(mesh, *, groups, tolerance, representative="first",
+allow_component_joining=False, attribute_conflicts="reject",
+vertex_normals="preserve", face_normals="preserve", min_area_ratio=0.01)
+provide independent candidate discovery and transactional welding.
+
+Tolerance is an absolute Euclidean distance in mesh-local coordinate units,
+evaluated from stored source coordinates in float64. It must be finite and
+nonnegative. Zero groups exactly equal coordinate rows without enumerating
+coincident pairs. Positive tolerances use deterministic representative-radius
+grouping: eligible IDs are processed in ascending source-ID order, each
+unassigned representative claims only currently unassigned vertices within
+tolerance, and groups do not grow transitively through members. Every member
+lies within tolerance of the selected existing representative, and group
+diameter is at most twice tolerance subject to float64 rounding. Results are
+deterministic for identical input and selection but ordering-dependent. This
+does not guarantee all close pairs share a group, permutation invariance,
+optimal clustering or a diameter at most tolerance. Selection is normalized
+by source ID and never adds unselected vertices.
+
+Welding accepts explicit groups, including candidate results, and returns a
+detached VertexWeldResult. The complete group collection is applied as one
+transaction. Invalid connectivity, geometry, topology or attributes reject
+the whole request by raising WeldValidationError, whose immutable diagnostics
+identify relevant source groups, polygons, triangles, edges or vertices. No
+unsafe subset is returned and groups are not retried individually.
+
+Groups are disjoint and normalized deterministically; the lowest source ID is
+the retained representative identity. The first policy retains its stored
+position; centroid uses the float64 arithmetic mean. Every member is checked
+against the stored output representative after conversion to the host vertex
+dtype. The requested tolerance bounds actual displacement. This does not
+imply the centroid minimizes maximum displacement or is within half the group
+diameter. Surviving vertices retain source order, including unused vertices;
+only absorbed members are removed. source_to_output maps every input vertex
+to a compact output ID, output_to_representative identifies the retained
+source ID, and output_to_sources lists all source contributors. Polygon and
+derived-triangle IDs remain identity mappings and are exposed as
+polygon_source_to_output and triangle_source_to_output.
+
+The transaction preserves source polygon count/order/IDs, sizes and fixed-fan
+triangulation. It rejects repeated output corners, collapsed source edges,
+newly degenerate or reversed affected derived triangles, and area below
+min_area_ratio times original area. This ratio is a catastrophic area-loss
+guard, not a triangle quality target. Affected pre-existing degenerate derived
+triangles reject because a reliable comparison is unavailable; remote
+pre-existing degeneracies are left alone. It compares cyclic duplicate
+relationships by source polygon identity, edge incidence by remapped edge,
+local vertex links over changed vertices and their neighbors, component joining
+by actual edge-connected polygon components, and newly inconsistent orientation
+across manifold edges. A valid resulting link is permitted even when welding
+repairs a defective source link, subject to every other validation. If an
+affected result link remains defective, the operation requires the same source
+polygon corner membership and local link-edge structure, with an injective
+mapping over distinct original link neighbors. Bijective index renumbering is
+allowed; identifying distinct neighbors, changing link multiplicities, or
+absorbing additional source fans into a defective link rejects when that result
+remains defective. Ambiguous correspondence rejects without a general defect
+severity metric. Link signatures inspect only incident source polygons from the
+topology summaries. Remote existing defects outside the affected neighborhood
+remain permitted. allow_component_joining=True permits joining source
+polygon components only when other validations pass. It does not permit
+single-point contact with a disconnected vertex link.
+
+Vertex colors and preserved normals must match inside each group by default.
+attribute_conflicts="representative" explicitly retains the lowest-ID
+member's conflicting vertex attributes and reports them; vertex_normals="recompute"
+uses Mesh.calcVN() and can change imported smoothing. Derived triangle colors
+remain in source triangle order. face_normals="preserve" retains imported
+values that may no longer agree with geometry; "recompute" uses Mesh.calcFN().
+Explicit indexed UV coordinates and triangle-corner indices are copied
+unchanged, independently of welded geometric identity, preserving seams.
+Populated UV coordinates without explicit indices reject as ambiguous.
+Materials and detached runtime resource handling follow the existing MeshOps
+output policy.
+
+Reports distinguish source IDs, representative IDs and compact output IDs and
+include geometry/topology changes, component and link summaries, attribute
+conflicts, displacement, and operation/validation time. operation_seconds is
+end-to-end wall time. validation_seconds measures the mapping-through-topology
+validation block and excludes initial argument/input validation and final output
+assembly. phase_seconds provides measured mapping/coordinate, triangle geometry,
+edge incidence/duplicate, vertex-link/component/orientation, and output
+assembly/reporting durations. For empty groups, operation_seconds and
+validation_seconds cover validation and detached identity construction;
+requested normal recomputation is intentionally skipped because the empty
+transaction preserves source attributes exactly. Candidate discovery
+uses a spatial index for positive tolerance and does not materialize all
+neighbor pairs; dense queries can still be quadratic in reported neighbors.
+Duplicate cyclic classes are checked by retaining each source polygon's
+original class identity, without expanding polygon pairs. Exact grouping is
+expected linear in vertex count plus hashing. Welding builds
+complete before/after topology and link summaries and is O(V + P + T) in
+ordinary inputs plus spatial/reporting overhead; pathological high incidence,
+dense groups and large reports increase time or memory. The welding report's
+phase timings are diagnostic measurements rather than performance guarantees.
+It does not run
+unrelated triangle-quality diagnostics, detect global self-intersections,
+infer seam correspondence, select a maximal safe subset, or implement general
+repair. Selective or neighborhood-batched welding remains a possible future
+performance improvement, not a committed stage. Backward compatibility: these
+are additive APIs; prior MeshOps signatures and behavior are unchanged. For
+this API correction, valid resulting links may repair affected source defects.
+An affected link that remains defective must preserve its relevant original
+corner/link structure with no many-to-one identification among distinct source
+neighbors; uncertain changes reject. Remote defects remain permitted. Duplicate-
+heavy inputs retain the same decision with linear class-membership storage
+instead of quadratic polygon-pair storage.
+
+```python
+from dpVision.globals import AP
+from dpVision.mesh import Mesh
+from dpVision.meshops import find_weld_candidates, weld_vertices
+
+checked_meshes = [obj for obj in checked() if isinstance(obj, Mesh)]
+if not checked_meshes:
+    raise ValueError("Check a Mesh in the workspace first")
+weld_source = checked_meshes[0]
+weld_candidates = find_weld_candidates(weld_source, tolerance=1e-5)
+print(weld_candidates.groups)
+# Inspect or edit source-ID groups before applying the transaction.
+weld_result = weld_vertices(weld_source, groups=weld_candidates.groups,
+    tolerance=1e-5)
+print(weld_result.report)
+AP.addObject(weld_result.mesh)
+# A rejected transaction raises WeldValidationError and leaves weld_source intact.
+```
+
+Run .venv/Scripts/python.exe dev/meshops_welding_demo.py to generate synthetic
+OBJ cases, reload checks, JSON reports and bounded timings under
+experiment-results/.
 
 ### Mesh concatenation
 
@@ -535,6 +841,580 @@ reported as zero/near-zero area when the comparison value is less than or equal
 to the threshold. A polygon with repeated vertex IDs is reported as a
 topological degeneracy and is not also tested for zero area. The combined
 degenerate IDs are the sorted union of repeated-index and zero-area IDs.
+
+#### `analyze_extended_mesh(mesh) -> ExtendedMeshDiagnostics`
+
+Additive read-only diagnostics reuse `analyze_topology()` source-polygon
+incidence. `duplicate_vertex_groups` contains exact-equal stored XYZ coordinate
+groups by distinct source vertex ID; it does not imply topological equivalence
+and performs no proximity clustering or welding. `duplicate_polygon_groups`
+contains canonical cyclic vertex sequences and separate same/opposite winding
+source polygon IDs. Arbitrary quad permutations and geometric overlap with
+different vertex IDs are not duplicates.
+
+`vertex_links` classifies isolated vertices, connected local face fans,
+boundary/interior link shapes, malformed links, multiple disconnected fans,
+and incidence to high-incidence edges. Fan groups are built from the
+authoritative polygon link, not derived quad diagonals or global components.
+High-incidence edges are not paired. A link can carry multiple defect
+classifications.
+
+`orientation_groups` propagate flip parity only across edges with exactly two
+incident polygons and unambiguous directed use. `reversed_polygon_ids` is one
+deterministic set of reversals that satisfies those constraints when possible;
+`contradictory_edges` records inconsistent cycles. High-incidence and malformed
+edges are barriers and appear in `orientation_barrier_edges`. Results describe
+only this adjacency graph and do not claim global orientability.
+
+`triangle_quality` reports derived-triangle IDs and source-polygon provenance,
+float64 area, minimum interior angle in degrees, maximum edge length, and
+`shape_quality = 4*sqrt(3)*area/sum(edge_length**2)` (one for equilateral,
+approaching zero for poor shape and degeneracy). Angles use float64 `atan2`
+from edge-vector cross magnitude and dot product. A triangle is marked
+degenerate only when its stored coordinates give zero area or a zero-length
+edge; very poor but nonzero triangles remain valid with small measured quality.
+Degenerate angles and shape quality are NaN. No universal threshold or geometry
+change is applied. Complexity is linear in vertices, polygon corners and
+derived triangles aside from deterministic sorting of local incidence.
+
+#### `separate_nonmanifold_vertices(mesh, *, vertex_ids=None) -> VertexSeparationResult`
+
+This operation separates selected vertices whose authoritative source polygon
+links contain at least two disconnected, individually valid local fans. Fan
+membership follows `analyze_extended_mesh()`'s vertex-link convention: each fan
+must be a simple boundary path or interior cycle, and every incident source
+polygon must belong to exactly one fan. This is a local polygon-link decision;
+the fans may still belong to one global edge-connected polygon component.
+`vertex_ids=None` is an explicit request to process all eligible vertices; it
+is not an automatic background repair policy. An explicit iterable is
+normalized to ascending unique source IDs. Ordinary manifold and isolated
+vertices remain unchanged; defective unsupported selections are listed in
+`report.skipped_vertices` with a reason.
+
+Eligible partitions are found on the original topology and applied as one
+combined detached transaction. For each source vertex, fans sort by minimum
+source polygon ID. The original ID remains assigned to the first fan; exact
+coordinate copies are appended in ascending source-vertex order and remap the
+other fans' polygon corners. Polygon count/order, corner order, source winding,
+and the host's fixed-fan triangle order remain unchanged. Validation checks the
+constructed Mesh, exact ordered triangle coordinates, source-edge incidence
+and traversal correspondence, neighboring links, duplicate polygon classes,
+and source polygon component membership. A mandatory validation failure raises
+`RuntimeError` and returns no partial result.
+
+Disconnected local fans can result from incomplete sampling or removal of
+surface polygons, while a nonmanifold vertex can also represent an intentional
+point contact. Separation preserves stored surface geometry but changes
+topological connectivity and can change model semantics. Applying it before
+reconstructing missing surface fragments may be undesirable; the caller decides
+whether it suits the intended representation and downstream algorithm. It is
+useful when preparing surfaces for algorithms that require manifold topology.
+
+`VertexSeparationResult.source_to_outputs` is a complete one-to-many map;
+`output_to_source` maps every output row back to its original source vertex.
+Polygon and derived triangle source-to-output maps are identity tuples.
+`report.fan_assignments` records `(source_vertex_id, output_vertex_id,
+source_polygon_ids)` for every accepted fan. Supported vertex colors/normals
+are copied to new rows; derived triangle colors/normals and valid independent
+indexed UV coordinates/indices are retained exactly. A copied vertex normal
+may average normals across the former disconnected fans; independently
+recomputing normals can be useful after separation, but this operation does not
+do so. `affected_degenerate_triangle_source_ids` reports pre-existing zero-area
+derived triangles touching an accepted vertex; their coordinates are retained
+and their geometry is not repaired.
+
+The report also includes before/after vertex, polygon, derived-triangle,
+boundary-edge, nonmanifold-edge and edge-connected component counts; selected,
+eligible, separated and appended source/output IDs; skipped source vertices;
+remaining vertex-link defects, nonmanifold edge IDs and malformed polygon-edge
+incidences; component membership and geometry/attribute validation flags; and
+separate timings for topology/link
+diagnostics, eligibility/partitioning, mapping, output construction and
+combined validation.
+
+Vertex separation scans source corners and local link incidence, then builds
+and validates one detached output. Its ordinary path is linear in vertices,
+polygon corners and derived triangles, plus deterministic sorting and report
+assembly. It compares each source edge's incident polygon set once after
+corner correspondence is established and does not expand incident polygon
+pairs.
+
+Nonmanifold edge incidence, malformed or branched links, repeated corners,
+ambiguous fan partitions and incident malformed edges are not repaired.
+Duplicate polygons, inconsistent winding, degeneracy, self-intersections and
+T-junctions are outside the operation's repair scope. A clean mesh or empty
+selection returns a detached identity result. Separated vertex copies remain
+geometrically coincident and can look unchanged in a shaded view. Welding those
+copies may recreate the original disconnected local fan. Controlled
+nonmanifold edge separation is documented below.
+
+#### `separate_nonmanifold_edges(mesh, *, edge_partitions) -> EdgeSeparationResult`
+
+This operation separates selected nonmanifold source edges according to
+explicit partitions of their incident source polygon IDs. Each undirected edge
+must have at least three incident polygons. Every incident polygon must occur
+exactly once in at least two nonempty groups, and each group contains one or
+two polygons. A mapping that specifies both directions of the same edge is
+rejected. All selections are interpreted on the same original Mesh and form
+one all-or-nothing transaction. An empty mapping returns a detached unchanged
+mesh.
+
+The operation changes only vertex identities at polygon corners. Source
+polygon count, order, arity, winding and corner order are retained; no polygon
+is created, removed, reordered or geometrically altered. Original coordinates
+and supported vertex attributes are copied to duplicated identities. Distinct
+source vertices are never merged, and unused source vertices remain present.
+Supported polygon, derived-triangle and independently indexed texture
+attributes, transforms and standard Mesh metadata follow the detached Mesh
+shell policy. Custom dynamic Mesh state, repeated polygon vertex identities,
+malformed repeated source edges and texture coordinates without explicit
+indices are rejected where their preservation is ambiguous.
+
+At each affected source vertex, the solver creates one node for every source
+polygon corner. Every non-selected source edge adds equality constraints
+between all of its incident polygon corners at each endpoint. A selected edge
+adds equality constraints only within each requested group, separately at both
+endpoints. Union-find computes the finest corner partition satisfying those
+equalities. Components are ordered by their first `(source_polygon_id,
+corner_id)`; the first retains the original source vertex ID and remaining
+components receive appended IDs in ascending source vertex order. The output
+edge pair distinguishes groups when either endpoint identity differs. A
+different identity at both endpoints is not required. The solver validates
+the requested edge partition pairs after component assignment; if two groups
+still share the same endpoint pair, the complete request raises
+`EdgeSeparationError` with representative equality paths at both endpoints.
+
+The equality-component assignment is the finest assignment permitted by the
+constraints. Corners in one component cannot be separated without violating
+an equality constraint; distinct components may keep distinct IDs. Thus if
+the finest assignment cannot distinguish two requested edge groups, merging
+components cannot make them distinguishable. Selecting another edge replaces
+full incidence equalities by within-group equalities, so the constraint
+relation only becomes finer. Previously feasible unchanged partitions remain
+feasible when additional selected constraints are added, though a newly
+selected partition can itself be infeasible. These claims concern exact
+topological feasibility only, not geometric quality, orientation or global
+manifoldness.
+
+`EdgeSeparationResult.source_to_outputs` maps each source vertex to all output
+identities; `output_to_source` gives the source identity for each output row.
+Polygon and derived-triangle source-to-output maps are identity tuples.
+`report.requested_partitions` and `realized_partitions` use source polygon IDs;
+`source_edge_to_outputs` records source-edge to output-edge provenance.
+Created identities, newly exposed boundaries, remaining nonmanifold output
+edges, remaining disconnected/malformed vertex-link defects, topology counts,
+component counts and phase timings are also reported. An extra duplicated
+identity with one valid fan is not reported as a defective link. Remaining
+unrelated defects are retained. This operation does not run vertex separation
+automatically; callers may subsequently invoke
+`separate_nonmanifold_vertices()` as a separate transaction.
+
+#### Read-only canonical completion planning
+
+`find_nonmanifold_edge_networks(mesh)` returns deterministic
+`NonmanifoldEdgeNetwork` records. Edge networks connect through shared source
+vertex IDs and report source edge IDs, source vertex IDs, incident source
+polygon IDs and each edge's source incidence count. Distinct networks have no
+shared source vertex. Corner equality constraints are local to one source
+vertex, so planning constraints in one network cannot alter another network's
+induced partitions. Coordinate coincidence and derived triangle diagonals do
+not connect networks.
+
+`plan_nonmanifold_edge_repair(mesh, *, selected_edges=None,
+forced_partitions=None)` returns an immutable `NonmanifoldEdgeRepairPlan` and
+does not construct a Mesh or mutate the input. `selected_edges=None` selects
+every source edge with incidence greater than two; an explicitly empty
+selection selects none. A forced partition mapping must be a subset of the
+selected edges, and each value must completely partition that edge's source
+incident polygons into singleton/pair groups. An empty forced mapping leaves
+the selected edges free; it does not clear the selected scope. Selected edges
+without forced partitions are free, and unselected edges preserve their full
+source incidence.
+
+The planner imposes corner equality only for preserved-edge full incidence and
+forced groups. It derives induced groups from endpoint corner-component
+signatures. Every forced edge must match its normalized groups exactly; every
+free edge must have induced groups of size at most two. The induced partition
+is the canonical finest completion. It makes no geometric pairing choice and
+does not optimize pair count. The result reports selected/forced/free edges,
+normalized forced and induced partitions, feasibility, failing edges and
+reasons (with labeled equality paths for forced conflicts), executable
+partitions when feasible, pair/singleton counts, predicted boundary edge
+count, remaining unselected nonmanifold edges and planning time. An infeasible
+plan retains induced partitions and never contains an executable partition
+map. Pair/singleton counts and predicted boundary count on an infeasible plan
+describe its induced partition under the requested equality constraints; they
+do not describe a feasible executable output. Invalid or unsupported input
+raises an exception; mathematical infeasibility is represented by
+`feasible=False`. Failure reasons include
+labeled equality paths for forced conflicts and representative paths for a
+free edge whose induced group exceeds two; free selected edges are excluded
+from those paths because they impose no equalities.
+
+`plan.execute(mesh)` checks the authoritative source polygon topology and
+vertex count against the planning snapshot, then delegates the complete
+induced partition map to `separate_nonmanifold_edges()`. A changed topology or
+an infeasible plan is rejected. Geometry and compatible attributes may differ
+if the source topology remains identical; the strict executor independently
+validates the actual input and output. Execution preserves the strict API's
+atomicity, polygon topology, supported attributes and indexed UV associations.
+Remaining nonmanifold edges and vertex-link defects are output diagnostics,
+not planner claims of global repair.
+
+#### Geometry-guided automatic edge repair
+
+`plan_automatic_nonmanifold_edge_repair(mesh, *, selected_edges=None,
+policy="conservative", max_deviation_deg=30.0, min_margin_deg=10.0)` returns
+an immutable `AutomaticNonmanifoldEdgeRepairPlan`. It evaluates all pairs of
+incident source polygons using their transverse surface directions around each
+selected edge. The score is `acos(clip(-dot(r_i, r_j), -1, 1))` in degrees;
+zero means flat continuation. Coordinates and calculations use mesh-local
+float64 geometry. Legacy triangle meshes and authoritative triangle/quad
+polygons are supported. For quads, the edge-adjacent fixed-fan triangle
+supplies the direction; the internal rendering diagonal is never a candidate
+source edge. Pair scores do not depend on polygon winding. The separate
+`winding_compatible` field is diagnostic only. Zero-length edges, nonfinite
+coordinates, and degenerate transverse triangles produce invalid evaluations
+with no fabricated score. In the host's fixed fan `(0,1,2),(0,2,3)`, quad
+boundary sides `(0,1),(1,2),(2,3),(3,0)` use third corners `2,0,0,2`.
+
+Direction construction scales edge and offset vectors before crossing them.
+When the cross product is within a roundoff bound, exact rational arithmetic
+on the stored binary float64 coordinates distinguishes exact collinearity from
+a representable near-collinear triangle. This avoids an added geometric
+rejection tolerance, but the result is still limited by the precision of the
+input coordinates and float64 intermediates; extreme finite differences can
+overflow before scaling and are reported invalid. It is not a certified
+predicate for intended real-valued geometry.
+
+The `conservative` policy accepts disjoint preferences only when their score is
+at most `max_deviation_deg` and beats every competing pair sharing either
+polygon by at least `min_margin_deg`. This margin is an angular score gap, not
+a confidence or probability. Values 30 and 10 degrees are initial heuristics,
+not universal thresholds. The `connectivity` policy greedily creates a
+deterministic disjoint matching from geometrically valid pairs, sorted by
+deviation and polygon IDs. It has no conservative angle cutoff, leaves an odd
+incident polygon unmatched, and skips invalid candidates; ties are resolved by
+source polygon IDs. It is not an exact maximum-pair solver.
+
+Both policies preserve already induced mandatory pairs and propose complete
+per-edge partitions, including singleton groups. Each proposal is checked with
+`plan_nonmanifold_edge_repair()` while keeping the selected scope fixed. A
+preference is accepted only when the conditional request is feasible and does
+not reduce the current realized pair count or discard a currently induced
+pair. The final canonical completion may pair polygons even when no geometric
+preference was accepted. Reports keep
+geometry-preferred pairs separate from topology-induced pairs, and include
+pair evaluations, proposed/accepted/rejected decisions, ambiguous and invalid
+cases, baseline/final pair and singleton counts, predicted boundaries,
+remaining unselected nonmanifold edges, feasibility count and phase timings.
+`ambiguous_pairs` contains raw geometrically valid evaluations within the
+conservative score-margin band; it does not mean only pairs currently
+available after topology-induced groups. `unavailable_pairs` lists valid
+evaluated pairs that conflict with a different realized pair on the same edge.
+A realized pair is never listed as unavailable, regardless of whether it was
+geometry-preferred or topology-induced. Rejected whole-edge preferences remain
+in `decisions`;
+when T10 rejects an infeasible partition, `feasibility_failure_reasons`
+retains its edge failure diagnostics. Remaining defects are reported through
+`failing_edges` and `remaining_unselected_nonmanifold_edges`.
+Reported repair networks are components of the selected scope, so excluded
+nonmanifold edges do not appear as selected work.
+Sequential local decisions can miss a better joint combination; no global
+optimizer or maximum-pair claim is made. An infeasible all-free restricted
+scope is reported as-is and is never silently expanded.
+
+`plan.execute(mesh)` rejects changed topology or any changed source coordinate
+before delegating to the strict executor. This geometry check is additive and
+does not change the topology-only stale-plan behavior of
+`NonmanifoldEdgeRepairPlan`. Execution retains strict separation's source
+polygon, coordinate, supported attribute, indexed UV, and input-immutability
+checks. Neither planning policy certifies intended topology, orientation,
+global manifoldness, geometric embedding or downstream suitability.
+
+Automatic planning prepares validated source connectivity, edge incidence,
+corner incidence, endpoint-to-edge adjacency and the topology fingerprint once
+per operation. The canonical baseline and conditional whole-edge requests
+reuse that private context. The final plan reuses the baseline or last accepted
+feasible conditional result and does not run a duplicate final feasibility
+evaluation. Conflict-path diagnostics expand only edges
+incident to the two requested source endpoints. This removes repeated global
+preparation but does not make conditional equality completion incremental.
+Strict execution still rebuilds its own validation and provenance state and
+can dominate runtime on large meshes.
+
+```python
+from dpVision.mesh import Mesh
+from dpVision.meshops import plan_automatic_nonmanifold_edge_repair
+
+source = Mesh.createFromPolygons(
+    [[0, 0, 0], [0, 0, 1], [1, 0, .5], [-1, 0, .5], [0, 1, .5]],
+    [[0, 1, 2], [1, 0, 3], [0, 1, 4]])
+automatic = plan_automatic_nonmanifold_edge_repair(source, policy="conservative")
+print(automatic.feasible, automatic.geometry_preferred_pairs,
+      automatic.topology_induced_pairs, automatic.decisions)
+if automatic.feasible:
+    separated = automatic.execute(source)
+```
+
+#### Bounded alternative partition search
+
+`plan_alternative_nonmanifold_edge_repair(mesh, *, selected_edges=None,
+forced_partitions=None, max_evaluations_per_network=4096,
+max_total_evaluations=20000)` is an additive
+planner for deterministic alternative complete partitions. Connectivity admits
+every singleton/pair partition, including pairs whose continuation score is
+undefined. Its lexicographic objective is maximum realized pair count, then
+maximum count of pairs with valid geometry, minimum sum of their continuation
+deviations, then lexicographically smallest source-polygon partitions.
+Undefined scores have no invented angle and rank below defined pairs only in
+the geometric-validity tie-break. Winding compatibility remains diagnostic.
+
+Caller-forced partitions are validated by the existing T10 normalizer and stay
+fixed. The canonical all-free completion initializes the incumbent. Every
+candidate is evaluated against the original full selected scope and preserved
+unselected incidences using the one prepared topology context; the mesh is not
+reduced. Networks connect through selected source edges sharing source vertex
+IDs. They are searched independently because their equality constraints touch
+disjoint source vertices; the combined chosen partitions are checked again by
+global T10 before returning. This decomposition proves a global optimum only
+for the declared additive objective and independent domains. It does not
+extend to future cross-network objectives such as intersections, global
+orientation or total connected components.
+
+Both partition and network-product generators are iterative, so supported
+input depth does not consume Python recursion depth. Exact enumeration is
+skipped for a free edge with incidence above 256; geometric pair scores and
+greedy proposals are also skipped for that edge. The report gives
+`enumeration_safety_limit_reason` separately from budget exhaustion, retains
+the feasible incumbent and does not claim full-objective optimality. Per-edge
+domains are generated lazily and deterministically. The unrestricted
+count uses `P(0)=P(1)=1`, `P(n)=P(n-1)+(n-1)P(n-2)`; a network estimate is the
+product of its free-edge counts, with each caller-forced edge contributing
+one. The per-network and total limits count complete candidate T10 evaluations,
+including the greedy incumbent's conditional candidates, which can consume
+the entire budget and leave no enumeration evaluations; the canonical
+incumbent and final combined T10 validation are reported in the global
+feasibility total but do not consume either search budget. The existing greedy
+connectivity result is recomputed against the same prepared context and used as
+an improved incumbent when admissible. Limits are evaluation counts, not timing
+claims. A budget-limited feasible result remains executable and is not an
+infeasibility finding. Reports separately count greedy candidate evaluations,
+enumeration evaluations, and feasible/rejected enumerated configurations. Reports
+separate pair-count optimality from full
+lexicographic optimality: attaining the simple `sum(floor(incidence/2))` bound
+proves the primary objective, but does not prove angular tie quality. Full
+objective optimality is claimed only when that network's declared domain is
+exhausted. Status values distinguish
+`feasible_full_objective_optimum_proven`,
+`feasible_pair_count_optimum_proven`, `feasible_budget_exhausted`, and
+`feasible_enumeration_safety_limit`. The pair upper bound counts exact pairs
+on caller-forced edges plus `floor(incidence/2)` on each free edge.
+
+The alternative planner is connectivity-only and always returns
+`AlternativeNonmanifoldEdgeRepairPlan` on success. Conservative planning
+remains available through the existing automatic planner, whose behavior is
+unchanged.
+
+```python
+from dpVision.mesh import Mesh
+from dpVision.meshops import plan_alternative_nonmanifold_edge_repair
+
+source = Mesh.createFromPolygons(
+    [[0, 0, 0], [0, 0, 1], [1, 0, .5], [-1, 0, .5], [0, 1, .5]],
+    [[0, 1, 2], [1, 0, 3], [0, 1, 4]])
+search = plan_alternative_nonmanifold_edge_repair(
+    source, max_evaluations_per_network=4096,
+    max_total_evaluations=20000)
+print(search.feasible, search.final_pair_count, search.network_searches)
+if search.feasible:
+    separated = search.execute(source)
+```
+
+The alternative plan checks source topology and coordinates before execution,
+then delegates to strict detached edge separation. It preserves the same
+source polygons, coordinates, supported attributes, indexed UVs and input
+immutability. It does not delete faces, add cuts, weld vertices, alter winding
+or certify intended topology, global manifoldness, geometric separation,
+watertightness, self-intersection freedom or downstream suitability.
+
+Backward compatibility: this is an additive API. Existing topology-only
+planner semantics and strict separation signatures and behavior are unchanged.
+R01 appends defaulted report fields for unavailable pair evaluations and T10
+failure details, preserving prior positional field order and the existing
+`ambiguous_pairs` interpretation as raw geometric score ambiguity.
+
+The alternative search result retains every computed `EdgePairEvaluation`,
+including invalid scores with `continuation_deviation_deg=None`, separately
+from scores for final realized pairs. A free edge above the incidence safety
+limit has no pair-score records. Per-network records report source edge
+incidence, estimated unrestricted configuration count, declared domain,
+incumbent and best objectives, separate greedy/enumeration counts, search
+status, pair-count upper bound and both optimality claims. The global result
+reports canonical and final counts, final realized pair scores and the exact
+executable T10 plan.
+
+Small synthetic Python Console examples:
+
+```python
+import numpy as np
+from dpVision.mesh import Mesh
+from dpVision.meshops import (
+    find_nonmanifold_edge_networks, plan_nonmanifold_edge_repair,
+    analyze_topology,
+)
+
+def nm_fixture():
+    vertices = np.asarray([[i, (i * i) % 7, (i * 3) % 5]
+                           for i in range(7)], dtype=np.float32)
+    polygons = [[0, 1, 2], [1, 0, 3], [0, 2, 3], [1, 3, 2],
+                [0, 1, 4], [0, 3, 5], [0, 2, 6]]
+    return Mesh.createFromPolygons(vertices, polygons)
+
+mesh = nm_fixture()
+print(find_nonmanifold_edge_networks(mesh))
+
+# Automatic canonical completion.
+automatic = plan_nonmanifold_edge_repair(mesh)
+print(automatic.feasible, automatic.induced_partitions)
+
+# Force one edge while the other two interacting NM edges stay free.
+partial = plan_nonmanifold_edge_repair(
+    mesh, forced_partitions={(0, 1): [[0], [1, 4]]})
+print(partial.feasible, partial.free_edges, partial.executable_partitions)
+
+# The same forced request alone is infeasible on this fixed selected scope.
+bad = plan_nonmanifold_edge_repair(
+    mesh, selected_edges=[(0, 1)],
+    forced_partitions={(0, 1): [[0], [1, 4]]})
+print(bad.feasible, bad.failing_edges, bad.failure_reasons)
+
+# Execute a feasible plan and inspect authoritative polygon topology.
+result = partial.execute(mesh)
+print(analyze_topology(result.mesh).non_manifold_edges)
+```
+
+The operation does not guarantee a globally manifold, consistently oriented,
+watertight, non-self-intersecting or intersection-free result. Coincident
+copies can retain geometric contacts and crossings. It does not choose groups,
+pair polygons geometrically, cut additional edges, move vertices or repair
+unrelated defects. Polygon orientation, duplicate faces, degeneracy and
+unreferenced vertices are not otherwise repaired.
+
+The design is related to prior work on polygon cutting/stitching and topology
+graph repair, but this explicit-partition feasibility formulation and its
+monotonicity argument are not attributed to those papers. The design was
+developed through independent AI-assisted consultation and mathematical
+review; review corrected an initial incorrect condition requiring different
+identities at both endpoints. The correct condition is that endpoint identity
+pairs differ, which requires a difference at either endpoint.
+
+Bibliographic metadata was checked against the author bibliography, ACM
+record and journal paper:
+
+- A. Gueziec, G. Taubin, F. Lazarus and B. Horn, “Cutting and Stitching:
+  Converting Sets of Polygons to Manifold Surfaces,” *IEEE Transactions on
+  Visualization and Computer Graphics*, 7(2), 136–151 (2001),
+  [doi:10.1109/2945.928166](https://doi.org/10.1109/2945.928166).
+- M. Attene, M. Campen and L. Kobbelt, “Polygon Mesh Repairing: An
+  Application Perspective,” *ACM Computing Surveys*, 45(2), 1–33 (2013),
+  [doi:10.1145/2431211.2431214](https://doi.org/10.1145/2431211.2431214).
+- J. Charton, S. Baek and Y. Kim, “Mesh repairing using topology graphs,”
+  *Journal of Computational Design and Engineering*, 8(1), 251–267 (2021),
+  [doi:10.1093/jcde/qwaa076](https://doi.org/10.1093/jcde/qwaa076).
+
+```python
+from dpVision.meshops import separate_nonmanifold_edges
+
+result = separate_nonmanifold_edges(mesh, edge_partitions={
+    (12, 78): [[105, 207], [301, 412]],
+    (12, 90): [[500], [601, 602]],
+})
+print(result.report.realized_partitions)
+print(result.report.created_vertex_ids)
+```
+
+The report separates input validation/topology indexing, local equality
+components, corner/edge provenance assembly, detached Mesh construction and
+output topology/geometry/attribute validation. The constraint graph adds at
+most one representative link per incident polygon within each equality group,
+so it does not expand high-incidence edges into all polygon pairs. Full-mesh
+indexing, copying and validation still scale with the source mesh. Run
+`.venv/Scripts/python.exe dev/meshops_edge_separation_demo.py
+experiment-results/meshops-edge-separation-review` with a new output directory
+to generate seeded cases, OBJ reload checks and bounded timings over mesh
+size, selected edge count and local incidence. The CPU timings do not describe
+desktop rendering.
+
+Python Console example for a synthetic two-fan fixture:
+
+```python
+import numpy as np
+from dpVision.mesh import Mesh
+from dpVision.meshops import analyze_extended_mesh, separate_nonmanifold_vertices
+from dpVision.globals import AP
+
+source = Mesh.createFromPolygons(
+    np.asarray([[0, 0, 0], [1, 0, 0], [0, 1, 0], [-1, 0, 0], [0, -1, 0]], dtype=np.float32),
+    [[0, 1, 2], [0, 3, 4]])
+before = analyze_extended_mesh(source)
+print(before.vertex_links[0])
+separated = separate_nonmanifold_vertices(source)
+print(separated.source_to_outputs[0], separated.report.fan_assignments)
+print(analyze_extended_mesh(separated.mesh).vertex_links[0])
+AP.addObject(separated.mesh)
+```
+
+`dev/meshops_vertex_separation_demo.py <new-output-directory>` writes synthetic
+source/result OBJ files and JSON reports, reloads each output through the host
+OBJ loader, and records whether distinct coincident vertex identities survive
+serialization. It also reports bounded timings on increasing polygon meshes.
+These CPU timings do not describe desktop rendering.
+
+```python
+import time
+from dpVision.mesh import Mesh
+from dpVision.meshops import analyze_extended_mesh
+
+checked_meshes = [obj for obj in checked() if isinstance(obj, Mesh)]
+if not checked_meshes:
+    raise ValueError("Check a Mesh in the workspace first")
+mesh = checked_meshes[0]
+started = time.perf_counter()
+meshops_diagnostics = analyze_extended_mesh(mesh)  # retained in console namespace
+meshops_elapsed = time.perf_counter() - started
+quality = meshops_diagnostics.triangle_quality
+valid_quality = [q for q in quality if not q.degenerate]
+issues = [v for v in meshops_diagnostics.vertex_links if any(
+    kind not in ("boundary_manifold", "interior_manifold") for kind in v.classifications)]
+print({
+    "vertices": len(mesh.m_vertices), "polygons": mesh.polygonCount(),
+    "triangles": mesh.triangleCount(),
+    "duplicate_coordinate_groups": len(meshops_diagnostics.duplicate_vertex_groups),
+    "duplicate_polygon_groups": len(meshops_diagnostics.duplicate_polygon_groups),
+    "nonmanifold_or_unresolved_vertices": [
+        (v.vertex_id, v.classifications) for v in issues[:50]],
+    "vertex_issue_count": len(issues),
+    "orientation_group_count": len(meshops_diagnostics.orientation_groups),
+    "orientation_contradictions": sum(
+        len(g.contradictory_edges) for g in meshops_diagnostics.orientation_groups),
+    "orientation_barrier_count": len(meshops_diagnostics.orientation_barrier_edges),
+    "degenerate_triangle_count": sum(q.degenerate for q in quality),
+    "minimum_angle_degrees": min((q.minimum_angle_degrees for q in valid_quality), default=None),
+    "median_minimum_angle_degrees": float(np.median(
+        [q.minimum_angle_degrees for q in valid_quality])) if valid_quality else None,
+    "minimum_shape_quality": min((q.shape_quality for q in valid_quality), default=None),
+    "median_shape_quality": float(np.median(
+        [q.shape_quality for q in valid_quality])) if valid_quality else None,
+    "elapsed_seconds": meshops_elapsed,
+})
+```
+
+In the Python Console, `checked()` returns checked workspace objects and
+`meshops_diagnostics` retains the complete report for further inspection.
+Run `.venv/Scripts/python.exe dev/meshops_extended_diagnostics_demo.py` to
+write synthetic OBJ cases, JSON reports and bounded scaling data under the
+versioned `experiment-results/meshops-extended-diagnostics-0.30.0-*` directory.
 
 #### `trace_boundary_edges(boundary_edges) -> (chains, branches)`
 
@@ -1278,3 +2158,72 @@ transform is composed explicitly as
 `mesh_to_grid = inverse(grid_to_world) @ mesh_to_world`; source and projected
 copies are written in world coordinates for inspection. Open the OBJ in
 pyDpVision to inspect it.
+
+#### Reusable edge-repair planning context
+
+`prepare_edge_repair_context(mesh)` validates and indexes authoritative source
+topology once and returns an `EdgeRepairPlanningContext`. The context exposes
+read-only counts and tuples through `source_vertex_count`,
+`source_polygon_count`, `source_nonmanifold_edges`,
+`incident_polygon_ids(edge)`, and `nonmanifold_edge_networks(selected_edges=None)`.
+Network queries return the existing immutable `NonmanifoldEdgeNetwork`
+records. The context does not expose its incidence or corner maps as public
+API.
+
+The context captures an immutable snapshot of vertex coordinates and source
+polygon connectivity. It does not follow later changes to the original Mesh;
+prepare a new context to plan against modified data. A context call can use a
+different selected scope and forced partition request each time. It does not
+retain a prior request. Returned `NonmanifoldEdgeRepairPlan`,
+`AutomaticNonmanifoldEdgeRepairPlan`, and
+`AlternativeNonmanifoldEdgeRepairPlan` values remain usable after the context
+is deleted. Their execution checks are unchanged: canonical plans bind to
+source topology only and can execute with changed coordinates, while automatic
+and alternative plans also bind to source geometry.
+
+The context reuses the canonical, automatic, and alternative algorithms and
+returns their existing plan types. Automatic options are `policy`,
+`max_deviation_deg`, and `min_margin_deg`. Alternative search options are
+`max_evaluations_per_network` and `max_total_evaluations`. Existing standalone
+planner signatures, defaults, behavior, and result types remain unchanged.
+
+`context.preparation_seconds` reports the one-time source validation, indexing,
+and fingerprint preparation. Each returned plan's `phase_seconds` reports only
+that request's work; its `source_indexing` (or canonical input validation)
+entry is zero for context calls. Alternative plans report
+`preparation_count == 0` for a context call and `1` for a standalone call.
+Automatic `feasibility_evaluation_count` and alternative
+`feasibility_evaluation_count` retain their existing meanings. The context is
+a snapshot and does not provide automatic invalidation or a thread-safety
+guarantee.
+
+```python
+from dpVision.meshops import prepare_edge_repair_context
+
+# `mesh` is an already loaded source Mesh, for example the user's Abel mesh.
+context = prepare_edge_repair_context(mesh)
+print(context.source_vertex_count, context.source_polygon_count,
+      context.source_nonmanifold_edges)
+
+canonical = context.plan()
+automatic = context.plan_automatic(policy="conservative")
+alternative = context.plan_alternative(
+    max_evaluations_per_network=4096, max_total_evaluations=20000)
+
+# Reuse the same captured source snapshot for another request.
+restricted = context.plan(selected_edges=context.source_nonmanifold_edges[:2])
+for name, result in (("canonical", canonical), ("automatic", automatic),
+                     ("alternative", alternative), ("restricted", restricted)):
+    phases = dict(result.phase_seconds)
+    print(name, result.feasible, phases.get("planning_total"),
+          getattr(result, "feasibility_evaluation_count", None))
+print("one-time preparation", context.preparation_seconds)
+```
+
+This example does not prescribe or measure Abel partitions. Planning results
+remain proposals; executing a returned plan is an explicit caller action.
+
+Backward compatibility: the reusable context is additive. Standalone planning
+functions and all existing plan execution and timing semantics are preserved;
+only context-based accounting excludes the already incurred one-time
+preparation from per-request timing.

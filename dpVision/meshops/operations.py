@@ -1,6 +1,7 @@
 """Detached, topology-changing cleanup operations for Mesh objects."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import time
 from numbers import Integral
 
 import numpy as np
@@ -24,6 +25,37 @@ class MeshOperationReport:
 	removed_vertex_count: int
 	removed_polygon_count: int
 	warnings: tuple = ()
+	input_triangle_count: int = 0
+	output_triangle_count: int = 0
+	duplicate_groups: tuple = ()
+	removed_polygon_ids: tuple = ()
+	retained_representative_ids: tuple = ()
+	duplicate_to_representative: tuple = ()
+	remaining_opposite_winding_groups: tuple = ()
+	attribute_conflicts: tuple = ()
+	policy: str = ""
+	orientation_groups: tuple = ()
+	orientation_group_barriers: tuple = ()
+	reversed_polygon_ids: tuple = ()
+	orientation_barrier_edges: tuple = ()
+	inconsistent_edges_before: tuple = ()
+	inconsistent_edges_after: tuple = ()
+	contradictory_edges: tuple = ()
+	normal_handling: str = ""
+	elapsed_seconds: float = 0.0
+	retained_ambiguous_duplicates: tuple = ()
+	geometry_changing_removals: tuple = ()
+	edge_incidence_changes: tuple = ()
+	boundary_edges_before: tuple = ()
+	boundary_edges_after: tuple = ()
+	nonmanifold_edges_before: tuple = ()
+	nonmanifold_edges_after: tuple = ()
+	component_count_before: int = 0
+	component_count_after: int = 0
+	eligible_inconsistent_edges_before: tuple = ()
+	eligible_inconsistent_edges_after: tuple = ()
+	parity_contradictions_after: tuple = ()
+	remaining_barrier_edges: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -409,3 +441,435 @@ def remove_degenerate_polygons(mesh, relative_area_tolerance=1e-12):
 	return _make_output(mesh, vertices, tuple(polygons[i] for i in retained),
 		np.arange(len(vertices)), retained, vertex_map, tuple(polygon_old_to_new),
 		"remove_degenerate_polygons")
+
+
+def _cyclic_classes(polygons):
+	"""Return source polygon groups partitioned by cyclic winding class."""
+	from .extended_diagnostics import _canonical_cycle
+
+	groups = {}
+	for polygon_id, row in enumerate(polygons):
+		ids = tuple(int(value) for value in row)
+		forward, reverse = _canonical_cycle(ids)
+		key = min(forward, reverse)
+		groups.setdefault(key, {"same": [], "opposite": []})[
+			"same" if forward == key else "opposite"].append(polygon_id)
+	return tuple((key, tuple(value["same"]), tuple(value["opposite"]))
+		for key, value in sorted(groups.items())
+		if len(value["same"]) + len(value["opposite"]) > 1)
+
+
+def _triangle_groups(mesh, polygon_count):
+	"""Build derived triangle IDs grouped by authoritative source polygon once."""
+	groups = [[] for _ in range(polygon_count)]
+	for triangle_id, polygon_id in enumerate(_triangle_polygon_ids(mesh, polygon_count)):
+		groups[int(polygon_id)].append(triangle_id)
+	return tuple(tuple(ids) for ids in groups)
+
+
+def _same_values(left, right):
+	return np.array_equal(left, right, equal_nan=True)
+
+
+def _polygon_triangle_attributes_match(mesh, left_id, right_id, *, opposite=False,
+									   triangle_groups):
+	"""Compare face rows by triangle connectivity, correcting opposite normals."""
+	left_tris, right_tris = triangle_groups[left_id], triangle_groups[right_id]
+	left_faces, right_faces = np.asarray(mesh.m_faces), np.asarray(mesh.m_faces)
+	left_by_key = {tuple(sorted(int(v) for v in left_faces[t])): t for t in left_tris}
+	right_by_key = {tuple(sorted(int(v) for v in right_faces[t])): t for t in right_tris}
+	matched = left_by_key.keys() == right_by_key.keys()
+	conflicts = []
+	for name in ("m_fcolors", "m_fnormals"):
+		array = np.asarray(getattr(mesh, name))
+		if not array.size:
+			continue
+		left_rows = array[list(left_tris)]
+		right_rows = array[list(right_tris)]
+		if matched:
+			for key, left_tid in left_by_key.items():
+				right_tid = right_by_key[key]
+				candidate = array[right_tid]
+				if name == "m_fnormals" and opposite:
+					candidate = -candidate
+				if not _same_values(array[left_tid], candidate):
+					conflicts.append(name)
+			continue
+		# Different quad diagonals have no one-to-one triangle correspondence.
+		# Uniform per-polygon values remain comparable; otherwise reject by default.
+		if (len(left_rows) and len(right_rows)
+				and all(_same_values(left_rows[0], row) for row in left_rows[1:])
+				and all(_same_values(right_rows[0], row) for row in right_rows[1:])):
+			right_value = right_rows[0]
+			if name == "m_fnormals" and opposite:
+				right_value = -right_value
+			if _same_values(left_rows[0], right_value):
+				continue
+		conflicts.append(name)
+	return tuple(conflicts)
+
+
+def _polygon_texture_conflict(mesh, left_id, right_id, triangle_groups,
+							  triangle_signatures, polygons):
+	"""Compare source-vertex to effective UV associations independent of face order."""
+	coordinates = np.asarray(mesh.m_tcoords)
+	indices = np.asarray(mesh.m_tindices)
+	if not coordinates.size or not indices.size:
+		return None
+	faces = np.asarray(mesh.m_faces)
+	if (len(polygons[left_id]) == 4 and len(polygons[right_id]) == 4
+			and triangle_signatures[left_id] != triangle_signatures[right_id]):
+		return "m_tindices:alternate_diagonal_interpolation"
+	associations = []
+	for polygon_id in (left_id, right_id):
+		by_vertex = {}
+		for triangle_id in triangle_groups[polygon_id]:
+			for vertex_id, uv_id in zip(faces[triangle_id], indices[triangle_id]):
+				vertex_id, uv_id = int(vertex_id), int(uv_id)
+				by_vertex.setdefault(vertex_id, set()).add(uv_id)
+		# Every source corner must have one unambiguous UV value across its derived
+		# triangles. A seam on the internal quad diagonal is not representable here.
+		polygon_vertices = tuple(int(v) for v in polygons[polygon_id])
+		if any(vertex not in by_vertex or len(by_vertex[vertex]) != 1
+				for vertex in polygon_vertices):
+			return "m_tindices"
+		associations.append({vertex: coordinates[next(iter(by_vertex[vertex]))]
+			for vertex in polygon_vertices})
+		if set(associations[-1]) != set(polygon_vertices):
+			return "m_tindices"
+	if associations[0].keys() != associations[1].keys():
+		return "m_tindices"
+	if any(not _same_values(associations[0][vertex], associations[1][vertex])
+			for vertex in associations[0]):
+		return "m_tindices"
+	return None
+
+
+def _is_planar_convex_quad(row, vertices):
+	"""Conservatively certify that either quad diagonal covers the same flat disk."""
+	p = np.asarray(vertices[np.asarray(row, dtype=np.int64)], dtype=np.float64)
+	extent = float(np.max(np.ptp(p, axis=0)))
+	if not np.isfinite(extent) or extent <= 0:
+		return False
+	area_vectors = [np.cross(p[(i + 1) % 4] - p[i], p[(i + 2) % 4] - p[i])
+		for i in range(4)]
+	area_norms = [float(np.linalg.norm(value)) for value in area_vectors]
+	if min(area_norms) <= np.finfo(np.float64).eps * extent * extent * 64:
+		return False
+	normal = area_vectors[0] / area_norms[0]
+	length_tolerance = np.finfo(np.float64).eps * extent * 128
+	area_tolerance = np.finfo(np.float64).eps * extent * extent * 128
+	if any(abs(float(np.dot(point - p[0], normal))) > length_tolerance for point in p[1:]):
+		return False
+	signs = [float(np.dot(value, normal)) for value in area_vectors]
+	return all(value > area_tolerance for value in signs) or all(value < -area_tolerance for value in signs)
+
+
+def _duplicate_attribute_conflicts(mesh, removal_map, triangle_groups, opposite_pairs,
+								   triangle_signatures, polygons):
+	conflicts = []
+	opposite = set(opposite_pairs)
+	for removed_id, representative_id in sorted(removal_map.items()):
+		is_opposite = (removed_id, representative_id) in opposite
+		face_conflicts = _polygon_triangle_attributes_match(mesh, representative_id,
+			removed_id, opposite=is_opposite, triangle_groups=triangle_groups)
+		conflicts.extend(((removed_id, representative_id), name) for name in face_conflicts)
+		conflict = _polygon_texture_conflict(mesh, representative_id,
+			removed_id, triangle_groups, triangle_signatures, polygons)
+		if conflict:
+			conflicts.append(((removed_id, representative_id), conflict))
+	return tuple(conflicts)
+
+
+def _polygon_topology_summary(polygons):
+	"""Count source-edge incidence/components without expanding high-valence adjacency."""
+	parent = list(range(len(polygons)))
+	rank = [0] * len(polygons)
+	incidence = {}
+	def find(value):
+		while parent[value] != value:
+			parent[value] = parent[parent[value]]
+			value = parent[value]
+		return value
+	def union(left, right):
+		left_root, right_root = find(left), find(right)
+		if left_root == right_root:
+			return
+		if rank[left_root] < rank[right_root]:
+			left_root, right_root = right_root, left_root
+		parent[right_root] = left_root
+		if rank[left_root] == rank[right_root]:
+			rank[left_root] += 1
+	for polygon_id, polygon in enumerate(polygons):
+		seen_edges = set()
+		for index, a_value in enumerate(polygon):
+			a, b = int(a_value), int(polygon[(index + 1) % len(polygon)])
+			if a == b:
+				continue
+			edge = (a, b) if a < b else (b, a)
+			if edge in seen_edges:
+				continue
+			seen_edges.add(edge)
+			incident = incidence.setdefault(edge, [])
+			if incident:
+				union(polygon_id, incident[0])
+			incident.append(polygon_id)
+	components = len({find(polygon_id) for polygon_id in range(len(polygons))})
+	return (incidence, components,
+		tuple(sorted(edge for edge, ids in incidence.items() if len(ids) == 1)),
+		tuple(sorted(edge for edge, ids in incidence.items() if len(ids) > 2)))
+
+
+def remove_duplicate_polygons(mesh, *, opposite_winding="preserve",
+							  attribute_conflicts="reject",
+							  triangulation_conflicts="preserve"):
+	"""Remove cyclic duplicate source polygons without welding vertices.
+
+	Same-winding duplicates are reduced to the lowest source ID per safely
+	equivalent triangulation subset. By default,
+	opposite-winding classes remain separate and are reported; pass
+	``opposite_winding="collapse"`` to retain only the lowest ID across both.
+	Alternate quad diagonals are removed only when the quads are certified planar
+	and convex. Ambiguous/nonplanar alternate diagonals are retained by default;
+	``triangulation_conflicts="representative"`` explicitly allows removal using
+	the lowest-ID representative's piecewise-planar surface. Conflicting face or
+	texture associations reject by default. Explicitly selecting
+	``attribute_conflicts="representative"`` keeps the lowest-ID representative's
+	rows. Opposite-winding face normals are compared after sign reversal.
+	Vertex arrays and unused vertices retain their IDs and order.
+	"""
+	if opposite_winding not in ("preserve", "collapse"):
+		raise ValueError("opposite_winding must be 'preserve' or 'collapse'")
+	if attribute_conflicts not in ("reject", "representative"):
+		raise ValueError("attribute_conflicts must be 'reject' or 'representative'")
+	if triangulation_conflicts not in ("preserve", "representative"):
+		raise ValueError("triangulation_conflicts must be 'preserve' or 'representative'")
+	started = time.perf_counter()
+	vertices, polygons = _validate_input_mesh(mesh)
+	classes = _cyclic_classes(polygons)
+	triangle_groups = _triangle_groups(mesh, len(polygons))
+	triangle_signatures = tuple(frozenset(
+		tuple(sorted(int(v) for v in mesh.m_faces[tid]))
+		for tid in group) for group in triangle_groups)
+	removed_to_rep = {}
+	opposite_pairs = set()
+	ambiguous = []
+	geometry_changes = []
+	def signature(polygon_id):
+		return triangle_signatures[polygon_id]
+	def can_remove(key, polygon_id, representative):
+		triangulation_equal = signature(representative) == signature(polygon_id)
+		planar_convex_equivalent = (len(polygons[representative]) == 4
+			and _is_planar_convex_quad(polygons[representative], vertices)
+			and _is_planar_convex_quad(polygons[polygon_id], vertices))
+		if (not triangulation_equal and not planar_convex_equivalent
+				and triangulation_conflicts == "preserve"):
+			ambiguous.append((key, polygon_id, representative, "alternate_quad_diagonal"))
+			return False
+		if not triangulation_equal and not planar_convex_equivalent:
+			geometry_changes.append((polygon_id, representative, "alternate_quad_diagonal"))
+		return True
+
+	for key, same, opposite in classes:
+		classes_to_process = ((tuple(sorted(same + opposite)),) if
+			opposite_winding == "collapse" else (same, opposite))
+		opposite_ids = set(opposite)
+		for winding_class in classes_to_process:
+			if not winding_class:
+				continue
+			ordered = tuple(sorted(winding_class))
+			all_planar_quads = all(len(polygons[pid]) == 4 and
+				_is_planar_convex_quad(polygons[pid], vertices) for pid in ordered)
+			if (triangulation_conflicts == "representative" or all_planar_quads):
+				buckets = (ordered,)
+			else:
+				by_signature = {}
+				for pid in ordered:
+					by_signature.setdefault(signature(pid), []).append(pid)
+				buckets = tuple(tuple(ids) for ids in by_signature.values())
+				if len(buckets) > 1:
+					first_representative = ordered[0]
+					for bucket in buckets[1:]:
+						ambiguous.append((key, bucket[0], first_representative,
+							"alternate_quad_diagonal"))
+			for bucket in buckets:
+				representative = bucket[0]
+				for polygon_id in bucket[1:]:
+					if not can_remove(key, polygon_id, representative):
+						continue
+					removed_to_rep[polygon_id] = representative
+					if ((polygon_id in opposite_ids) != (representative in opposite_ids)):
+						opposite_pairs.add((polygon_id, representative))
+	conflicts = _duplicate_attribute_conflicts(mesh, removed_to_rep,
+		triangle_groups, opposite_pairs, triangle_signatures, polygons)
+	if conflicts and attribute_conflicts == "reject":
+		raise ValueError("duplicate polygons have conflicting face/texture attributes: "
+			+ repr(conflicts))
+	retained = tuple(i for i in range(len(polygons)) if i not in removed_to_rep)
+	result = _make_retained_polygon_result(mesh, vertices, polygons, retained,
+		compact_vertices=False, operation="remove_duplicate_polygons")
+	retained_reps = tuple((key,
+		tuple(pid for pid in same if pid not in removed_to_rep),
+		tuple(pid for pid in opposite if pid not in removed_to_rep))
+		for key, same, opposite in classes)
+	remaining = tuple((key, same_reps, opposite_reps)
+		for key, same_reps, opposite_reps in retained_reps
+		if same_reps and opposite_reps)
+	active_representatives = tuple(sorted({pid for _, same_reps, opposite_reps in retained_reps
+		for pid in same_reps + opposite_reps}))
+	before_incidence, before_components, before_boundary, before_nonmanifold = (
+		_polygon_topology_summary(polygons))
+	after_incidence, after_components, after_boundary, after_nonmanifold = (
+		_polygon_topology_summary(result.mesh.getPolygons()))
+	incidence_changes = tuple((edge, len(before_incidence.get(edge, ())),
+		len(after_incidence.get(edge, ()))) for edge in sorted(
+		set(before_incidence) | set(after_incidence))
+		if len(before_incidence.get(edge, ())) != len(after_incidence.get(edge, ())))
+	result = replace(result, report=MeshOperationReport(
+		operation="remove_duplicate_polygons", vertex_count_before=len(vertices),
+		vertex_count_after=len(result.mesh.m_vertices), polygon_count_before=len(polygons),
+		polygon_count_after=result.mesh.polygonCount(), removed_vertex_count=0,
+		removed_polygon_count=len(removed_to_rep),
+		input_triangle_count=len(mesh.m_faces), output_triangle_count=len(result.mesh.m_faces),
+		duplicate_groups=classes, removed_polygon_ids=tuple(sorted(removed_to_rep)),
+		retained_representative_ids=active_representatives,
+		duplicate_to_representative=tuple(sorted(removed_to_rep.items())),
+		remaining_opposite_winding_groups=remaining, attribute_conflicts=conflicts,
+		policy=f"opposite_winding={opposite_winding}; attribute_conflicts={attribute_conflicts}; triangulation_conflicts={triangulation_conflicts}",
+		retained_ambiguous_duplicates=tuple(ambiguous),
+		geometry_changing_removals=tuple(geometry_changes),
+		edge_incidence_changes=incidence_changes,
+		boundary_edges_before=before_boundary,
+		boundary_edges_after=after_boundary,
+		nonmanifold_edges_before=before_nonmanifold,
+		nonmanifold_edges_after=after_nonmanifold,
+		component_count_before=before_components,
+		component_count_after=after_components,
+		warnings=result.report.warnings, elapsed_seconds=time.perf_counter()-started))
+	return result
+
+
+def orient_polygons_consistently(mesh, *, vertex_normals="preserve",
+								 face_normals="preserve"):
+	"""Return detached polygons with consistent relative winding per eligible group.
+
+	Contradictory parity systems reject the whole operation. Nonmanifold and
+	malformed edges remain barriers. Each orientable group chooses the parity
+	complement with fewer reversals; ties keep its lowest source polygon ID fixed.
+	Quad reversal keeps vertex zero fixed, preserving the host's 0-to-2 fan
+	diagonal. ``vertex_normals`` and ``face_normals`` independently accept
+	``"preserve"`` (default) or ``"recompute"``. Preserved vertex normals may
+	encode external smoothing and can disagree with changed polygon winding;
+	``"recompute"`` explicitly generates area-weighted normals with the host's
+	``Mesh.calcVN()``. Preserved face normals are remapped to their geometric
+	subtriangles and negated for reversed winding; recomputation uses
+	``Mesh.calcFN()``. Populated texture associations are rejected because their
+	corner remapping is not defined here.
+	"""
+	from .extended_diagnostics import _orientation_groups
+
+	started = time.perf_counter()
+	if vertex_normals not in ("preserve", "recompute"):
+		raise ValueError("vertex_normals must be 'preserve' or 'recompute'")
+	if face_normals not in ("preserve", "recompute"):
+		raise ValueError("face_normals must be 'preserve' or 'recompute'")
+	vertices, polygons = _validate_input_geometry(mesh)
+	if np.asarray(mesh.m_tcoords).size or np.asarray(mesh.m_tindices).size:
+		raise ValueError("orientation does not support populated texture coordinates or indices")
+	_validate_attributes(mesh)
+	topology = analyze_topology(mesh)
+	groups, barriers = _orientation_groups(mesh, topology)
+	contradictions = tuple(sorted({edge for group in groups for edge in group.contradictory_edges}))
+	if contradictions:
+		raise ValueError("orientation parity is contradictory on edges " + repr(contradictions))
+	reversed_ids = set()
+	group_ids = []
+	for group in groups:
+		assignment = set(group.reversed_polygon_ids)
+		complement = set(group.polygon_ids) - assignment
+		if len(complement) < len(assignment):
+			assignment = complement
+		elif len(complement) == len(assignment) and group.polygon_ids[0] in assignment:
+			assignment = complement
+		reversed_ids.update(assignment)
+		group_ids.append(group.polygon_ids)
+	oriented = []
+	for polygon_id, polygon in enumerate(polygons):
+		ids = np.asarray(polygon)
+		if polygon_id in reversed_ids:
+			ids = np.concatenate((ids[:1], ids[:0:-1]))
+		oriented.append(ids)
+	result = _make_retained_polygon_result(mesh, vertices, polygons, range(len(polygons)),
+		compact_vertices=False, operation="orient_polygons_consistently")
+	if mesh.hasPolygonTopology():
+		result.mesh.setPolygons(oriented)
+	else:
+		result.mesh.m_faces = np.asarray(oriented, dtype=np.asarray(mesh.m_faces).dtype).reshape((-1, 3))
+	# Match derived triangles by their undirected vertex set, preserving per-face
+	# color association and reversing face-normal direction where needed.
+	old_by_poly = _triangle_groups(mesh, len(polygons))
+	new_by_poly = _triangle_groups(result.mesh, len(polygons))
+	old_faces = np.asarray(mesh.m_faces)
+	new_faces = np.asarray(result.mesh.m_faces)
+	triangle_map = np.empty(len(old_faces), dtype=np.int64)
+	for pid in range(len(polygons)):
+		available = set(new_by_poly[pid])
+		for old_tid in old_by_poly[pid]:
+			key = tuple(sorted(int(v) for v in old_faces[old_tid]))
+			match = next(tid for tid in sorted(available)
+				if tuple(sorted(int(v) for v in new_faces[tid])) == key)
+			available.remove(match)
+			triangle_map[old_tid] = match
+	if np.asarray(mesh.m_fcolors).size:
+		colors = np.empty_like(mesh.m_fcolors)
+		colors[triangle_map] = mesh.m_fcolors
+		result.mesh.m_fcolors = colors
+	if face_normals == "recompute":
+		result.mesh.calcFN()
+	elif np.asarray(mesh.m_fnormals).size:
+		normals = np.empty_like(mesh.m_fnormals)
+		for polygon_id, triangle_ids in enumerate(old_by_poly):
+			for old_tid in triangle_ids:
+				new_tid = int(triangle_map[old_tid])
+				normals[new_tid] = (-mesh.m_fnormals[old_tid] if polygon_id in reversed_ids
+				else mesh.m_fnormals[old_tid])
+		result.mesh.m_fnormals = normals
+	if vertex_normals == "recompute":
+		result.mesh.calcVN()
+	elif np.asarray(mesh.m_vnormals).size:
+		result.mesh.m_vnormals = np.array(mesh.m_vnormals, copy=True)
+	result.mesh._invalidate_render_cache()
+	post = analyze_topology(result.mesh)
+	if (topology.edges != post.edges or topology.edge_to_polygons != post.edge_to_polygons
+			or topology.components != post.components):
+		raise RuntimeError("orientation changed edge incidence or polygon components")
+	post_groups, _ = _orientation_groups(result.mesh, post)
+	remaining_conflicts = tuple(sorted(edge for group in post_groups
+		for edge in group.contradictory_edges))
+	barrier_set = set(barriers)
+	eligible_before = tuple(edge for edge in topology.inconsistent_orientation_edges
+		if edge not in barrier_set)
+	actual_after = post.inconsistent_orientation_edges
+	eligible_after = tuple(edge for edge in actual_after if edge not in barrier_set)
+	result = replace(result, report=MeshOperationReport(
+		operation="orient_polygons_consistently", vertex_count_before=len(vertices),
+		vertex_count_after=len(vertices), polygon_count_before=len(polygons),
+		polygon_count_after=len(polygons), removed_vertex_count=0, removed_polygon_count=0,
+		input_triangle_count=len(mesh.m_faces), output_triangle_count=len(result.mesh.m_faces),
+		policy="relative orientation; minimum reversals per barrier-separated group; reject contradictions",
+		orientation_groups=tuple(group_ids), reversed_polygon_ids=tuple(sorted(reversed_ids)),
+		orientation_group_barriers=tuple(group.barrier_edges for group in groups),
+		orientation_barrier_edges=barriers,
+		inconsistent_edges_before=topology.inconsistent_orientation_edges,
+		inconsistent_edges_after=actual_after,
+		eligible_inconsistent_edges_before=eligible_before,
+		eligible_inconsistent_edges_after=eligible_after,
+		parity_contradictions_after=remaining_conflicts,
+		remaining_barrier_edges=barriers,
+		contradictory_edges=contradictions,
+		normal_handling=f"vertex_normals={vertex_normals}; face_normals={face_normals}; preserved face normals remapped by subtriangle connectivity",
+		warnings=result.report.warnings, elapsed_seconds=time.perf_counter()-started))
+	if eligible_after or remaining_conflicts:
+		raise RuntimeError("orientation output retains eligible inconsistent edges "
+			+ repr(eligible_after) + "; parity contradictions " + repr(remaining_conflicts))
+	return result

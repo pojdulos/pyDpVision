@@ -2,6 +2,11 @@
 
 Public version numbering continues from the original 1.0.0 baseline.
 
+## [1.38.0] - Introduce mesh topology diagnostics and nonmanifold repair
+
+- Extend mesh diagnostics and add duplicate polygon removal, consistent orientation, and controlled vertex welding and separation.
+- Add nonmanifold edge separation, repair planning, bounded alternative partition search and automated repair.
+
 ## [1.29.0] - Extend mesh subdivision, surface analysis and scripting
 
 - Add bidirectional surface overlap analysis, constrained local face splitting and topology-preserving nonmanifold subdivision.

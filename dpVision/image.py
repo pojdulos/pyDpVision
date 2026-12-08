@@ -62,6 +62,16 @@ class Image(Object, QImage):
         """Return one detached copy of this image scene object."""
         return Image(self)
 
+    def _new_deep_copy(self):
+        """Initialize both Qt image storage and the scene-object base."""
+        return Image(image=self)
+
+    def _copy_attribute(self, name, value, memo):
+        """Use Qt's copy constructor for image storage, then copy other data."""
+        if name == "imageRGBA":
+            return QImage(value)
+        return super()._copy_attribute(name, value, memo)
+
     # def copy(self, x, y, w, h):
     #     return Image(super().copy(x, y, w, h))
 

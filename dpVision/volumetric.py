@@ -1,4 +1,6 @@
 import itertools
+import copy
+from PyQt5.QtCore import pyqtSignal
 from math import *
 from PyQt5.QtGui import *
 from PyQt5.QtWidgets import *
@@ -6,8 +8,6 @@ from OpenGL.GL import *
 import numpy as np
 import matplotlib.pyplot as plt
 import cv2
-import os
-import pydicom
 from scipy.ndimage import map_coordinates
 from tqdm import tqdm
 
@@ -46,9 +46,81 @@ class SliceMetadata():
 		return self.__str__()
 	
 class Volumetric(Object):
+	voiChanged = pyqtSignal()
+
+	def get_voi_bounds(self):
+		"""Return inclusive (minimum, maximum) voxel bounds in X, Y, Z order."""
+		return tuple((int(getattr(self, 'm_min' + axis)), int(getattr(self, 'm_max' + axis)))
+			for axis in ('Column', 'Row', 'Slice'))
+
+	def set_voi_bounds(self, bounds):
+		"""Set inclusive X/Y/Z bounds atomically; reject empty or out-of-grid VOIs."""
+		values = np.asarray(bounds)
+		if values.shape != (3, 2) or not np.all(np.isfinite(values)) or not np.all(values == np.floor(values)):
+			raise ValueError('VOI requires three pairs of integer voxel indices.')
+		values = values.astype(int)
+		for (low, high), size in zip(values, self.shape[::-1]):
+			if not 0 <= low <= high < size:
+				raise ValueError('VOI bounds must be ordered and inside the volume.')
+		if tuple(map(tuple, values)) == self.get_voi_bounds():
+			return
+		for axis, (low, high) in zip(('Column', 'Row', 'Slice'), values):
+			setattr(self, 'm_min' + axis, int(low))
+			setattr(self, 'm_max' + axis, int(high))
+		self.voiChanged.emit()
+
+	def reset_voi(self):
+		"""Select the entire voxel grid."""
+		self.set_voi_bounds([(0, size - 1) for size in self.shape[::-1]])
+
+	def extract_voi(self):
+		"""Copy the selected box without resampling, preserving per-slice geometry.
+
+		The returned object is detached. Add it beside this volume to retain the
+		same scene hierarchy transformation. Display filters do not alter voxels.
+		"""
+		bounds = self.get_voi_bounds()
+		for (low, high), size in zip(bounds, self.shape[::-1]):
+			if not 0 <= low <= high < size:
+				raise ValueError('VOI bounds must be ordered and inside the volume.')
+		(x0, x1), (y0, y1), (z0, z1) = bounds
+		result = Volumetric()
+		result.label = self.label + '_VOI'
+		result.description = self.description
+		# Slice first to avoid materializing the entire source for list-backed data.
+		result.m_volume = np.stack([np.asarray(layer)[y0:y1+1, x0:x1+1]
+			for layer in self.m_volume[z0:z1+1]])
+		result.shape = result.m_volume.shape
+		_origin, basis, spacing = self.get_volume_geometry()
+		if len(self.metadata) == self.shape[0]:
+			result.metadata = copy.deepcopy(self.metadata[z0:z1+1])
+			for meta in result.metadata:
+				offset = (np.asarray(meta.axis_x) * spacing[0] * x0
+					+ np.asarray(meta.axis_y) * spacing[1] * y0)
+				meta.image_position_patient = (np.asarray(meta.image_position_patient) + offset).tolist()
+		else:
+			result.metadata = self._build_metadata_for_grid(
+				self.voxel_to_world([x0, y0, z0]), basis, spacing, result.shape)
+		result.copy_dicom_state_from(self, preserve_original_tags=False)
+		# Keep only the selected source headers; export regenerates pixels and
+		# geometry because this is explicitly marked as a derived volume.
+		result._dicom_original_datasets = copy.deepcopy(self._dicom_original_datasets[z0:z1+1])
+		result.m_dicom_files = []
+		result.adjustMinMax()
+		for name in ('m_minDisplWin', 'm_maxDisplWin', 'm_filters', 'm_fcolors',
+			'm_fastDraw', 'm_renderBoxes', 'm_renderSplats', 'm_splat_transparent',
+			'm_splat_scale', 'm_splat_tint', 'm_splat_additive', 'm_splat_hq_sort'):
+			setattr(result, name, copy.deepcopy(getattr(self, name)))
+		return result
+
 	def __init__(self, parent=None):
 		super( Volumetric, self ).__init__( parent )
 		self.m_dicom_files = []
+		self._dicom_original_datasets = []
+		self._dicom_metadata_overrides = {}
+		self._dicom_metadata_modified = False
+		self._dicom_geometry_modified = False
+		self._dicom_pixel_data_modified = False
 		self.m_volume = [[[]]]
 		self.i = 0
 		self.v_vbo = None
@@ -100,6 +172,105 @@ class Volumetric(Object):
 			[1.0, 1.0, 1.0]]
 
 		self.m_shape = (0,0,0)
+
+	def set_original_dicom_series(self, dicom_datasets, dicom_files=None, preserve_original_tags=True):
+		"""Store source DICOM datasets so export can preserve untouched tags."""
+		self._dicom_original_datasets = [copy.deepcopy(ds) for ds in (dicom_datasets or [])]
+		if dicom_files is not None:
+			self.m_dicom_files = list(dicom_files)
+		if not preserve_original_tags:
+			self._dicom_original_datasets = []
+		self._dicom_metadata_modified = False
+		self._dicom_geometry_modified = False
+		self._dicom_pixel_data_modified = False
+
+	def copy_dicom_state_from(self, other, preserve_original_tags=None):
+		"""Copy DICOM-related source information from another volume."""
+		if other is None:
+			self.m_dicom_files = []
+			self._dicom_original_datasets = []
+			self._dicom_metadata_overrides = {}
+			self._dicom_metadata_modified = False
+			self._dicom_geometry_modified = False
+			self._dicom_pixel_data_modified = False
+			return
+
+		self.m_dicom_files = list(getattr(other, "m_dicom_files", []))
+		source_datasets = getattr(other, "_dicom_original_datasets", [])
+		if preserve_original_tags is False:
+			source_datasets = []
+		self._dicom_original_datasets = [copy.deepcopy(ds) for ds in source_datasets]
+		self._dicom_metadata_overrides = dict(getattr(other, "_dicom_metadata_overrides", {}))
+		self._dicom_metadata_modified = bool(getattr(other, "_dicom_metadata_modified", False))
+		self._dicom_geometry_modified = bool(getattr(other, "_dicom_geometry_modified", False))
+		self._dicom_pixel_data_modified = bool(getattr(other, "_dicom_pixel_data_modified", False))
+		if preserve_original_tags is None:
+			preserve_original_tags = True
+		if not preserve_original_tags:
+			self._dicom_original_datasets = []
+			self._dicom_geometry_modified = True
+			self._dicom_pixel_data_modified = True
+
+	def mark_dicom_metadata_modified(self):
+		"""Mark the volume as metadata-edited without implying data or geometry changes."""
+		self._dicom_metadata_modified = True
+		self.modified = True
+
+	def mark_dicom_geometry_modified(self):
+		"""Mark the volume geometry as changed relative to the source DICOM series."""
+		self._dicom_geometry_modified = True
+		self.modified = True
+
+	def mark_dicom_pixel_data_modified(self):
+		"""Mark voxel values as changed relative to the source DICOM series."""
+		self._dicom_pixel_data_modified = True
+		self.modified = True
+
+	def has_dicom_metadata_modifications(self):
+		"""Return True when only metadata fields were edited."""
+		return bool(self._dicom_metadata_modified)
+
+	def has_dicom_geometry_modifications(self):
+		"""Return True when spatial metadata no longer matches the source series."""
+		return bool(self._dicom_geometry_modified)
+
+	def has_dicom_pixel_data_modifications(self):
+		"""Return True when voxel values no longer match the source series."""
+		return bool(self._dicom_pixel_data_modified)
+
+	def requires_derived_dicom_export(self):
+		"""Return True when export should be marked as a derived CT series."""
+		return self.has_dicom_geometry_modifications() or self.has_dicom_pixel_data_modifications()
+
+	def can_export_with_original_dicom_tags(self):
+		"""Return True when source DICOM headers may still seed the export."""
+		return bool(self._dicom_original_datasets)
+
+	def get_original_dicom_datasets(self):
+		"""Return deep-copied source DICOM datasets kept for export."""
+		return [copy.deepcopy(ds) for ds in self._dicom_original_datasets]
+
+	def get_dicom_metadata_value(self, tag_name, default=""):
+		"""Return one DICOM metadata value, preferring user overrides over source tags."""
+		if tag_name in self._dicom_metadata_overrides:
+			return self._dicom_metadata_overrides[tag_name]
+		if self._dicom_original_datasets:
+			return getattr(self._dicom_original_datasets[0], tag_name, default)
+		return default
+
+	def set_dicom_metadata_overrides(self, overrides):
+		"""Store user-edited DICOM metadata fields that should override source values on save."""
+		normalized = {}
+		for key, value in (overrides or {}).items():
+			if value is None:
+				continue
+			normalized[str(key)] = value
+		self._dicom_metadata_overrides.update(normalized)
+		self.mark_dicom_metadata_modified()
+
+	def get_dicom_metadata_overrides(self):
+		"""Return the current per-series DICOM metadata overrides."""
+		return dict(self._dicom_metadata_overrides)
 	
 	@property
 	def shape(self):
@@ -120,6 +291,7 @@ class Volumetric(Object):
 		
 		sigma = 3  # Parametr sigma kontroluje stopień rozmycia
 		self.m_volume = gaussian_filter(self.m_volume, sigma=sigma)
+		self.mark_dicom_pixel_data_modified()
 
 	def aply_window(self, x, c, w, ymin=0.0, ymax=1.0):
 		'''	windowing C.11.2.1.2.1 Default LINEAR Function
@@ -712,7 +884,7 @@ class Volumetric(Object):
 			target_spacing_xyz=target_spacing_xyz,
 			target_shape_zyx=output_volume.shape,
 		)
-		resampled.m_dicom_files = list(self.m_dicom_files)
+		resampled.copy_dicom_state_from(self, preserve_original_tags=False)
 		resampled.adjustMinMax()
 		if return_valid_mask:
 			return resampled, valid_volume
@@ -1002,6 +1174,7 @@ class Volumetric(Object):
 			target_spacing_xyz=np.asarray(target_spacing_xyz, dtype=np.float32),
 			target_shape_zyx=merged_volume.shape,
 		)
+		merged.copy_dicom_state_from(source_volumes[0], preserve_original_tags=False)
 		merged.adjustMinMax()
 		return merged
 
@@ -1059,6 +1232,7 @@ class Volumetric(Object):
 			target_spacing_xyz=target_spacing_xyz,
 			target_shape_zyx=merged_volume.shape,
 		)
+		merged.copy_dicom_state_from(reference_volume, preserve_original_tags=False)
 		merged.adjustMinMax()
 		return merged
 
@@ -1278,9 +1452,9 @@ class Volumetric(Object):
 
 		glUniform1i(glGetUniformLocation(self.splat_shader, "factor"), factor)
 
-		first_slice  = factor * int(self.m_minSlice  / factor)
-		first_row    = factor * int(self.m_minRow    / factor)
-		first_column = factor * int(self.m_minColumn / factor)
+		first_slice  = int(self.m_minSlice)
+		first_row    = int(self.m_minRow)
+		first_column = int(self.m_minColumn)
 
 		subvolume = [
 			s[first_row:self.m_maxRow+1:factor, first_column:self.m_maxColumn+1:factor]
@@ -1369,9 +1543,9 @@ class Volumetric(Object):
 		glDisable(GL_PROGRAM_POINT_SIZE)
 
 	def _build_hq_splat_points(self, factor, modelview):
-		first_slice  = factor * int(self.m_minSlice  / factor)
-		first_row    = factor * int(self.m_minRow    / factor)
-		first_column = factor * int(self.m_minColumn / factor)
+		first_slice  = int(self.m_minSlice)
+		first_row    = int(self.m_minRow)
+		first_column = int(self.m_minColumn)
 
 		point_blocks = []
 		for true_index in range(first_slice, self.m_maxSlice + 1, factor):
@@ -1551,9 +1725,9 @@ class Volumetric(Object):
 			factor = 8
 		glUniform1i(glGetUniformLocation(self.wboit_splat_shader, 'factor'), factor)
 
-		first_slice  = factor * int(self.m_minSlice  / factor)
-		first_row    = factor * int(self.m_minRow    / factor)
-		first_column = factor * int(self.m_minColumn / factor)
+		first_slice  = int(self.m_minSlice)
+		first_row    = int(self.m_minRow)
+		first_column = int(self.m_minColumn)
 
 		subvolume = [
 			s[first_row:self.m_maxRow+1:factor, first_column:self.m_maxColumn+1:factor]
@@ -1709,9 +1883,9 @@ class Volumetric(Object):
 		factor_loc = glGetUniformLocation(self.shader_program, "factor")
 		glUniform1i( factor_loc, factor )
 		
-		first_slice = factor*int(self.m_minSlice/factor)
-		first_row = factor*int(self.m_minRow/factor)
-		first_column = factor*int(self.m_minColumn/factor)
+		first_slice = int(self.m_minSlice)
+		first_row = int(self.m_minRow)
+		first_column = int(self.m_minColumn)
 
 		# subvolume = self.m_volume[
 		# 	first_slice:self.m_maxSlice+1:factor,
@@ -1885,9 +2059,9 @@ class Volumetric(Object):
 
 		# 1. ROI
 		_set_progress(5, "Wycinam ROI...")
-		first_slice = factor * int(self.m_minSlice / factor)
-		first_row   = factor * int(self.m_minRow    / factor)
-		first_col   = factor * int(self.m_minColumn / factor)
+		first_slice = int(self.m_minSlice)
+		first_row   = int(self.m_minRow)
+		first_col   = int(self.m_minColumn)
 		image = np.array([
 			s[first_row:self.m_maxRow+1, first_col:self.m_maxColumn+1]
 			for s in self.m_volume[first_slice:self.m_maxSlice+1]
@@ -1978,14 +2152,14 @@ class Volumetric(Object):
 			for i in tqdm(range(len(self.m_volume)), desc='Processing'):
 				self.m_min = min(self.m_min, np.min(self.m_volume[i]))
 				self.m_max = max(self.m_max, np.max(self.m_volume[i]))
-		self.m_minDisplWin = winMin if winMin else self.m_min
-		self.m_maxDisplWin = winMax if winMax else self.m_max
-		self.m_minSlice = min_slice if min_slice else 0
-		self.m_maxSlice = max_slice if max_slice else self.shape[0]-1
-		self.m_minRow = min_row if min_row else 0
-		self.m_maxRow = max_row if max_row else self.shape[1]-1
-		self.m_minColumn = min_column if min_column else 0
-		self.m_maxColumn = max_column if max_column else self.shape[2]-1
+		self.m_minDisplWin = winMin if winMin is not None else self.m_min
+		self.m_maxDisplWin = winMax if winMax is not None else self.m_max
+		self.m_minSlice = min_slice if min_slice is not None else 0
+		self.m_maxSlice = max_slice if max_slice is not None else self.shape[0]-1
+		self.m_minRow = min_row if min_row is not None else 0
+		self.m_maxRow = max_row if max_row is not None else self.shape[1]-1
+		self.m_minColumn = min_column if min_column is not None else 0
+		self.m_maxColumn = max_column if max_column is not None else self.shape[2]-1
 
 	def adjustMinMaxColor(self, color):
 		self.m_min = min(self.m_min, color)
@@ -2030,6 +2204,7 @@ class Volumetric(Object):
 					if (col := origin[2] + x) < cols and (row := origin[1] + y) < rows and (layer := origin[0] + z) < layers:
 						self.m_volume[layer][row, col] = color
 		self.adjustMinMaxColor(color)
+		self.mark_dicom_pixel_data_modified()
 
 	def drawSphere(self, origin=[0,0,0], radius=1, color=1000.):
 		origin_z, origin_y, origin_x = origin
@@ -2061,6 +2236,7 @@ class Volumetric(Object):
 
 			self.m_volume[z_idx][shifted_mask] = color			
 		self.adjustMinMaxColor(color)
+		self.mark_dicom_pixel_data_modified()
 
 
 	# def drawEllipsoid(self, origin=[0,0,0], radii=[1,1,1], color=1000.):
@@ -2101,6 +2277,7 @@ class Volumetric(Object):
 			raise ValueError("Axis must be one of 'x', 'y', or 'z'.")
 		# self.m_volume.flush()
 		self.adjustMinMaxColor(color)
+		self.mark_dicom_pixel_data_modified()
 
 	def set_pixel_size(self, image_x=1.0, image_y=1.0, slice_thickness=1.0):
 		"""Update spacing metadata for procedurally created or edited volumes."""
@@ -2111,6 +2288,7 @@ class Volumetric(Object):
 			mdata.slice_distance = slice_thickness
 			mdata.slice_location = slice_thickness*n
 			mdata.image_position_patient[2] = slice_thickness*n
+		self.mark_dicom_geometry_modified()
 
 	def set_position(self, x=0.0, y=0.0, z=0.0):
 		for n,mdata in enumerate(self.metadata):
@@ -2118,6 +2296,7 @@ class Volumetric(Object):
 			mdata.image_position_patient[1] = y
 			mdata.image_position_patient[2] = z + mdata.slice_distance*n
 			mdata.slice_location = mdata.image_position_patient[2]
+		self.mark_dicom_geometry_modified()
 
 	# def export(self, dir="v:/test/", file_base="image_", ext=".png"):
 	# 	from PIL import Image
@@ -2133,41 +2312,11 @@ class Volumetric(Object):
 	# 		img.save(filename)			
 
 	def export(self, dir="v:/test/", file_base="image_", ext=".dcm"):
-		if not os.path.exists(dir):
-			os.makedirs(dir)
+		from .parsers.parserDICOM import ParserDICOM
 
-		for i, layer in enumerate(self.m_volume):
-			# Tworzenie obiektu DICOM
-			ds = pydicom.FileDataset(os.path.join(dir, f"{file_base}{i:03}{ext}"), {}, file_meta=None, preamble=b"\0" * 128)
-			
-			# Ustawienie podstawowych atrybutów DICOM
-			ds.PatientName = "Anonymous"
-			ds.PatientID = "123456"
-			ds.Modality = "MR"
-			ds.SeriesDescription = "generated with pyDpVision software"
-			ds.Rows, ds.Columns = layer.shape
-			ds.PixelSpacing = self.metadata[i].pixel_spacing
-			ds.BitsAllocated = 16  # Ustawiamy na 16 bitów
-			ds.BitsStored = 16
-			ds.HighBit = 15
-			ds.PixelRepresentation = 1  # Ustawiamy na wartość ze znakiem (signed)
-			
-			# Przykładowe dodatkowe atrybuty DICOM
-			ds.ImagePositionPatient = self.metadata[i].image_position_patient
-			ds.RescaleIntercept = -1000.0  # Jeśli potrzebne, ustawienie interceptu
-			ds.RescaleSlope = 1.0  # Jeśli potrzebne, ustawienie nachylenia
-			ds.SliceThickness = self.metadata[i].slice_thickness
-			ds.SliceLocation = self.metadata[i].slice_location
-
-			ds.SamplesPerPixel = 1
-			ds.PhotometricInterpretation = 'MONOCHROME2'
-			
-			ds.file_meta.TransferSyntaxUID = pydicom.uid.ImplicitVRLittleEndian 
-			
-			# Konwersja warstwy na format DICOM
-			# Zakładając, że warstwa jest typu int lub float, możesz ją rzutować na int16
-			image = layer.astype(np.int16)
-			ds.PixelData = image.tobytes()
-
-			# Zapisanie pliku DICOM
-			ds.save_as(os.path.join(dir, f"{file_base}{i:03}{ext}"))
+		ParserDICOM.export_series(
+			self,
+			output_dir=dir,
+			file_base=file_base,
+			ext=ext,
+		)

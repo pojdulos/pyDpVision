@@ -29,13 +29,13 @@
    </size>
   </property>
   <property name="windowTitle">
-   <string>About</string>
+   <string>About pyDpVision</string>
   </property>
   <layout class="QVBoxLayout" name="verticalLayout">
    <item>
     <widget class="QLabel" name="label_2">
      <property name="text">
-      <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p align=&quot;center&quot;&gt;&lt;img src=&quot;:/images/dpVision.png&quot;/&gt;&lt;br/&gt;&lt;span style=&quot; font-size:14pt; font-weight:600; color:#00aa00;&quot;&gt;dpVision v2.1&lt;/span&gt;&lt;/p&gt;&lt;p align=&quot;center&quot;&gt;by Dariusz Pojda (c) 2008-2021&lt;/p&gt;&lt;p align=&quot;center&quot;&gt;&lt;br/&gt;&lt;img src=&quot;:/images/iitis.png&quot;/&gt;&lt;/p&gt;&lt;p align=&quot;center&quot;&gt;Institute of Theoretical and Applied Informatics, Polish Academy of Sciences&lt;/p&gt;&lt;p align=&quot;center&quot;&gt;&lt;br/&gt;&lt;/p&gt;&lt;p align=&quot;center&quot;&gt;This software uses dynamicaly linked QT library under GNU LGPL&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
+      <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p align=&quot;center&quot;&gt;&lt;img src=&quot;:/images/dpVision.png&quot;/&gt;&lt;br/&gt;&lt;span style=&quot; font-size:14pt; font-weight:600; color:#00aa00;&quot;&gt;pyDpVision v{version}&lt;/span&gt;&lt;/p&gt;&lt;p align=&quot;center&quot;&gt;by Dariusz Pojda (c) 2023–2026&lt;/p&gt;&lt;p align=&quot;center&quot;&gt;&lt;br/&gt;&lt;img src=&quot;:/images/iitis.png&quot;/&gt;&lt;/p&gt;&lt;p align=&quot;center&quot;&gt;Institute of Theoretical and Applied Informatics, Polish Academy of Sciences&lt;/p&gt;&lt;p align=&quot;center&quot;&gt;&lt;br/&gt;&lt;/p&gt;&lt;p align=&quot;center&quot;&gt;Licensed under the Apache License 2.0.&lt;br/&gt;Uses PyQt5 and Qt; third-party licenses apply.&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
      </property>
      <property name="textFormat">
       <enum>Qt::RichText</enum>

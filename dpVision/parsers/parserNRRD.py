@@ -14,36 +14,50 @@ class ParserNRRD(Parser):
  
 	@staticmethod	
 	def load( path ):
-		volum = Volumetric()
 		image = sitk.ReadImage(path)
-		# print(image)
-		volum.m_volume = sitk.GetArrayFromImage(image)
-		volum.shape = volum.m_volume.shape
+		if image.GetDimension() != 3:
+			raise ValueError(f"Expected a 3D NIfTI/NRRD image, got {image.GetDimension()}D")
 
-		origin = list(image.GetOrigin())
-		size = list(image.GetSize())
-		spacing = list(image.GetSpacing())
-		direction = np.array(image.GetDirection(), dtype=np.float64).reshape(3, 3)
+		origin = np.asarray(image.GetOrigin(), dtype=np.float64)
+		spacing = np.asarray(image.GetSpacing(), dtype=np.float64)
+		direction = np.asarray(image.GetDirection(), dtype=np.float64).reshape(3, 3)
+		if (origin.shape != (3,) or spacing.shape != (3,)
+				or not np.all(np.isfinite(origin)) or not np.all(np.isfinite(spacing))
+				or np.any(spacing <= 0.0)):
+			raise ValueError("Image origin and spacing must be finite 3D values with positive spacing")
+		if not np.all(np.isfinite(direction)) or not np.allclose(
+			direction.T @ direction, np.eye(3), rtol=0.0, atol=1e-5
+		):
+			raise ValueError("Image direction axes must be finite and orthonormal")
+
+		voxel_data = sitk.GetArrayFromImage(image)
+		size = image.GetSize()
+		if voxel_data.ndim != 3 or voxel_data.shape != (size[2], size[1], size[0]):
+			raise ValueError("SimpleITK returned voxel data inconsistent with the 3D image size")
+
+		volum = Volumetric()
+		volum.m_volume = voxel_data
+		volum.shape = voxel_data.shape
 		axis_x = direction[:, 0]
 		axis_y = direction[:, 1]
 		axis_z = direction[:, 2]
+		normal = axis_z
+		slice_step = axis_z * spacing[2]
 
 		for idx in range(size[2]):
 			slice_metadata = SliceMetadata()
 			slice_metadata.gantry_detector_tilt = 0.0
-			slice_metadata.slice_location = origin[2]+spacing[2]*idx
-			slice_metadata.image_position_patient = [origin[0], origin[1], origin[2]+spacing[2]*idx]
-			slice_metadata.pixel_spacing = spacing
+			position = origin + slice_step * idx
+			slice_metadata.slice_location = float(np.dot(position, normal))
+			slice_metadata.image_position_patient = position.tolist()
+			slice_metadata.pixel_spacing = spacing[:2].tolist()
 			slice_metadata.axis_x = axis_x.tolist()
 			slice_metadata.axis_y = axis_y.tolist()
 			slice_metadata.axis_z = axis_z.tolist()
 			slice_metadata.voxel_spacing = [float(spacing[0]), float(spacing[1]), float(spacing[2])]
 			slice_metadata.slice_thickness = spacing[2]
 
-			if idx > 0:
-				slice_metadata.slice_distance = slice_metadata.slice_location - volum.metadata[idx-1].slice_location
-			else:
-				slice_metadata.slice_distance = 0.0
+			slice_metadata.slice_distance = float(spacing[2])
 
 			# print(f"file {idx}: {slice_metadata}")
 			volum.metadata.append(slice_metadata)

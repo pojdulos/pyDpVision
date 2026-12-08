@@ -1,0 +1,20 @@
+# Changelog
+
+Public version numbering continues from the original 1.0.0 baseline.
+
+## [1.6.1] - Polygon meshes and extended mesh I/O
+
+- Introduce centralized application version metadata and update the About dialog for pyDpVision.
+- Add authoritative triangle and quad connectivity, derived rendering triangles, topology-aware mesh operations and polygon-edge display modes.
+- Extend OBJ and PLY import/export and add optional DPVM geometry sidecars for lossless supported polygon state in scene archives.
+- Improve Mesh Properties, material transparency, texture preview and replacement.
+- Improve volumetric preview, volume-of-interest selection and NRRD/NIfTI geometry handling.
+- Add host unit tests and document the DPVM format.
+
+### Known limitations
+
+- Polygon edge overlays are not composed into transparent WBOIT output. Quad triangulation uses a fixed diagonal and does not model a bilinear surface.
+
+## [1.0.0] - Initial public baseline
+
+- Original publicly available pyDpVision application and the AnnotationPoints follow-up, retained unchanged.

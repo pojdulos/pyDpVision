@@ -5,11 +5,13 @@ Created on Thu Nov 23 20:18:03 2023
 @author: darek
 """
 
-from PyQt5.QtWidgets import QWidget, QVBoxLayout
+from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QPushButton
+from PyQt5.QtCore import Qt
 from enum import Enum
 
 from .gLViewer import GLViewer
 from .imageViewer import ImageViewer
+from .graphViewer import GraphViewer
 
 
 class ImageViewerChild(QWidget):
@@ -27,6 +29,29 @@ class ImageViewerChild(QWidget):
 
         self._viewer = ImageViewer(image_obj, self)
         layout.addWidget(self._viewer)
+
+
+class GraphViewerChild(QWidget):
+	"""MDI wrapper for the independent scene graph view."""
+
+	def __init__(self, win, parent=None):
+		super().__init__(parent)
+		self.m_widget = GraphViewer(win, self)
+		layout = QVBoxLayout(self)
+		layout.setContentsMargins(0, 0, 0, 0)
+		layout.setSpacing(0)
+		controls = QHBoxLayout()
+		refresh_button = QPushButton("Refresh graph", self)
+		refresh_button.clicked.connect(
+			lambda checked=False: self.m_widget.rebuild_graph(fit=True)
+		)
+		fit_button = QPushButton("Fit graph", self)
+		fit_button.clicked.connect(self.m_widget.fit_graph)
+		controls.addWidget(refresh_button)
+		controls.addWidget(fit_button)
+		controls.addStretch(1)
+		layout.addLayout(controls)
+		layout.addWidget(self.m_widget)
 
 
 class MdiChild(QWidget):
@@ -107,5 +132,23 @@ class MdiChild(QWidget):
             case MdiChild.Show.Normal:
                 subWindow.showNormal()
 
+        subWindow.update()
+        return subWindow
+
+    @staticmethod
+    def create_graph_viewer(win, mdiArea, show=Show.Normal):
+        """Open the scene graph in a separate MDI subwindow."""
+        child = GraphViewerChild(win, mdiArea)
+        child.setMinimumSize(400, 300)
+        child.setAttribute(Qt.WA_DeleteOnClose)
+        subWindow = mdiArea.addSubWindow(child)
+        subWindow.setWindowTitle("Scene graph")
+        match show:
+            case MdiChild.Show.Minimized:
+                subWindow.showMinimized()
+            case MdiChild.Show.Maximized:
+                subWindow.showMaximized()
+            case MdiChild.Show.Normal:
+                subWindow.showNormal()
         subWindow.update()
         return subWindow

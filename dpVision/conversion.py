@@ -82,6 +82,8 @@ def mesh_to_grid25D(mesh, lateral_tol=1e-3, completeness_threshold=0.5, is_runni
     Próbuje przekonwertować Mesh na GridData64.
     Zwraca GridData64 lub None jeśli dane nie są gridem 2.5D.
     """
+    if getattr(mesh, "hasPolygonTopology", lambda: False)():
+        raise ValueError("grid conversion drops mesh topology; discard polygon topology explicitly first")
     verts = np.asarray(mesh.m_vertices, dtype=np.float64)
     g = verts_to_grid25D(verts, lateral_tol=lateral_tol,
                          completeness_threshold=completeness_threshold,

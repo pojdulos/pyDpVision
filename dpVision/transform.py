@@ -28,6 +28,12 @@ class Transform(Object):
 		else:
 			self.updateMatrix()
 
+	def _copy_attribute(self, name, value, memo):
+		"""Copy SciPy rotation state through its public quaternion representation."""
+		if name == "m_rotation":
+			return Rotation.from_quat(value.as_quat())
+		return super()._copy_attribute(name, value, memo)
+
 	def getGlobalTransformation(self):
 		if self._parent is not None:
 			parent = self._parent()

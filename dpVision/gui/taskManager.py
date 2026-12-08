@@ -97,6 +97,8 @@ class ParserLoadTaskRunner(BaseTaskRunner):
 		self.parser = None
 
 	def _on_finished(self, result):
+		if result is not None and Parser.get_source_reference(result) is None:
+			Parser.mark_loaded_from_path(result, self.file_path)
 		self.finished.emit(result)
 
 	def _on_failed(self):
@@ -110,11 +112,12 @@ class _ParserSaveWorker(QObject):
 	progressChanged = pyqtSignal(int)
 	statusChanged = pyqtSignal(str)
 
-	def __init__(self, parser_cls, obj, path):
+	def __init__(self, parser_cls, obj, path, save_kwargs=None):
 		super().__init__()
 		self._parser_cls = parser_cls
 		self._obj = obj
 		self._path = path
+		self._save_kwargs = dict(save_kwargs or {})
 
 	def run(self):
 		try:
@@ -126,10 +129,13 @@ class _ParserSaveWorker(QObject):
 					self._path,
 					progress_cb=self.progressChanged.emit,
 					status_cb=self.statusChanged.emit,
+					**self._save_kwargs,
 				)
 			else:
-				result = self._parser_cls.save(self._obj, self._path)
+				result = self._parser_cls.save(self._obj, self._path, **self._save_kwargs)
 			if result:
+				if not self._parser_cls.manages_saved_source_reference():
+					Parser.mark_saved_to_path(self._obj, self._path)
 				self.finished.emit(self._path)
 			else:
 				self.failed.emit(f"Nie udalo sie zapisac pliku: {self._path}")
@@ -138,7 +144,7 @@ class _ParserSaveWorker(QObject):
 
 
 class ParserSaveTaskRunner(BaseTaskRunner):
-	def __init__(self, obj, path, parser_cls=None, parent=None):
+	def __init__(self, obj, path, parser_cls=None, parent=None, save_kwargs=None):
 		parser_cls = parser_cls or Parser.get_save_parser_class(obj, path)
 		label = os.path.basename(path)
 		descr = parser_cls.descr if parser_cls is not None else "pliku"
@@ -146,6 +152,7 @@ class ParserSaveTaskRunner(BaseTaskRunner):
 		self.obj = obj
 		self.path = path
 		self.parser_cls = parser_cls
+		self.save_kwargs = dict(save_kwargs or {})
 		self._progress_text = f"Zapisywanie {descr}"
 		self._thread = None
 		self._worker = None
@@ -157,7 +164,7 @@ class ParserSaveTaskRunner(BaseTaskRunner):
 		if not (hasattr(self.parser_cls, "supports_save_progress") and self.parser_cls.supports_save_progress()):
 			self.progressStarted.emit(0, 0, 0, self._progress_text)
 		self._thread = QThread()
-		self._worker = _ParserSaveWorker(self.parser_cls, self.obj, self.path)
+		self._worker = _ParserSaveWorker(self.parser_cls, self.obj, self.path, self.save_kwargs)
 		self._worker.moveToThread(self._thread)
 		self._worker.progressStarted.connect(self.progressStarted)
 		self._worker.progressChanged.connect(self.progressValueChanged)

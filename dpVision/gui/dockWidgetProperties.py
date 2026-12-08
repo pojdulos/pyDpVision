@@ -18,6 +18,7 @@ from .propMesh import PropMesh
 from .propPointCloud import PropPointCloud
 from .propNDimCloud import PropNDimCloud
 from .propTransform import PropTransform
+from .propVirtualTransform import PropVirtualTransform
 # PropVirtualXRay is registered by plugins/virtRTG/pluginMain.py when the plugin loads.
 from .propAnnotation import PropAnnotation
 from .propAnnotationElipsoide import PropAnnotationElipsoide
@@ -76,6 +77,7 @@ class DockWidgetProperties(QDockWidget):
 				'default': PropAnnotation,
 			},
 			BaseObject: {
+				'VirtualTransform': PropVirtualTransform,
 				'default': PropBaseObject
 			},
 		}

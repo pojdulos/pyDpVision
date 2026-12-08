@@ -1,4 +1,4 @@
-from .. import ThreadedParser, Mesh, PointCloud, BaseObject
+from .. import ThreadedParser, Mesh, PointCloud
 
 import os
 import struct
@@ -66,13 +66,19 @@ def _parse_ply_header(path, is_running=None):
             parts = txt.split()
             key = parts[0]
             if key == 'format':
+                if len(parts) != 3 or parts[2] != '1.0':
+                    raise ValueError("Unsupported PLY format version")
                 fmt = parts[1]
             elif key == 'element':
+                if len(parts) != 3:
+                    raise ValueError("Malformed PLY element declaration")
                 current_element = {
                     'name': parts[1],
                     'count': int(parts[2]),
                     'properties': [],
                 }
+                if current_element['count'] < 0:
+                    raise ValueError("Negative PLY element count")
                 elements.append(current_element)
             elif key == 'property':
                 if current_element is None:
@@ -91,8 +97,20 @@ def _parse_ply_header(path, is_running=None):
                         'name': parts[2],
                     })
 
-    if fmt is None:
+    if fmt not in ('ascii', 'binary_little_endian', 'binary_big_endian'):
         raise ValueError("Brak formatu w nagłówku PLY")
+    integer_types = {'char', 'uchar', 'short', 'ushort', 'int', 'uint'}
+    for element in elements:
+        property_names = set()
+        for prop in element['properties']:
+            if prop['name'] in property_names:
+                raise ValueError("Duplicate PLY property name")
+            property_names.add(prop['name'])
+            if prop['kind'] == 'list':
+                if prop['count_type'] not in integer_types or prop['item_type'] not in PLY_TO_NUMPY:
+                    raise ValueError("Unsupported PLY list type")
+            elif prop['type'] not in PLY_TO_NUMPY:
+                raise ValueError("Unsupported PLY scalar type")
     return fmt, elements, header_size
 
 
@@ -118,6 +136,8 @@ def _read_ascii_element(lines, start_idx, element, row_progress_cb=None, is_runn
     report_step = max(element['count'] // 100, 1024)
     for row_idx in range(element['count']):
         _ensure_running(is_running)
+        if idx >= len(lines):
+            raise ValueError(f"Truncated ASCII element '{element['name']}'")
         parts = lines[idx].strip().split()
         idx += 1
         cursor = 0
@@ -131,10 +151,14 @@ def _read_ascii_element(lines, start_idx, element, row_progress_cb=None, is_runn
                 count_dtype = PLY_TO_NUMPY[prop['count_type']]
                 item_dtype = PLY_TO_NUMPY[prop['item_type']]
                 n_items = int(count_dtype(parts[cursor]))
+                if n_items < 0 or n_items > len(parts) - cursor - 1:
+                    raise ValueError(f"Invalid list length in '{element['name']}' row {row_idx}")
                 cursor += 1
                 values = [item_dtype(parts[cursor + i]).item() for i in range(n_items)]
                 cursor += n_items
                 row[prop['name']] = values
+        if cursor != len(parts):
+            raise ValueError(f"Unexpected values in '{element['name']}' row {row_idx}")
         rows.append(row)
         if row_progress_cb and ((row_idx + 1) % report_step == 0 or row_idx + 1 == element['count']):
             row_progress_cb(row_idx + 1)
@@ -188,15 +212,25 @@ def _read_binary_element(f, element, endian, row_progress_cb=None, is_running=No
         for prop in element['properties']:
             if prop['kind'] == 'scalar':
                 fmt = endian + PLY_TO_STRUCT[prop['type']]
-                row[prop['name']] = struct.unpack(fmt, f.read(struct.calcsize(fmt)))[0]
+                raw = f.read(struct.calcsize(fmt))
+                if len(raw) != struct.calcsize(fmt):
+                    raise ValueError(f"Truncated binary element '{element['name']}'")
+                row[prop['name']] = struct.unpack(fmt, raw)[0]
             else:
                 count_fmt = endian + PLY_TO_STRUCT[prop['count_type']]
                 item_fmt = endian + PLY_TO_STRUCT[prop['item_type']]
-                n_items = struct.unpack(count_fmt, f.read(struct.calcsize(count_fmt)))[0]
+                count_size = struct.calcsize(count_fmt)
+                count_raw = f.read(count_size)
+                if len(count_raw) != count_size:
+                    raise ValueError(f"Truncated list count in '{element['name']}'")
+                n_items = struct.unpack(count_fmt, count_raw)[0]
                 values = []
                 item_size = struct.calcsize(item_fmt)
                 for _ in range(n_items):
-                    values.append(struct.unpack(item_fmt, f.read(item_size))[0])
+                    raw = f.read(item_size)
+                    if len(raw) != item_size:
+                        raise ValueError(f"Truncated list in '{element['name']}'")
+                    values.append(struct.unpack(item_fmt, raw)[0])
                 row[prop['name']] = values
         rows.append(row)
         if row_progress_cb and ((row_idx + 1) % report_step == 0 or row_idx + 1 == element['count']):
@@ -229,7 +263,10 @@ def _extract_vertices(vertex_data):
         if src is None:
             raise ValueError("PLY nie zawiera pełnych współrzędnych x/y/z")
         cols.append(np.asarray(vertex_data[src], dtype=np.float32))
-    return np.column_stack(cols).astype(np.float32)
+    vertices = np.column_stack(cols).astype(np.float32)
+    if not np.isfinite(vertices).all():
+        raise ValueError("PLY vertex coordinates must be finite")
+    return vertices
 
 
 def _extract_normals(vertex_data):
@@ -237,7 +274,10 @@ def _extract_normals(vertex_data):
     for names in candidates:
         if all(name in vertex_data for name in names):
             cols = [np.asarray(vertex_data[name], dtype=np.float32) for name in names]
-            return np.column_stack(cols).astype(np.float32)
+            normals = np.column_stack(cols).astype(np.float32)
+            if not np.isfinite(normals).all():
+                raise ValueError("PLY normals must be finite")
+            return normals
     return np.empty((0, 3), dtype=np.float32)
 
 
@@ -245,8 +285,12 @@ def _normalize_color_channels(channels):
     arr = np.column_stack(channels).astype(np.float32)
     if arr.size == 0:
         return np.empty((0, 4), dtype=np.ubyte)
-    if arr.max(initial=0.0) <= 1.0:
-        arr *= 255.0
+    if arr.shape[1] >= 3 and arr[:, :3].max(initial=0.0) <= 1.0:
+        arr[:, :3] *= 255.0
+    if arr.shape[1] >= 4 and arr[:, 3].max(initial=0.0) <= 1.0:
+        arr[:, 3] *= 255.0
+    if arr.shape[1] == 3:
+        arr = np.column_stack((arr, np.full(len(arr), 255.0, dtype=np.float32)))
     arr = np.clip(np.round(arr), 0, 255).astype(np.ubyte)
     return arr
 
@@ -271,26 +315,48 @@ def _extract_texcoords(vertex_data):
     for names in candidates:
         if all(name in vertex_data for name in names):
             cols = [np.asarray(vertex_data[name], dtype=np.float32) for name in names]
-            return np.column_stack(cols).astype(np.float32)
+            texcoords = np.column_stack(cols).astype(np.float32)
+            if not np.isfinite(texcoords).all():
+                raise ValueError("PLY texture coordinates must be finite")
+            return texcoords
     return np.empty((0, 2), dtype=np.float32)
 
 
-def _triangulate_faces(face_rows):
+def _triangulate_faces(face_rows, vertex_count=None):
     if not face_rows:
-        return np.empty((0, 3), dtype=np.int64)
+        return []
 
-    triangles = []
     for row in face_rows:
         indices = row.get('vertex_indices')
         if indices is None:
             indices = row.get('vertex_index')
         if indices is None or len(indices) < 3:
-            continue
-        for i in range(1, len(indices) - 1):
-            triangles.append([indices[0], indices[i], indices[i + 1]])
-    if not triangles:
-        return np.empty((0, 3), dtype=np.int64)
-    return np.asarray(triangles, dtype=np.int64)
+            raise ValueError("PLY face must contain at least three indices")
+        if vertex_count is not None and (min(indices) < 0 or max(indices) >= vertex_count):
+            raise ValueError("PLY face index is out of range")
+    return [[int(index) for index in row.get('vertex_indices', row.get('vertex_index'))]
+            for row in face_rows]
+
+
+def _expand_unsupported_polygons(polygons):
+    """Keep triangles/quads intact and fan only polygons above four corners."""
+    expanded = []
+    source_faces = []
+    source_corner_rows = []
+    triangle_sources = []
+    for face_index, polygon in enumerate(polygons):
+        if len(polygon) <= 4:
+            expanded.append(list(polygon))
+            source_faces.append(face_index)
+            source_corner_rows.append(list(range(len(polygon))))
+            triangle_sources.extend([face_index] * (len(polygon) - 2))
+        else:
+            for corner_indices in Mesh().triangulate(list(range(len(polygon)))):
+                expanded.append([polygon[index] for index in corner_indices])
+                source_faces.append(face_index)
+                source_corner_rows.append(list(corner_indices))
+                triangle_sources.append(face_index)
+    return expanded, source_faces, source_corner_rows, triangle_sources
 
 
 def _load_ply_data(path, progress_cb=None, status_cb=None, is_running=None):
@@ -359,14 +425,45 @@ def _load_ply_data(path, progress_cb=None, status_cb=None, is_running=None):
     texcoords = _extract_texcoords(vertex_data)
 
     face_rows = element_data.get('face', [])
-    faces = _triangulate_faces(face_rows if isinstance(face_rows, list) else [])
+    polygons = _triangulate_faces(face_rows if isinstance(face_rows, list) else [], len(vertices))
+    face_color_rows = []
+    face_normal_rows = []
+    face_uv_rows = []
+    if face_rows:
+        has_face_color = [all(channel in row for channel in ('red', 'green', 'blue')) for row in face_rows]
+        if any(has_face_color) and not all(has_face_color):
+            raise ValueError("PLY face colors are only supported when specified for every face")
+        if all(has_face_color):
+            face_color_rows = [_normalize_color_channels([
+                np.asarray([row[channel]]) for channel in
+                (('red', 'green', 'blue', 'alpha') if 'alpha' in row else ('red', 'green', 'blue'))
+            ])[0] for row in face_rows]
+        has_face_normal = [all(channel in row for channel in ('nx', 'ny', 'nz')) for row in face_rows]
+        if any(has_face_normal) and not all(has_face_normal):
+            raise ValueError("PLY face normals are only supported when specified for every face")
+        if all(has_face_normal):
+            face_normal_rows = [[row['nx'], row['ny'], row['nz']] for row in face_rows]
+        has_face_uv = ['texcoord' in row for row in face_rows]
+        if any(has_face_uv) and not all(has_face_uv):
+            raise ValueError("PLY corner texture coordinates are only supported on every face")
+        if all(has_face_uv):
+            for row, polygon in zip(face_rows, polygons):
+                values = row['texcoord']
+                if len(values) != 2 * len(polygon) or not np.isfinite(values).all():
+                    raise ValueError("PLY face texcoord list must contain one finite (u,v) pair per corner")
+                face_uv_rows.append(np.asarray(values, dtype=np.float32).reshape(-1, 2))
 
     if progress_cb:
         progress_cb(90)
-    if faces.shape[0]:
+    if polygons:
+        source_polygons = polygons
+        polygons, source_faces, source_corner_rows, triangle_sources = _expand_unsupported_polygons(source_polygons)
         mesh = Mesh()
         mesh.m_vertices = np.ascontiguousarray(vertices, dtype=np.float32)
-        mesh.m_faces = np.ascontiguousarray(faces, dtype=np.int64)
+        if all(len(poly) == 3 for poly in polygons):
+            mesh.m_faces = np.asarray(polygons, dtype=np.uint32).reshape(-1, 3)
+        elif all(len(poly) in (3, 4) for poly in polygons):
+            mesh.setPolygons(polygons)
         if normals.shape[0] == vertices.shape[0]:
             mesh.m_vnormals = np.ascontiguousarray(normals, dtype=np.float32)
         else:
@@ -376,6 +473,20 @@ def _load_ply_data(path, progress_cb=None, status_cb=None, is_running=None):
         if texcoords.shape[0] == vertices.shape[0]:
             mesh.m_tcoords = np.ascontiguousarray(texcoords, dtype=np.float32)
             mesh.m_tindices = np.ascontiguousarray(mesh.m_faces, dtype=np.uint32)
+        if face_color_rows:
+            mesh.m_fcolors = np.asarray([face_color_rows[index] for index in triangle_sources], dtype=np.ubyte)
+        if face_normal_rows:
+            mesh.m_fnormals = np.asarray([face_normal_rows[index] for index in triangle_sources], dtype=np.float32)
+        if face_uv_rows:
+            expanded_uv_rows = [face_uv_rows[face_index][corner_indices]
+                                for face_index, corner_indices in zip(source_faces, source_corner_rows)]
+            mesh.m_tcoords = np.ascontiguousarray(np.vstack(expanded_uv_rows), dtype=np.float32)
+            corner_indices = []
+            cursor = 0
+            for uv_row in expanded_uv_rows:
+                corner_indices.extend(mesh.triangulate(list(range(cursor, cursor + len(uv_row)))))
+                cursor += len(uv_row)
+            mesh.m_tindices = np.asarray(corner_indices, dtype=np.uint32)
         _ = mesh.getBB()
         if progress_cb:
             progress_cb(100)
@@ -432,7 +543,10 @@ def _transform_vertices(vertices, matrix):
         return np.empty((0, 3), dtype=np.float32)
     verts = np.asarray(vertices, dtype=np.float64)
     verts_h = np.hstack([verts, np.ones((len(verts), 1), dtype=np.float64)])
-    return (verts_h @ matrix.T)[:, :3].astype(np.float32)
+    transformed = (verts_h @ np.asarray(matrix, dtype=np.float64).T)[:, :3]
+    if not np.isfinite(transformed).all():
+        raise ValueError("PLY world transformation produced non-finite vertices")
+    return transformed.astype(np.float32)
 
 
 def _transform_normals(normals, matrix):
@@ -534,6 +648,12 @@ class ParserPLY(ThreadedParser):
         colors_parts = []
         texcoord_parts = []
         faces_parts = []
+        face_colors = []
+        face_normals = []
+        face_texcoords = []
+        has_face_colors = False
+        has_face_normals = False
+        has_face_texcoords = False
 
         has_normals = False
         has_colors = False
@@ -542,7 +662,20 @@ class ParserPLY(ThreadedParser):
 
         total_nodes = max(len(nodes), 1)
         for node_idx, node in enumerate(nodes, start=1):
-            if len(getattr(node, 'm_vertices', [])) == 0:
+            source_vertices = np.asarray(node.m_vertices)
+            if source_vertices.ndim != 2 or source_vertices.shape[1] != 3 or not np.isfinite(source_vertices).all():
+                raise ValueError("PLY export requires finite (N,3) vertices")
+            if isinstance(node, Mesh):
+                source_faces = node.getPolygons() if node.hasPolygonTopology() else tuple(node.m_faces)
+                if any(len(face) < 3 or int(np.min(face)) < 0 or int(np.max(face)) >= len(source_vertices) for face in source_faces):
+                    raise ValueError("PLY mesh index is out of range")
+                if node.m_tindices.size and (node.m_tindices.shape != node.m_faces.shape or int(node.m_tindices.min()) < 0 or int(node.m_tindices.max()) >= len(node.m_tcoords)):
+                    raise ValueError("PLY texture index array is invalid")
+                if node.m_vcolors.size and (node.m_vcolors.ndim != 2 or node.m_vcolors.shape[1] not in (3, 4) or len(node.m_vcolors) != len(source_vertices)):
+                    raise ValueError("PLY vertex color array is invalid")
+                if node.m_vnormals.size and (node.m_vnormals.shape != source_vertices.shape or not np.isfinite(node.m_vnormals).all()):
+                    raise ValueError("PLY vertex normal array is invalid")
+            if len(source_vertices) == 0:
                 continue
             matrix = np.asarray(node.getGlobalTransformation(), dtype=np.float64)
             vertices = _transform_vertices(node.m_vertices, matrix)
@@ -555,6 +688,8 @@ class ParserPLY(ThreadedParser):
                 has_normals = True
             if getattr(node, 'm_vcolors', np.empty((0, 4))).shape[0] == len(vertices):
                 colors = np.asarray(node.m_vcolors, dtype=np.ubyte)
+                if colors.shape[1] == 3:
+                    colors = np.column_stack((colors, np.full(len(colors), 255, dtype=np.ubyte)))
                 has_colors = True
             if isinstance(node, Mesh):
                 texcoords = _derive_vertex_texcoords(node)
@@ -567,8 +702,41 @@ class ParserPLY(ThreadedParser):
             texcoord_parts.append(texcoords)
 
             if isinstance(node, Mesh) and len(getattr(node, 'm_faces', [])):
-                faces = np.asarray(node.m_faces, dtype=np.int64) + vertex_offset
-                faces_parts.append(faces)
+                source_faces = node.getPolygons() if node.hasPolygonTopology() else node.m_faces
+                faces_parts.extend(np.asarray(face, dtype=np.int64) + vertex_offset for face in source_faces)
+                derived_cursor = 0
+                for polygon in source_faces:
+                    tri_count = len(polygon) - 2
+                    if len(node.m_fcolors):
+                        values = node.m_fcolors[derived_cursor:derived_cursor + tri_count]
+                        if not np.all(values == values[0]):
+                            raise ValueError("PLY face color differs across derived triangles of one polygon")
+                        face_colors.append(values[0].copy())
+                        has_face_colors = True
+                    else:
+                        face_colors.append(None)
+                    if len(node.m_fnormals):
+                        values = node.m_fnormals[derived_cursor:derived_cursor + tri_count]
+                        if not np.allclose(values, values[0], atol=1e-6):
+                            raise ValueError("PLY face normal differs across derived triangles of one polygon")
+                        face_normals.append(values[0].copy())
+                        has_face_normals = True
+                    else:
+                        face_normals.append(None)
+                    if len(node.m_tcoords):
+                        if node.m_tindices.shape != node.m_faces.shape or int(node.m_tindices.max(initial=0)) >= len(node.m_tcoords):
+                            raise ValueError("PLY texture index array is incomplete or out of range")
+                        corner_indices = node.m_tindices[derived_cursor:derived_cursor + tri_count]
+                        if tri_count == 2 and (corner_indices[0, 0] != corner_indices[1, 0] or corner_indices[0, 2] != corner_indices[1, 1]):
+                            raise ValueError("PLY polygon UV corners conflict with the fixed fan")
+                        uv = [node.m_tcoords[int(corner_indices[0, i])] for i in range(3)]
+                        if tri_count == 2:
+                            uv.append(node.m_tcoords[int(corner_indices[1, 2])])
+                        face_texcoords.append(np.asarray(uv, dtype=np.float32))
+                        has_face_texcoords = True
+                    else:
+                        face_texcoords.append(None)
+                    derived_cursor += tri_count
             vertex_offset += len(vertices)
             if progress_cb:
                 progress_cb(5 + int(node_idx / total_nodes * 35))
@@ -583,6 +751,8 @@ class ParserPLY(ThreadedParser):
         total_vertices = vertices.shape[0]
 
         if has_normals:
+            if any(normals.shape[0] != len(verts) for verts, normals in zip(vertices_parts, normals_parts)):
+                raise ValueError("PLY cannot represent mixed presence of per-vertex normals")
             merged_normals = np.zeros((total_vertices, 3), dtype=np.float32)
             offset = 0
             for verts, normals in zip(vertices_parts, normals_parts):
@@ -594,6 +764,8 @@ class ParserPLY(ThreadedParser):
             merged_normals = np.empty((0, 3), dtype=np.float32)
 
         if has_colors:
+            if any(colors.shape[0] != len(verts) for verts, colors in zip(vertices_parts, colors_parts)):
+                raise ValueError("PLY cannot represent mixed presence of per-vertex colors")
             merged_colors = np.full((total_vertices, 4), 255, dtype=np.ubyte)
             merged_colors[:, :3] = 200
             offset = 0
@@ -606,6 +778,8 @@ class ParserPLY(ThreadedParser):
             merged_colors = np.empty((0, 4), dtype=np.ubyte)
 
         if has_texcoords:
+            if any(texcoords.shape[0] != len(verts) for verts, texcoords in zip(vertices_parts, texcoord_parts)):
+                raise ValueError("PLY cannot represent mixed presence of per-vertex texture coordinates")
             merged_texcoords = np.zeros((total_vertices, 2), dtype=np.float32)
             offset = 0
             for verts, texcoords in zip(vertices_parts, texcoord_parts):
@@ -616,7 +790,13 @@ class ParserPLY(ThreadedParser):
         else:
             merged_texcoords = np.empty((0, 2), dtype=np.float32)
 
-        faces = np.vstack(faces_parts).astype(np.int64) if faces_parts else np.empty((0, 3), dtype=np.int64)
+        faces = faces_parts
+        if has_face_colors and any(value is None for value in face_colors):
+            raise ValueError("PLY cannot represent mixed presence of per-face colors")
+        if has_face_normals and any(value is None for value in face_normals):
+            raise ValueError("PLY cannot represent mixed presence of per-face normals")
+        if has_face_texcoords and any(value is None for value in face_texcoords):
+            raise ValueError("PLY cannot represent mixed presence of face corner texture coordinates")
 
         try:
             if status_cb:
@@ -644,6 +824,12 @@ class ParserPLY(ThreadedParser):
                 if len(faces):
                     f.write(f"element face {len(faces)}\n")
                     f.write("property list uchar int vertex_indices\n")
+                    if has_face_colors:
+                        f.write("property uchar red\nproperty uchar green\nproperty uchar blue\nproperty uchar alpha\n")
+                    if has_face_normals:
+                        f.write("property float nx\nproperty float ny\nproperty float nz\n")
+                    if has_face_texcoords:
+                        f.write("property list uchar float texcoord\n")
                 f.write("end_header\n")
                 if progress_cb:
                     progress_cb(55)
@@ -669,7 +855,16 @@ class ParserPLY(ThreadedParser):
                     status_cb("ZapisujÄ™ face'y PLY...")
                 total_faces_safe = max(len(faces), 1)
                 for face_idx, face in enumerate(faces, start=1):
-                    f.write(f"3 {int(face[0])} {int(face[1])} {int(face[2])}\n")
+                    fields = [str(len(face))] + [str(int(index)) for index in face]
+                    if has_face_colors:
+                        fields.extend(str(int(v)) for v in face_colors[face_idx - 1])
+                    if has_face_normals:
+                        fields.extend(f"{float(v):.6f}" for v in face_normals[face_idx - 1])
+                    if has_face_texcoords:
+                        uv = face_texcoords[face_idx - 1]
+                        fields.append(str(uv.size))
+                        fields.extend(f"{float(v):.6f}" for v in uv.reshape(-1))
+                    f.write(" ".join(fields) + "\n")
                     if progress_cb and len(faces):
                         if face_idx % max(total_faces_safe // 10, 1024) == 0 or face_idx == total_faces_safe:
                             progress_cb(90 + int(face_idx / total_faces_safe * 10))

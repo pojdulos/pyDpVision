@@ -8,11 +8,11 @@ Created on Mon Nov 27 12:58:12 2023
 from .. import ThreadedParser, PointCloud, Mesh
 
 import numpy as np
-import math
 import os
 import shutil
-from PyQt5.QtCore import QObject, QThread, pyqtSignal
-from PyQt5.QtGui import *
+import shlex
+from PyQt5.QtCore import QObject, pyqtSignal
+from PyQt5.QtGui import QImage
 
 
 class _OBJLoadCancelled(Exception):
@@ -24,22 +24,117 @@ def _ensure_running(is_running):
 		raise _OBJLoadCancelled()
 
 
-def _load_obj_data(path, progress_cb=None, status_cb=None, is_running=None):
-	def dodaj_scianki(mesh, _f0, _f1=None):
-		if len(_f0):
-			print("dodaje scianki " + str(len(_f0)))
-			f0 = []
-			for f in _f0:
-				_ensure_running(is_running)
-				f0.extend(mesh.triangulate(f) if len(f) > 3 else [f])
-			mesh.m_faces = np.array(f0, dtype=np.uint)
+def _expand_obj_polygons(polygons):
+	"""Fan-triangulate only faces with more than four corners."""
+	result = []
+	for polygon in polygons:
+		if len(polygon) <= 4:
+			result.append(list(polygon))
+		else:
+			triangles = [polygon[:1] + polygon[i:i + 2] for i in range(1, len(polygon) - 1)]
+			result.extend(triangles)
+	return result
 
-			if _f1 is not None:
-				f1 = []
-				for t in _f1:
-					_ensure_running(is_running)
-					f1.extend(mesh.triangulate(t) if len(t) > 3 else [t])
-				mesh.m_tindices = np.array(f1, dtype=np.uint)
+
+def _make_obj_mesh(vertices, vertex_colors, normals, texcoords, face_records,
+				   materials, object_name, preserve_vertex_order=False):
+	"""Build one Mesh for an OBJ object/material partition with local indices."""
+	any_uv = any(index is not None for record in face_records for index in record[1])
+	if any_uv and any(index is None for record in face_records for index in record[1]):
+		raise ValueError("OBJ partial texture indices are unsupported; specify UVs for every face corner or none")
+	any_normals = any(index is not None for record in face_records for index in record[2])
+	if any_normals and any(index is None for record in face_records for index in record[2]):
+		raise ValueError("OBJ partial normal indices are unsupported; specify normals for every face corner or none")
+
+	# Vertex normals have vertex indexing in Mesh. Duplicate source vertices when
+	# independent OBJ normal indices require distinct per-corner values.
+	vertex_map = {}
+	vertex_sources = []
+	normal_sources = []
+	local_source_faces = []
+	local_uv_faces = []
+	uv_map = {}
+	local_uvs = []
+	identity_normal_table = (not any_normals or (
+		len(normals) == len(vertices) and all(
+		normal_index == vertex_index
+		for polygon, _uv, normal_row, _material in face_records
+		for vertex_index, normal_index in zip(polygon, normal_row))))
+	if preserve_vertex_order and identity_normal_table:
+		vertex_sources.extend(range(len(vertices)))
+		normal_sources.extend(range(len(vertices)) if any_normals else ())
+		for vertex_index in range(len(vertices)):
+			vertex_map[(vertex_index, vertex_index if any_normals else None)] = vertex_index
+	for polygon, uv_row, normal_row, _material in face_records:
+		local_face = []
+		local_uv_face = []
+		for corner, source_vertex in enumerate(polygon):
+			normal_index = normal_row[corner] if any_normals else None
+			key = (source_vertex, normal_index)
+			if key not in vertex_map:
+				vertex_map[key] = len(vertex_sources)
+				vertex_sources.append(source_vertex)
+				normal_sources.append(normal_index)
+			local_face.append(vertex_map[key])
+			if any_uv:
+				source_uv = uv_row[corner]
+				if source_uv not in uv_map:
+					uv_map[source_uv] = len(local_uvs)
+					local_uvs.append(texcoords[source_uv])
+				local_uv_face.append(uv_map[source_uv])
+		local_source_faces.append(local_face)
+		if any_uv:
+			local_uv_faces.append(local_uv_face)
+
+	mesh = Mesh()
+	mesh.m_vertices = np.asarray(vertices, dtype=np.float32)[vertex_sources]
+	expanded_local_faces = _expand_obj_polygons(local_source_faces)
+	if any(len(face) == 4 for face in expanded_local_faces):
+		mesh.setPolygons(expanded_local_faces)
+	else:
+		mesh.m_faces = np.asarray(expanded_local_faces, dtype=np.uint32).reshape(-1, 3)
+	if vertex_colors and all(color is not None for color in vertex_colors):
+		mesh.m_vcolors = np.asarray(vertex_colors, dtype=np.uint8)[vertex_sources]
+	if any_normals:
+		mesh.m_vnormals = np.asarray(normals, dtype=np.float32)[normal_sources]
+	else:
+		mesh.calcVN()
+	if any_uv:
+		mesh.m_tcoords = np.asarray(local_uvs, dtype=np.float32).reshape(-1, 2)
+		triangle_uvs = []
+		for face_uv in local_uv_faces:
+			triangle_uvs.extend(mesh.triangulate(face_uv))
+		mesh.m_tindices = np.asarray(triangle_uvs, dtype=np.uint32).reshape(-1, 3)
+	material_names = {record[3] for record in face_records}
+	material_name = next(iter(material_names)) if material_names else ''
+	material = materials.get(material_name)
+	if material is not None:
+		copy = Mesh.Material()
+		copy.ambient = list(material.ambient)
+		copy.diffuse = list(material.diffuse)
+		copy.specular = list(material.specular)
+		copy.alpha = float(material.alpha)
+		copy.shinines = float(material.shinines)
+		copy.dTexFileName = material.dTexFileName
+		copy.dTexImage = material.dTexImage.copy() if material.dTexImage is not None else None
+		mesh.materials = {material_name: copy}
+		mesh.currentMaterial = material_name
+	else:
+		mesh.materials = {'': Mesh.Material()}
+		mesh.currentMaterial = ''
+	mesh.label = object_name
+	return mesh
+
+
+def _load_obj_data(path, progress_cb=None, status_cb=None, is_running=None):
+	def resolve_index(token, length, field):
+		index = int(token)
+		if index == 0:
+			raise ValueError(f"OBJ {field} index 0 is invalid")
+		index = index - 1 if index > 0 else length + index
+		if index < 0 or index >= length:
+			raise ValueError(f"OBJ {field} index {token} is out of range")
+		return index
 
 	if status_cb is not None:
 		status_cb("Wczytywanie pliku .obj")
@@ -54,11 +149,8 @@ def _load_obj_data(path, progress_cb=None, status_cb=None, is_running=None):
 		vnorms = []
 		vcols = []
 		tcrds = []
-		f0 = []
-		f1 = []
-		f2 = []
-		b1 = True
-		b2 = True
+		face_records = []
+		object_name = os.path.basename(path)
 
 		count = 0
 		nxtcnt = step
@@ -75,60 +167,74 @@ def _load_obj_data(path, progress_cb=None, status_cb=None, is_running=None):
 					progress_cb(pct)
 				nxtcnt += step
 
-			split = line.split()
+			split = line.partition('#')[0].split()
 
 			if not len(split):
 				continue
 			elif split[0][0] == '#':
 				continue
 			elif split[0] == "v":
+				if len(split) < 4:
+					raise ValueError("OBJ vertex requires three coordinates")
 				if len(split) >= 4:
 					x, y, z = map(float, split[1:4])
 					vces.append([x, y, z])
 					if len(split) >= 7:
-						r, g, b = map(float, split[4:7])
-						c = [round(r * 255, 0), round(g * 255, 0), round(b * 255, 0), 255]
-						vcols.append(c)
+						channels = list(map(float, split[4:8] if len(split) >= 8 else split[4:7]))
+						if not np.isfinite(channels).all():
+							raise ValueError("OBJ contains non-finite vertex colors")
+						if max(channels) <= 1.0:
+							channels = [value * 255.0 for value in channels]
+						if len(channels) == 3:
+							channels.append(255.0)
+						vcols.append([int(np.clip(round(value), 0, 255)) for value in channels])
+					else:
+						vcols.append(None)
 			elif split[0] == "vt":
+				if len(split) < 3:
+					raise ValueError("OBJ texture coordinate requires at least two values")
 				s, t = map(float, split[1:3])
+				if not np.isfinite((s, t)).all():
+					raise ValueError("OBJ contains non-finite texture coordinates")
 				tcrds.append([s, t])
 			elif split[0] == "vn":
+				if len(split) < 4:
+					raise ValueError("OBJ normal requires three values")
 				x, y, z = map(float, split[1:4])
+				if not np.isfinite((x, y, z)).all():
+					raise ValueError("OBJ contains non-finite normals")
 				vnorms.append([x, y, z])
 			elif split[0] == "f":
-				str_values = [part.split(sep="/") for part in split[1:]]
-				values = [[row[i] for row in str_values] for i in range(len(str_values[0]))]
-				f0.append([int(i) - 1 for i in values[0]])
+				if len(split) < 4:
+					raise ValueError("OBJ face must contain at least three corners")
 
-				if b1 and len(values) > 1:
-					try:
-						f1.append([int(i) - 1 for i in values[1]])
-					except ValueError:
-						b1 = False
-
-				if b2 and len(values) > 2:
-					try:
-						f2.append([int(i) - 1 for i in values[2]])
-					except ValueError:
-						b2 = False
+				vertex_row, tex_row, normal_row = [], [], []
+				for part in split[1:]:
+					fields = part.split('/')
+					if len(fields) > 3 or not fields[0]:
+						raise ValueError(f"Malformed OBJ face token: {part}")
+					vertex_row.append(resolve_index(fields[0], len(vces), 'vertex'))
+					tex_row.append(resolve_index(fields[1], len(tcrds), 'texture') if len(fields) > 1 and fields[1] else None)
+					if len(fields) > 2 and fields[2]:
+						normal_row.append(resolve_index(fields[2], len(vnorms), 'normal'))
+					else:
+						normal_row.append(None)
+				face_records.append((vertex_row, tex_row, normal_row, mesh.currentMaterial, object_name))
 			elif split[0] == 'mtllib':
 				_ensure_running(is_running)
-				ParserOBJ.parseMtlFile(mesh, split[1], os.path.dirname(path))
+				for material_file in shlex.split(line.partition('#')[0])[1:]:
+					if not ParserOBJ.parseMtlFile(mesh, material_file, os.path.dirname(path)):
+						raise ValueError(f"OBJ material library not found: {material_file}")
 			elif split[0] == 'usemtl':
 				_ensure_running(is_running)
-				if split[1] in mesh.materials:
-					mesh.currentMaterial = split[1]
-					imgFile = mesh.materials[mesh.currentMaterial].dTexFileName
-					if not os.path.exists(imgFile):
-						imgFile = os.path.dirname(path) + '/' + imgFile
-						if not os.path.exists(imgFile):
-							print('Plik tekstury nie istnieje')
-							continue
-					source_image = QImage(imgFile)
-					mesh.materials[mesh.currentMaterial].dTexFileName = imgFile
-					mesh.materials[mesh.currentMaterial].dTexImage = source_image.copy()
-					mesh.materials[mesh.currentMaterial].dTexture = QOpenGLTexture(source_image.mirrored())
-			elif split[0] in ('o', 'g', 's', 'p', 'l'):
+				material_name = ' '.join(split[1:])
+				if material_name not in mesh.materials:
+					raise ValueError(f"OBJ references unknown material: {material_name}")
+				mesh.currentMaterial = material_name
+				mesh.materials[mesh.currentMaterial].dTexture = None
+			elif split[0] in ('o', 'g'):
+				object_name = ' '.join(split[1:]) or os.path.basename(path)
+			elif split[0] in ('s', 'p', 'l'):
 				continue
 			else:
 				print(split)
@@ -137,42 +243,46 @@ def _load_obj_data(path, progress_cb=None, status_cb=None, is_running=None):
 	print("dodaje wierzcholki " + str(len(vces)))
 	_ensure_running(is_running)
 	vertices = np.array(vces, dtype=np.float32)
+	if not np.isfinite(vertices).all():
+		raise ValueError("OBJ contains non-finite vertex coordinates")
 	mesh.m_vertices = vertices
 
-	dodaj_scianki(mesh, f0, f1)
-	if not len(mesh.m_faces):
+	if any(color is not None for color in vcols) and any(color is None for color in vcols):
+		raise ValueError("OBJ vertex colors are only supported when specified for every vertex")
+	if not face_records:
 		pc = PointCloud()
 		pc.label = os.path.basename(path)
 		pc.m_vertices = vertices
-		if len(vnorms):
-			pc.m_vnormals = np.array(vnorms, dtype=np.float32)
-		if len(vcols):
+		if vcols and all(color is not None for color in vcols):
 			pc.m_vcolors = np.array(vcols, dtype=np.ubyte)
+		if len(vnorms) == len(vces):
+			pc.m_vnormals = np.asarray(vnorms, dtype=np.float32)
 		if progress_cb is not None:
 			progress_cb(100)
 		return pc
 
-	if len(vnorms):
-		print("dodaje normalne " + str(len(vnorms)))
-		mesh.m_vnormals = np.array(vnorms, dtype=np.float32)
+	groups = {}
+	for record in face_records:
+		groups.setdefault((record[4], record[3]), []).append(record[:4])
+	result_meshes = []
+	for (obj_name, _material_name), records in groups.items():
+		_ensure_running(is_running)
+		result_meshes.append(_make_obj_mesh(
+			vertices, vcols, vnorms, tcrds, records, mesh.materials, obj_name,
+			preserve_vertex_order=len(groups) == 1))
+	if len(result_meshes) == 1:
+		result = result_meshes[0]
+		result.label = os.path.basename(path)
 	else:
-		_ensure_running(is_running)
-		mesh.calcVN()
-		print("obliczam normalne " + str(len(mesh.m_vnormals)))
-
-	if len(vcols):
-		_ensure_running(is_running)
-		print("dodaje kolory " + str(len(vcols)))
-		mesh.m_vcolors = np.array(vcols, dtype=np.ubyte)
-
-	if len(tcrds):
-		_ensure_running(is_running)
-		print("dodaje koordynaty tekstury " + str(len(tcrds)))
-		mesh.m_tcoords = np.array(tcrds, dtype=np.float32)
+		from .. import Transform
+		result = Transform()
+		result.label = os.path.basename(path)
+		for child in result_meshes:
+			result.addChild(child)
 
 	if progress_cb is not None:
 		progress_cb(100)
-	return mesh
+	return result
 
 
 class OBJLoaderWorker(QObject):
@@ -239,7 +349,10 @@ class ParserOBJ(ThreadedParser):
 			return np.empty((0, 3), dtype=np.float32)
 		verts = np.asarray(vertices, dtype=np.float64)
 		verts_h = np.hstack([verts, np.ones((len(verts), 1), dtype=np.float64)])
-		return (verts_h @ matrix.T)[:, :3].astype(np.float32)
+		transformed = (verts_h @ np.asarray(matrix, dtype=np.float64).T)[:, :3]
+		if not np.isfinite(transformed).all():
+			raise ValueError("OBJ world transformation produced non-finite vertices")
+		return transformed.astype(np.float32)
 
 	@staticmethod
 	def _transform_normals(normals, matrix):
@@ -332,7 +445,7 @@ class ParserOBJ(ThreadedParser):
 			'diffuse': list(material.diffuse),
 			'specular': list(material.specular),
 			'alpha': float(material.alpha),
-			'illum': int(material.shinines),
+			'shininess': float(material.shinines),
 			'texture': texture_name,
 		}
 
@@ -346,7 +459,8 @@ class ParserOBJ(ThreadedParser):
 				mtl_file.write(f"Kd {material['diffuse'][0]:.6f} {material['diffuse'][1]:.6f} {material['diffuse'][2]:.6f}\n")
 				mtl_file.write(f"Ks {material['specular'][0]:.6f} {material['specular'][1]:.6f} {material['specular'][2]:.6f}\n")
 				mtl_file.write(f"d {material['alpha']:.6f}\n")
-				mtl_file.write(f"illum {material['illum']}\n")
+				mtl_file.write("illum 2\n")
+				mtl_file.write(f"Ns {material['shininess']:.6f}\n")
 				if material['texture']:
 					mtl_file.write(f"map_Kd {material['texture']}\n")
 				mtl_file.write("\n")
@@ -361,19 +475,18 @@ class ParserOBJ(ThreadedParser):
 	
 	@staticmethod	
 	def parseMtlFile(mesh, path, dirname=""):
-		if not os.path.exists(path):
-			path = dirname+'/'+path
-			print(path)
-			if not os.path.exists(path):
-				print('Plik MTL nie istnieje')
-				return False
+		if not os.path.isabs(path):
+			path = os.path.join(dirname, path)
+		if not os.path.isfile(path):
+			print('Plik MTL nie istnieje')
+			return False
 		
-		mtlFile = open(path, 'r')
+		mtlFile = open(path, 'r', encoding='utf-8', errors='replace')
 		
 		if not mtlFile.closed:
 			currentmtl  = ''
 			for line in mtlFile:
-				split = line.split()
+				split = line.partition('#')[0].split()
 				
 				#if blank line, skip
 				if not len(split):
@@ -381,7 +494,7 @@ class ParserOBJ(ThreadedParser):
 				elif split[0][0] == '#':
 					continue
 				elif split[0] == "newmtl":
-					currentmtl = split[1]
+					currentmtl = ' '.join(split[1:])
 					mesh.materials[currentmtl] = Mesh.Material()
 				elif split[0] == "Ka":
 					r, g, b = map(float, split[1:4])
@@ -397,12 +510,18 @@ class ParserOBJ(ThreadedParser):
 				elif split[0] == "Tr":
 					mesh.materials[currentmtl].alpha = 1 - float(split[1])
 				elif split[0] == "illum":
+					# Preserve legacy pyDpVision files that wrote shininess in this field.
+					mesh.materials[currentmtl].shinines = float(split[1])
+				elif split[0] == "Ns":
 					mesh.materials[currentmtl].shinines = float(split[1])
 				elif split[0] == "map_Ka":
 					pass
 				elif split[0] == "map_Kd":
-					mesh.materials[currentmtl].dTexFileName = split[1]
-					mesh.materials[currentmtl].dTexImage = QImage(split[1]) if os.path.exists(split[1]) else None
+					texture_path = ' '.join(split[1:])
+					full_texture_path = texture_path if os.path.isabs(texture_path) else os.path.join(os.path.dirname(path), texture_path)
+					mesh.materials[currentmtl].dTexFileName = full_texture_path
+					image = QImage(full_texture_path) if os.path.isfile(full_texture_path) else None
+					mesh.materials[currentmtl].dTexImage = image if image is not None and not image.isNull() else None
 				elif split[0] == "map_Ks":
 					pass
 				else:
@@ -410,10 +529,11 @@ class ParserOBJ(ThreadedParser):
 					continue
 
 			mtlFile.close()
+			return True
 
 	@staticmethod	
 	def count_lines(path):
-		with open(path, 'r') as file:
+		with open(path, 'r', encoding='utf-8', errors='replace') as file:
 			return sum(1 for _ in file)
 
 	def _error_prefix(self):
@@ -433,6 +553,26 @@ class ParserOBJ(ThreadedParser):
 	@staticmethod	
 	def save( obj, path, progress_cb=None, status_cb=None ):
 		nodes = list(ParserOBJ._iter_exportable_nodes(obj))
+		for node in nodes:
+			vertices = np.asarray(node.m_vertices)
+			if vertices.ndim != 2 or vertices.shape[1] != 3 or not np.isfinite(vertices).all():
+				raise ValueError("OBJ export requires finite (N,3) vertex coordinates")
+			if isinstance(node, Mesh):
+				if len(node.m_faces) and node.currentMaterial not in node.materials:
+					raise ValueError("OBJ mesh active material is missing")
+				faces = np.asarray(node.m_faces)
+				if faces.ndim != 2 or faces.shape[1] != 3 or (faces.size and (int(faces.min()) < 0 or int(faces.max()) >= len(vertices))):
+					raise ValueError("OBJ mesh triangle indices are invalid")
+				if node.m_tindices.size and (node.m_tindices.shape != faces.shape or int(node.m_tindices.min()) < 0 or int(node.m_tindices.max()) >= len(node.m_tcoords)):
+					raise ValueError("OBJ texture index array is invalid")
+				if node.m_tcoords.size and node.m_tindices.shape != faces.shape:
+					raise ValueError("OBJ texture coordinates have no complete corner-index mapping")
+				if node.m_vcolors.size and (node.m_vcolors.ndim != 2 or node.m_vcolors.shape[1] not in (3, 4) or len(node.m_vcolors) != len(vertices)):
+					raise ValueError("OBJ vertex color array is invalid")
+				if node.m_vnormals.size and (node.m_vnormals.shape != vertices.shape or not np.isfinite(node.m_vnormals).all()):
+					raise ValueError("OBJ vertex normals are invalid")
+				if node.m_tcoords.size and (node.m_tcoords.ndim != 2 or node.m_tcoords.shape[1] != 2 or not np.isfinite(node.m_tcoords).all()):
+					raise ValueError("OBJ texture coordinates are invalid")
 		if not nodes:
 			print("ParserOBJ.save: brak siatek lub chmur punktow do zapisu")
 			return False
@@ -495,11 +635,14 @@ class ParserOBJ(ThreadedParser):
 
 					has_colors = getattr(node, 'm_vcolors', np.empty((0, 4))).shape[0] == len(vertices)
 					if has_colors:
-						colors = np.asarray(node.m_vcolors, dtype=np.float32)[:, :3] / 255.0
+						colors = np.asarray(node.m_vcolors, dtype=np.float32)
+						if colors.shape[1] == 3:
+							colors = np.column_stack((colors, np.full(len(colors), 255.0)))
+						colors /= 255.0
 					for i, pt in enumerate(vertices):
 						if has_colors:
-							r, g, b = colors[i]
-							obj_file.write(f"v {pt[0]:.6f} {pt[1]:.6f} {pt[2]:.6f} {r:.6f} {g:.6f} {b:.6f}\n")
+							r, g, b, a = colors[i]
+							obj_file.write(f"v {pt[0]:.6f} {pt[1]:.6f} {pt[2]:.6f} {r:.6f} {g:.6f} {b:.6f} {a:.6f}\n")
 						else:
 							obj_file.write(f"v {pt[0]:.6f} {pt[1]:.6f} {pt[2]:.6f}\n")
 
@@ -520,31 +663,42 @@ class ParserOBJ(ThreadedParser):
 							obj_file.write(f"vt {vt[0]:.6f} {vt[1]:.6f}\n")
 
 					if isinstance(node, Mesh) and len(node.m_faces):
+						if len(node.m_fcolors):
+							raise ValueError("OBJ cannot represent Mesh per-triangle face colors")
 						material_name = node_material_names.get(id(node))
 						if material_name:
 							obj_file.write(f"usemtl {material_name}\n")
-						faces = np.asarray(node.m_faces, dtype=np.int64) + vertex_offset
+						source_faces = node.getPolygons() if node.hasPolygonTopology() else tuple(node.m_faces)
+						texture_faces = None
 						if has_texcoords:
-							tex_faces = np.asarray(node.m_tindices, dtype=np.int64) + texcoord_offset
-						if has_normals:
-							norm_faces = np.asarray(node.m_faces, dtype=np.int64) + normal_offset
-							if has_texcoords:
-								for face, tface, nface in zip(faces, tex_faces, norm_faces):
-									obj_file.write(
-										f"f {face[0]}/{tface[0]}/{nface[0]} {face[1]}/{tface[1]}/{nface[1]} {face[2]}/{tface[2]}/{nface[2]}\n"
-									)
+							if node.hasPolygonTopology():
+								texture_faces = []
+								cursor = 0
+								for poly in source_faces:
+									count = len(poly) - 2
+									tri_uv = np.asarray(node.m_tindices[cursor:cursor + count], dtype=np.int64)
+									if count == 2 and (tri_uv[0, 0] != tri_uv[1, 0] or tri_uv[0, 2] != tri_uv[1, 1]):
+										raise ValueError("OBJ quad UV corners conflict with the fixed 0-2 fan")
+									texture_faces.append([tri_uv[0, 0], tri_uv[0, 1], tri_uv[0, 2]] + ([tri_uv[1, 2]] if count == 2 else []))
+									cursor += count
 							else:
-								for face, nface in zip(faces, norm_faces):
-									obj_file.write(
-										f"f {face[0]}//{nface[0]} {face[1]}//{nface[1]} {face[2]}//{nface[2]}\n"
-									)
-						else:
-							if has_texcoords:
-								for face, tface in zip(faces, tex_faces):
-									obj_file.write(f"f {face[0]}/{tface[0]} {face[1]}/{tface[1]} {face[2]}/{tface[2]}\n")
-							else:
-								for face in faces:
-									obj_file.write(f"f {face[0]} {face[1]} {face[2]}\n")
+								texture_faces = np.asarray(node.m_tindices, dtype=np.int64)
+						for i, poly in enumerate(source_faces):
+							face = np.asarray(poly, dtype=np.int64) + vertex_offset
+							tface = (np.asarray(texture_faces[i], dtype=np.int64) + texcoord_offset) if texture_faces is not None else None
+							corners = []
+							for j, vertex_index in enumerate(face):
+								normal_index = int(vertex_index - vertex_offset + normal_offset) if has_normals else None
+								tex_index = int(tface[j]) if tface is not None else None
+								if tex_index is not None and normal_index is not None:
+									corners.append(f"{vertex_index}/{tex_index}/{normal_index}")
+								elif tex_index is not None:
+									corners.append(f"{vertex_index}/{tex_index}")
+								elif normal_index is not None:
+									corners.append(f"{vertex_index}//{normal_index}")
+								else:
+									corners.append(str(int(vertex_index)))
+							obj_file.write("f " + " ".join(corners) + "\n")
 					else:
 						for point_idx in range(vertex_offset, vertex_offset + len(vertices)):
 							obj_file.write(f"p {point_idx}\n")

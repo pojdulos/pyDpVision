@@ -13,9 +13,21 @@ import OpenGL.GL as gl
 import numpy as np
 
 import weakref
+import copy
 
 
 class BaseObject(QObject):
+	# OpenGL handles and shader programs belong to a rendering context, not to
+	# the logical state copied by deep_copy().
+	_COPY_RUNTIME_ATTRIBUTES = {
+		"shader_program", "splat_shader", "wboit_splat_shader", "wboit_shader",
+		"fast_shader", "splat_hq_shader", "_wboit_shader",
+		"wboit_uniform_locs", "uniform_locs", "v_vbo", "c_vbo", "n_vbo",
+		"vertex_vbo", "color_vbo", "t_vbo", "ebo", "vao", "texture",
+		"texture_id", "splat_vbo", "splat_hq_vbo", "_fast_vbo", "edge_vbo",
+		"_vbo", "_gpu_uploaded", "model_view_loc", "projection_loc",
+	}
+
 	def __init__(self, parent=None):
 		super( BaseObject, self ).__init__( parent )
 		# print(self.__class__.__name__+" constructor")
@@ -30,6 +42,142 @@ class BaseObject(QObject):
 		self.m_showSelf = True
 		self.m_showKids = True
 		self.m_showBB = True
+
+	def _new_deep_copy(self):
+		"""Allocate a detached instance without requiring constructor arguments."""
+		clone = QObject.__new__(type(self))
+		QObject.__init__(clone)
+		return clone
+
+	def _after_deep_copy(self, clone):
+		"""Restore resources that must be newly created for a copied object."""
+
+	def _copy_attribute(self, name, value, memo):
+		"""Copy one data attribute; Qt-backed subclasses can specialize this."""
+		self._memoize_native_callables(value, memo)
+		if callable(value):
+			return value
+		return copy.deepcopy(value, memo)
+
+	@classmethod
+	def _memoize_native_callables(cls, value, memo, seen=None):
+		"""Keep native callable wrappers by identity throughout nested data copies."""
+		if seen is None:
+			seen = set()
+		if value is None or id(value) in seen:
+			return
+		seen.add(id(value))
+		if callable(value):
+			memo[id(value)] = value
+			return
+		if isinstance(value, dict):
+			for key, item in list(value.items()):
+				cls._memoize_native_callables(key, memo, seen)
+				cls._memoize_native_callables(item, memo, seen)
+			return
+		if isinstance(value, (list, tuple, set)):
+			for item in value:
+				cls._memoize_native_callables(item, memo, seen)
+			return
+		attributes = getattr(value, "__dict__", None)
+		module_name = type(value).__module__
+		if (attributes is not None and (
+				module_name.startswith(("dpVision.", "plugins.", "quantum.", "virtRTG.", "tmjBoundary."))
+				or module_name == "__main__")):
+			for name, item in list(attributes.items()):
+				if name not in ("_parent", "m_data", "m_animationTimer"):
+					cls._memoize_native_callables(item, memo, seen)
+
+	def _is_runtime_attribute(self, name):
+		"""Identify GPU handles and shader state that cannot cross render contexts."""
+		return (name in self._COPY_RUNTIME_ATTRIBUTES
+			or name.endswith(("_vbo", "_vao", "_shader")))
+
+	@classmethod
+	def _reset_nested_runtime_state(cls, value, seen=None):
+		"""Reset GPU state in copied helper objects nested inside scene data."""
+		if seen is None:
+			seen = set()
+		if value is None or callable(value) or id(value) in seen:
+			return
+		seen.add(id(value))
+		if isinstance(value, dict):
+			for key, item in list(value.items()):
+				cls._reset_nested_runtime_state(key, seen)
+				cls._reset_nested_runtime_state(item, seen)
+			return
+		if isinstance(value, (list, tuple, set)):
+			for item in value:
+				cls._reset_nested_runtime_state(item, seen)
+			return
+		attributes = getattr(value, "__dict__", None)
+		if not isinstance(attributes, dict):
+			return
+		module_name = type(value).__module__
+		if not (module_name.startswith((
+				"dpVision.", "plugins.", "quantum.", "virtRTG.", "tmjBoundary."))
+				or module_name == "__main__"):
+			return
+		has_gpu_state = any(
+			name in cls._COPY_RUNTIME_ATTRIBUTES or name.endswith(("_vbo", "_vao", "_shader"))
+			for name in attributes
+		)
+		for name, item in list(attributes.items()):
+			if (name in cls._COPY_RUNTIME_ATTRIBUTES
+					or name.endswith(("_vbo", "_vao", "_shader"))):
+				setattr(value, name, {} if name in ("uniform_locs", "wboit_uniform_locs") else None)
+			elif name == "initialized" and has_gpu_state:
+				setattr(value, name, False)
+			else:
+				cls._reset_nested_runtime_state(item, seen)
+
+	def deep_copy(self, memo=None):
+		"""Return a detached copy of this object's data, excluding parent and children.
+
+		Subclasses may override _new_deep_copy or _after_deep_copy for Qt base
+		classes and runtime resources. OpenGL handles are intentionally reset.
+		"""
+		memo = {} if memo is None else memo
+		if id(self) in memo:
+			return memo[id(self)]
+		clone = self._new_deep_copy()
+		memo[id(self)] = clone
+		for name, value in self.__dict__.items():
+			if name in ("_parent", "m_data", "m_animationTimer"):
+				continue
+			if self._is_runtime_attribute(name):
+				setattr(clone, name, {} if name in ("uniform_locs", "wboit_uniform_locs") else None)
+				continue
+			if name == "initialized" and any(
+				self._is_runtime_attribute(attr) for attr in self.__dict__
+			):
+				setattr(clone, name, False)
+				continue
+			try:
+				setattr(clone, name, self._copy_attribute(name, value, memo))
+			except Exception as error:
+				raise TypeError(
+					f"Could not deep-copy {type(self).__name__}.{name} "
+					f"({type(value).__name__}): {error}"
+				) from error
+		if hasattr(self, "m_data"):
+			clone.m_data = []
+		clone._parent = None
+		self._reset_nested_runtime_state(clone)
+		self._after_deep_copy(clone)
+		return clone
+
+	def __deepcopy__(self, memo):
+		"""Integrate scene objects with Python's recursive deepcopy protocol."""
+		return self.deep_copy(memo)
+
+	def deep_copy_subtree(self):
+		"""Return a detached deep copy including all scene descendants."""
+		clone = self.deep_copy()
+		if hasattr(self, "m_data") and hasattr(clone, "addChild"):
+			for child in self.m_data:
+				clone.addChild(child.deep_copy_subtree())
+		return clone
 				
 	def __del__(self):
 		self._parent = None

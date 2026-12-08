@@ -4,15 +4,17 @@ from .. import Parser, AP, Volumetric, SliceMetadata
 import numpy as np
 from math import *
 import os
+from datetime import datetime
 from contextlib import contextmanager
 from PyQt5.QtGui import *
 import pydicom
+from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
 
 
 class ParserDICOM(Parser):
 	descr = 'DICOM files'
 	load_exts = ['.dcm']#,'.dcm.ptl']
-	#save_exts = ['.dcm']
+	save_exts = ['.dcm']
 
 	@staticmethod
 	@contextmanager
@@ -142,11 +144,12 @@ class ParserDICOM(Parser):
 			if not current_ext or f.endswith(current_ext):
 				try:
 					# Keep only files that belong to the selected series when the folder is mixed.
+					full_path = os.path.join(current_dir, f)
 					with ParserDICOM._relaxed_pydicom_validation():
-						dicom_file = pydicom.dcmread(os.path.join(current_dir, f), force=True)
+						dicom_file = pydicom.dcmread(full_path, force=True)
 					if series_uid is not None and getattr(dicom_file, 'SeriesInstanceUID', None) != series_uid:
 						continue
-					dicom_files.append(dicom_file)
+					dicom_files.append((dicom_file, full_path))
 				except Exception as e:
 					# Skip unreadable files instead of aborting the whole import.
 					print(f"Plik {f} jest uszkodzony lub nie można go odczytać: {e}")
@@ -162,15 +165,18 @@ class ParserDICOM(Parser):
 		with ParserDICOM._relaxed_pydicom_validation():
 			reference_file = pydicom.dcmread(path, stop_before_pixels=True, force=True)
 		
-		dicom_files = ParserDICOM.read_dir(
+		dicom_items = ParserDICOM.read_dir(
 			current_dir,
 			current_ext,
 			series_uid=getattr(reference_file, 'SeriesInstanceUID', None),
 		)
 
-		dicom_files.sort(key=lambda x: ParserDICOM._slice_sort_key(x))
-		
-		# volum.m_dicom_files = dicom_files
+		dicom_items.sort(key=lambda x: ParserDICOM._slice_sort_key(x[0]))
+		dicom_files = [item[0] for item in dicom_items]
+		dicom_paths = [Parser._normalize_path(item[1]) for item in dicom_items]
+
+		volum.set_original_dicom_series(dicom_files, dicom_paths, preserve_original_tags=True)
+		Parser.set_source_reference(volum, {"kind": "dicom_series", "files": dicom_paths})
 		volum.m_volume = np.stack([ParserDICOM.convert_to_HU(file) for file in dicom_files])
 		
 		volum.shape = volum.m_volume.shape
@@ -228,12 +234,397 @@ class ParserDICOM(Parser):
 
 		# self.show_histogram()
 		# volum.test_gauss()
-		
+		volum.modified = False
+		volum._dicom_metadata_modified = False
+		volum._dicom_geometry_modified = False
+		volum._dicom_pixel_data_modified = False
 		return volum
 
 	@staticmethod	
-	def save( obj, path ):
+	def _get_output_layout(path):
+		"""Resolve one output directory and filename prefix for a saved DICOM series."""
+		normalized_path = Parser._normalize_path(path)
+		output_dir = os.path.splitext(normalized_path)[0]
+		file_base = os.path.splitext(os.path.basename(normalized_path))[0] + "_"
+		return output_dir, file_base
+
+	@staticmethod
+	def _generate_output_paths(output_dir, file_base, ext, slice_count):
+		"""Return normalized output paths for one DICOM slice series."""
+		return [
+			Parser._normalize_path(os.path.join(output_dir, f"{file_base}{idx:04d}{ext}"))
+			for idx in range(int(slice_count))
+		]
+
+	@staticmethod
+	def _orientation_from_metadata(metadata):
+		"""Build ImageOrientationPatient from one slice metadata entry."""
+		return [
+			float(v) for v in (
+				list(metadata.axis_x[:3]) +
+				list(metadata.axis_y[:3])
+			)
+		]
+
+	@staticmethod
+	def _int16_pixel_bytes(layer):
+		"""Convert one slice to signed 16-bit pixel bytes suitable for DICOM export."""
+		image = np.rint(np.asarray(layer, dtype=np.float32))
+		image = np.clip(image, np.iinfo(np.int16).min, np.iinfo(np.int16).max)
+		return image.astype(np.int16).tobytes()
+
+	@staticmethod
+	def _stored_value_limits(pixel_representation, bits_stored):
+		"""Return numeric limits for the stored pixel domain."""
+		if int(pixel_representation) == 0:
+			return 0.0, float((1 << int(bits_stored)) - 1)
+		return float(-(1 << (int(bits_stored) - 1))), float((1 << (int(bits_stored) - 1)) - 1)
+
+	@staticmethod
+	def _stored_value_dtype(pixel_representation, bits_allocated):
+		"""Return the NumPy dtype matching the allocated DICOM pixel storage width."""
+		if int(bits_allocated) <= 8:
+			return np.uint8 if int(pixel_representation) == 0 else np.int8
+		return np.uint16 if int(pixel_representation) == 0 else np.int16
+
+	@staticmethod
+	def _resolved_series_rescale(image_min, image_max, ds):
+		"""Resolve one rescale pair that fits the current scalar range into the stored domain."""
+		image_min = float(image_min)
+		image_max = float(image_max)
+		if not np.isfinite(image_min) or not np.isfinite(image_max):
+			raise ValueError("DICOM export received non-finite voxel values.")
+
+		pixel_representation = int(getattr(ds, "PixelRepresentation", 1))
+		bits_stored = int(getattr(ds, "BitsStored", 16))
+		stored_min, stored_max = ParserDICOM._stored_value_limits(pixel_representation, bits_stored)
+		stored_span = stored_max - stored_min
+
+		rescale_intercept = float(getattr(ds, "RescaleIntercept", 0.0))
+		rescale_slope = float(getattr(ds, "RescaleSlope", 1.0))
+		if abs(rescale_slope) < 1e-12:
+			rescale_slope = 1.0
+
+		stored_min_existing = (image_min - rescale_intercept) / rescale_slope
+		stored_max_existing = (image_max - rescale_intercept) / rescale_slope
+		if stored_min_existing >= stored_min and stored_max_existing <= stored_max:
+			return rescale_intercept, rescale_slope, False
+
+		image_span = image_max - image_min
+		if image_span <= stored_span:
+			return image_min - stored_min, 1.0, False
+
+		rescale_slope = image_span / stored_span if stored_span > 0.0 else 1.0
+		if abs(rescale_slope) < 1e-12:
+			rescale_slope = 1.0
+		rescale_intercept = image_min - stored_min * rescale_slope
+		return float(rescale_intercept), float(rescale_slope), True
+
+	@staticmethod
+	def _lossy_rescale_warning(image_min, image_max, bits_stored):
+		"""Return one user-facing warning about precision loss during DICOM export."""
+		return (
+			"Zakres danych wolumenu przekracza zakres zapisowy DICOM i wymagał "
+			f"przeskalowania (min={float(image_min):.3f}, max={float(image_max):.3f}, "
+			f"BitsStored={int(bits_stored)}). Zachowano pełny zakres wartości, ale część "
+			"precyzji mogła zostać utracona."
+		)
+
+	@staticmethod
+	def _dataset_pixel_bytes_from_values(layer, ds, rescale_intercept=None, rescale_slope=None):
+		"""Encode one slice into the stored DICOM pixel domain defined by the dataset."""
+		image = np.asarray(layer, dtype=np.float32)
+		if rescale_intercept is None:
+			rescale_intercept = float(getattr(ds, "RescaleIntercept", 0.0))
+		if rescale_slope is None:
+			rescale_slope = float(getattr(ds, "RescaleSlope", 1.0))
+		if abs(rescale_slope) < 1e-12:
+			rescale_slope = 1.0
+
+		pixel_representation = int(getattr(ds, "PixelRepresentation", 1))
+		bits_stored = int(getattr(ds, "BitsStored", 16))
+		bits_allocated = int(getattr(ds, "BitsAllocated", 16))
+		stored_min, stored_max = ParserDICOM._stored_value_limits(pixel_representation, bits_stored)
+		stored = np.rint((image - rescale_intercept) / rescale_slope)
+		stored = np.clip(stored, stored_min, stored_max)
+		return stored.astype(
+			ParserDICOM._stored_value_dtype(pixel_representation, bits_allocated)
+		).tobytes()
+
+	@staticmethod
+	def _apply_geometry_tags(ds, metadata, instance_number):
+		"""Write geometry-related tags derived from internal slice metadata."""
+		ds.InstanceNumber = int(instance_number)
+		ds.ImagePositionPatient = [float(v) for v in metadata.image_position_patient]
+		ds.ImageOrientationPatient = ParserDICOM._orientation_from_metadata(metadata)
+		ds.PixelSpacing = [float(v) for v in metadata.pixel_spacing[:2]]
+		ds.SliceThickness = float(metadata.slice_thickness)
+		ds.SpacingBetweenSlices = float(
+			metadata.slice_distance if metadata.slice_distance > 0.0 else metadata.slice_thickness
+		)
+		ds.SliceLocation = float(metadata.slice_location)
+		if abs(float(metadata.gantry_detector_tilt)) > 0.0:
+			ds.GantryDetectorTilt = float(metadata.gantry_detector_tilt)
+
+	@staticmethod
+	def _apply_metadata_overrides(ds, volumetric):
+		"""Apply user-edited per-series metadata fields to the dataset."""
+		for tag_name, value in volumetric.get_dicom_metadata_overrides().items():
+			setattr(ds, tag_name, value)
+		if ParserDICOM._dataset_requires_utf8(ds):
+			ds.SpecificCharacterSet = "ISO_IR 192"
+
+	@staticmethod
+	def _dataset_requires_utf8(ds):
+		"""Return True when dataset text values require UTF-8 character encoding."""
+		for element in ds.iterall():
+			value = getattr(element, "value", None)
+			if isinstance(value, str) and any(ord(ch) > 127 for ch in value):
+				return True
+			if isinstance(value, (list, tuple)):
+				for item in value:
+					if isinstance(item, str) and any(ord(ch) > 127 for ch in item):
+						return True
 		return False
+
+	@staticmethod
+	def _mark_dataset_as_derived_ct(ds, description="pyDpVision derived CT export"):
+		"""Mark one dataset as a derived CT series for interoperability."""
+		ds.SOPClassUID = pydicom.uid.CTImageStorage
+		ds.Modality = "CT"
+		ds.ImageType = ["DERIVED", "SECONDARY"]
+		ds.DerivationDescription = description
+		series_description = str(getattr(ds, "SeriesDescription", "") or "").strip()
+		if series_description:
+			if "derived" not in series_description.lower():
+				ds.SeriesDescription = f"{series_description} (derived)"
+		else:
+			ds.SeriesDescription = description
+
+	@staticmethod
+	def _copy_original_dataset(template_ds, volumetric, layer_idx, layer, output_path, instance_number, series_uid, series_rescale):
+		"""Clone one source dataset and override only changed geometry, pixels and metadata."""
+		ds = template_ds.copy()
+		file_meta = getattr(ds, "file_meta", None)
+		if file_meta is None:
+			file_meta = FileMetaDataset()
+			ds.file_meta = file_meta
+
+		sop_class_uid = getattr(ds, "SOPClassUID", None) or getattr(
+			file_meta, "MediaStorageSOPClassUID", pydicom.uid.CTImageStorage
+		)
+		sop_instance_uid = pydicom.uid.generate_uid()
+		ds.SOPClassUID = sop_class_uid
+		ds.SOPInstanceUID = sop_instance_uid
+		ds.SeriesInstanceUID = series_uid
+		ds.InstanceNumber = int(instance_number)
+		ds.filename = output_path
+		ds.Rows, ds.Columns = np.asarray(layer).shape
+		ds.SamplesPerPixel = int(getattr(ds, "SamplesPerPixel", 1))
+		ds.PhotometricInterpretation = getattr(ds, "PhotometricInterpretation", "MONOCHROME2")
+		ds.BitsAllocated = int(getattr(ds, "BitsAllocated", 16))
+		ds.BitsStored = int(getattr(ds, "BitsStored", min(ds.BitsAllocated, 16)))
+		ds.HighBit = int(getattr(ds, "HighBit", ds.BitsStored - 1))
+		ds.PixelRepresentation = int(getattr(ds, "PixelRepresentation", 1))
+		ds.RescaleIntercept = float(series_rescale[0])
+		ds.RescaleSlope = float(series_rescale[1])
+		ds.PixelData = ParserDICOM._dataset_pixel_bytes_from_values(
+			layer,
+			ds,
+			rescale_intercept=series_rescale[0],
+			rescale_slope=series_rescale[1],
+		)
+		ParserDICOM._apply_geometry_tags(ds, volumetric.metadata[layer_idx], instance_number)
+		ParserDICOM._apply_metadata_overrides(ds, volumetric)
+		if volumetric.requires_derived_dicom_export() or bool(series_rescale[2]):
+			ParserDICOM._mark_dataset_as_derived_ct(ds)
+
+		file_meta.MediaStorageSOPClassUID = ds.SOPClassUID
+		file_meta.MediaStorageSOPInstanceUID = sop_instance_uid
+		file_meta.TransferSyntaxUID = getattr(
+			file_meta, "TransferSyntaxUID", pydicom.uid.ImplicitVRLittleEndian
+		)
+		file_meta.ImplementationClassUID = getattr(
+			file_meta, "ImplementationClassUID", pydicom.uid.PYDICOM_IMPLEMENTATION_UID
+		)
+		return ds
+
+	@staticmethod
+	def _build_minimal_dataset(volumetric, layer_idx, layer, output_path, study_uid, series_uid, timestamp):
+		"""Create one minimal derived DICOM slice for generated or edited volumes."""
+		file_meta = FileMetaDataset()
+		file_meta.MediaStorageSOPClassUID = pydicom.uid.CTImageStorage
+		file_meta.MediaStorageSOPInstanceUID = pydicom.uid.generate_uid()
+		file_meta.TransferSyntaxUID = pydicom.uid.ImplicitVRLittleEndian
+		file_meta.ImplementationClassUID = pydicom.uid.PYDICOM_IMPLEMENTATION_UID
+
+		ds = FileDataset(output_path, {}, file_meta=file_meta, preamble=b"\0" * 128)
+		ds.SOPClassUID = file_meta.MediaStorageSOPClassUID
+		ds.SOPInstanceUID = file_meta.MediaStorageSOPInstanceUID
+		ds.StudyInstanceUID = study_uid
+		ds.SeriesInstanceUID = series_uid
+		ParserDICOM._mark_dataset_as_derived_ct(ds, description="pyDpVision derived CT export")
+		ds.PatientName = "Anonymous"
+		ds.PatientID = "pyDpVision"
+		ds.SeriesNumber = 1
+		ds.InstanceNumber = int(layer_idx + 1)
+		ds.ContentDate = timestamp.strftime("%Y%m%d")
+		ds.ContentTime = timestamp.strftime("%H%M%S")
+		ds.StudyDate = ds.ContentDate
+		ds.StudyTime = ds.ContentTime
+		ds.Rows, ds.Columns = np.asarray(layer).shape
+		ds.SamplesPerPixel = 1
+		ds.PhotometricInterpretation = "MONOCHROME2"
+		ds.BitsAllocated = 16
+		ds.BitsStored = 16
+		ds.HighBit = 15
+		ds.PixelRepresentation = 1
+		rescale_intercept, rescale_slope, _lossy = ParserDICOM._resolved_series_rescale(
+			float(np.min(volumetric.m_volume)),
+			float(np.max(volumetric.m_volume)),
+			ds,
+		)
+		ds.RescaleIntercept = float(rescale_intercept)
+		ds.RescaleSlope = float(rescale_slope)
+		ParserDICOM._apply_geometry_tags(ds, volumetric.metadata[layer_idx], layer_idx + 1)
+		ParserDICOM._apply_metadata_overrides(ds, volumetric)
+		ds.PixelData = ParserDICOM._dataset_pixel_bytes_from_values(
+			layer,
+			ds,
+			rescale_intercept=rescale_intercept,
+			rescale_slope=rescale_slope,
+		)
+		return ds
+
+	@staticmethod
+	def export_series(volumetric, output_dir, file_base="image_", ext=".dcm", progress_cb=None, status_cb=None):
+		"""Save one volume as a DICOM slice series and return the written file paths."""
+		if not isinstance(volumetric, Volumetric):
+			raise TypeError("Only Volumetric objects can be exported as DICOM.")
+
+		output_dir = Parser._normalize_path(output_dir)
+		os.makedirs(output_dir, exist_ok=True)
+		volume = np.asarray(volumetric.m_volume)
+		if volume.ndim != 3:
+			raise ValueError("Volumetric data must be a 3D array.")
+		if len(volumetric.metadata) != int(volume.shape[0]):
+			raise ValueError("Volume metadata must describe every slice before DICOM export.")
+
+		output_paths = ParserDICOM._generate_output_paths(output_dir, file_base, ext, volume.shape[0])
+		if status_cb is not None:
+			status_cb(f"Eksport serii DICOM do {output_dir}")
+
+		template_datasets = []
+		can_reuse_original_tags = volumetric.can_export_with_original_dicom_tags()
+		written_datasets = []
+		image_min = float(np.min(volume))
+		image_max = float(np.max(volume))
+		if can_reuse_original_tags:
+			template_datasets = volumetric.get_original_dicom_datasets()
+			can_reuse_original_tags = len(template_datasets) == len(output_paths)
+
+		if can_reuse_original_tags:
+			series_uid = pydicom.uid.generate_uid()
+			series_rescale = ParserDICOM._resolved_series_rescale(
+				image_min,
+				image_max,
+				template_datasets[0],
+			)
+			if series_rescale[2]:
+				Parser.add_save_warning(
+					volumetric,
+					ParserDICOM._lossy_rescale_warning(
+						image_min,
+						image_max,
+						getattr(template_datasets[0], "BitsStored", 16),
+					),
+				)
+			for idx, (template_ds, output_path) in enumerate(zip(template_datasets, output_paths)):
+				ds = ParserDICOM._copy_original_dataset(
+					template_ds,
+					volumetric,
+					idx,
+					volume[idx],
+					output_path,
+					idx + 1,
+					series_uid,
+					series_rescale,
+				)
+				ds.save_as(output_path, enforce_file_format=True)
+				written_datasets.append(ds)
+				if progress_cb is not None:
+					progress_cb(int(((idx + 1) * 100) / len(output_paths)))
+		else:
+			study_uid = pydicom.uid.generate_uid()
+			series_uid = pydicom.uid.generate_uid()
+			timestamp = datetime.now()
+			minimal_template = Dataset()
+			minimal_template.PixelRepresentation = 1
+			minimal_template.BitsStored = 16
+			minimal_template.BitsAllocated = 16
+			minimal_series_rescale = ParserDICOM._resolved_series_rescale(
+				image_min,
+				image_max,
+				minimal_template,
+			)
+			if minimal_series_rescale[2]:
+				Parser.add_save_warning(
+					volumetric,
+					ParserDICOM._lossy_rescale_warning(
+						image_min,
+						image_max,
+						getattr(minimal_template, "BitsStored", 16),
+					),
+				)
+			for idx, (layer, output_path) in enumerate(zip(volume, output_paths)):
+				ds = ParserDICOM._build_minimal_dataset(
+					volumetric,
+					idx,
+					layer,
+					output_path,
+					study_uid,
+					series_uid,
+					timestamp,
+				)
+				ds.save_as(output_path, enforce_file_format=True)
+				written_datasets.append(ds)
+				if progress_cb is not None:
+					progress_cb(int(((idx + 1) * 100) / len(output_paths)))
+
+		volumetric.set_original_dicom_series(written_datasets, output_paths, preserve_original_tags=True)
+		Parser.set_source_reference(volumetric, {"kind": "dicom_series", "files": output_paths})
+		volumetric.modified = False
+		volumetric._dicom_metadata_modified = False
+		volumetric._dicom_geometry_modified = False
+		volumetric._dicom_pixel_data_modified = False
+		return output_paths
+
+	@staticmethod
+	def save(obj, path, progress_cb=None, status_cb=None):
+		if not isinstance(obj, Volumetric):
+			return False
+		output_dir, file_base = ParserDICOM._get_output_layout(path)
+		ParserDICOM.export_series(
+			obj,
+			output_dir=output_dir,
+			file_base=file_base,
+			ext=".dcm",
+			progress_cb=progress_cb,
+			status_cb=status_cb,
+		)
+		return True
+
+	@classmethod
+	def canSaveObject(cls, obj):
+		return isinstance(obj, Volumetric)
+
+	@classmethod
+	def supports_save_progress(cls):
+		return True
+
+	@classmethod
+	def manages_saved_source_reference(cls):
+		return True
 	
 	@staticmethod	
 	def inPlugin():

@@ -9,6 +9,7 @@ from .dockWidgetPluginPanel import DockWidgetPluginPanel
 from .dockWidgetProperties import DockWidgetProperties
 from .dockWidgetWorkspace import DockWidgetWorkspace
 from .gLViewer import GLViewer
+from .graphViewer import GraphViewer
 from .imageViewer import ImageViewer
 from .loadTaskManager import LoadTaskManager
 from .taskManager import TaskManager, BaseTaskRunner, FunctionTaskRunner, ParserLoadTaskRunner, ParserSaveTaskRunner
@@ -34,6 +35,7 @@ __all__ = [
 			"DialogSiftParameters", "DialogVolumetricPreview", "DialogVolumetricMetadata",
 			"DockWidgetPluginList", "DockWidgetPluginPanel", "DockWidgetProperties", "DockWidgetWorkspace",
 			"GLViewer",
+			"GraphViewer",
 			"TaskManager", "BaseTaskRunner", "FunctionTaskRunner", "ParserLoadTaskRunner", "ParserSaveTaskRunner",
 			"LoadTaskManager",
 			"MainWindow",
@@ -42,4 +44,3 @@ __all__ = [
 			"PropAnnotation", "PropAnnotationElipsoide", "PropAnnotationPoint", "PropAnnotationSphere", "PropBaseObject",
 			"PropMesh", "PropMotion", "PropPointCloud", "PropTransform", "PropViewer", "PropVolumetric", "PropWidget",
 		]
-

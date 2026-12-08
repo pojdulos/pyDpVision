@@ -84,6 +84,24 @@ class MatrixWidget(QWidget):
 		"""Zwraca aktualną macierz"""
 		return self._matrix.copy()
 
+	def setReadOnly(self, read_only=True):
+		"""Enable display and copying while optionally blocking matrix edits."""
+		self.clearButton.setEnabled(not read_only)
+		self.pasteButton.setEnabled(not read_only)
+		self.table.setEditTriggers(
+			QAbstractItemView.NoEditTriggers if read_only
+			else QAbstractItemView.AllEditTriggers
+		)
+		for row in range(self.table.rowCount()):
+			for column in range(self.table.columnCount()):
+				item = self.table.item(row, column)
+				if item is not None:
+					flags = item.flags()
+					item.setFlags(
+						flags & ~Qt.ItemIsEditable if read_only
+						else flags | Qt.ItemIsEditable
+					)
+
 	# --- Obsługa tabeli ---
 	def _refresh(self):
 		self.table.blockSignals(True)

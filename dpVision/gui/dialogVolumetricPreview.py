@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Tri-planar volumetric preview with synchronized crosshair navigation."""
 
-from PyQt5.QtCore import Qt, pyqtSignal, pyqtSlot
+from PyQt5.QtCore import Qt, QRect, QTimer, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (
 	QApplication,
@@ -14,24 +14,34 @@ from PyQt5.QtWidgets import (
 	QHBoxLayout,
 	QLabel,
 	QPushButton,
+	QRubberBand,
 	QScrollArea,
 	QSlider,
+	QSplitter,
 	QSpinBox,
 	QVBoxLayout,
 	QWidget,
 )
+from ..globals import AP
+from .volumetricVoiControls import VolumetricVoiControls
 
 
 class SliceViewLabel(QLabel):
 	"""Display one slice preview and emit image-space click coordinates."""
 
 	planeClicked = pyqtSignal(str, int, int)
+	imageClicked = pyqtSignal(str, int, int)
+	voiSelected = pyqtSignal(str, int, int, int, int)
 
 	def __init__(self, plane, parent=None):
 		super(SliceViewLabel, self).__init__(parent)
 		self.plane = plane
 		self.source_width = 0
 		self.source_height = 0
+		self.voi_selection_enabled = False
+		self.seed_selection_enabled = False
+		self._drag_start = None
+		self._rubber_band = QRubberBand(QRubberBand.Rectangle, self)
 		self.setAlignment(Qt.AlignCenter)
 		self.setMouseTracking(True)
 
@@ -40,27 +50,63 @@ class SliceViewLabel(QLabel):
 		self.source_width = int(width)
 		self.source_height = int(height)
 
+	def _image_coords(self, point, clamp=False):
+		"""Map through the centered pixmap, excluding margins around the image."""
+		pixmap = self.pixmap()
+		if pixmap is None or pixmap.isNull() or self.source_width <= 0 or self.source_height <= 0:
+			return None
+		width = pixmap.width() / pixmap.devicePixelRatio()
+		height = pixmap.height() / pixmap.devicePixelRatio()
+		x = point.x() - (self.width() - width) / 2
+		y = point.y() - (self.height() - height) / 2
+		if not clamp and not (0 <= x < width and 0 <= y < height):
+			return None
+		return (max(0, min(self.source_width - 1, int(x * self.source_width / width))),
+			max(0, min(self.source_height - 1, int(y * self.source_height / height))))
+
 	def mousePressEvent(self, event):
-		"""Translate a click on the scaled pixmap into image coordinates."""
+		"""Start a VOI rectangle or navigate to the clicked voxel."""
 		if event.button() != Qt.LeftButton:
 			super(SliceViewLabel, self).mousePressEvent(event)
 			return
 
-		if self.source_width <= 0 or self.source_height <= 0:
+		coords = self._image_coords(event.pos())
+		if coords is None:
 			return
+		if self.seed_selection_enabled:
+			self.imageClicked.emit(self.plane, *coords)
+		elif self.voi_selection_enabled:
+			self._drag_start = event.pos()
+			self._rubber_band.setGeometry(QRect(self._drag_start, self._drag_start))
+			self._rubber_band.show()
+		else:
+			self.planeClicked.emit(self.plane, *coords)
 
-		label_width = max(1, self.width())
-		label_height = max(1, self.height())
-		x_ratio = min(max(event.x() / label_width, 0.0), 0.999999)
-		y_ratio = min(max(event.y() / label_height, 0.0), 0.999999)
+	def mouseMoveEvent(self, event):
+		"""Preview the selection without recomputing the volume while dragging."""
+		if self._drag_start is not None:
+			self._rubber_band.setGeometry(QRect(self._drag_start, event.pos()).normalized())
+		else:
+			super().mouseMoveEvent(event)
 
-		image_x = min(int(x_ratio * self.source_width), self.source_width - 1)
-		image_y = min(int(y_ratio * self.source_height), self.source_height - 1)
-		self.planeClicked.emit(self.plane, image_x, image_y)
+	def mouseReleaseEvent(self, event):
+		"""Commit inclusive bounds, accepting dragging in either direction."""
+		if event.button() == Qt.LeftButton and self._drag_start is not None:
+			start = self._image_coords(self._drag_start, clamp=True)
+			end = self._image_coords(event.pos(), clamp=True)
+			self._drag_start = None
+			self._rubber_band.hide()
+			if start is not None and end is not None:
+				self.voiSelected.emit(self.plane, min(start[0], end[0]), min(start[1], end[1]),
+					max(start[0], end[0]), max(start[1], end[1]))
+		else:
+			super().mouseReleaseEvent(event)
 
 
 class DialogVolumetricPreview(QDialog):
 	"""Display synchronized XY, YZ and ZX views of a volumetric object."""
+	imageClicked = pyqtSignal(str, int, int)
+	slicePositionChanged = pyqtSignal(int, int, int)
 
 	def __init__(self, volumetric, parent=None):
 		super(DialogVolumetricPreview, self).__init__(parent)
@@ -69,6 +115,11 @@ class DialogVolumetricPreview(QDialog):
 		self._view_widgets = {}
 		self._axis_controls = {}
 		self._view_positions = {}
+		self._overlay_providers = {}
+		self._extension_widgets = set()
+		self._resize_timer = QTimer(self)
+		self._resize_timer.setSingleShot(True)
+		self._resize_timer.timeout.connect(self.refresh_previews)
 
 		self.setAttribute(Qt.WA_DeleteOnClose, True)
 		self.setWindowTitle(f"Volumetric Preview: {getattr(volumetric, 'label', 'Volumetric')}")
@@ -79,13 +130,43 @@ class DialogVolumetricPreview(QDialog):
 		self._sync_axis_ranges(reset_to_center=True)
 		self._update_layout_mode()
 		self.refresh_previews()
+		volumetric.voiChanged.connect(self._voi_changed)
 
 	def _build_ui(self):
 		"""Create controls, axis widgets and three synchronized view panels."""
 		main_layout = QVBoxLayout(self)
+		top_layout = QHBoxLayout()
+		self.controls_toggle_button = QPushButton("Hide controls")
+		self.controls_toggle_button.setCheckable(True)
+		self.controls_toggle_button.toggled.connect(self._toggle_controls_panel)
+		top_layout.addWidget(self.controls_toggle_button)
+		top_layout.addStretch(1)
+		main_layout.addLayout(top_layout)
 
-		toolbar_layout = QGridLayout()
-		main_layout.addLayout(toolbar_layout)
+		self.main_splitter = QSplitter(Qt.Horizontal, self)
+		self.main_splitter.setChildrenCollapsible(False)
+		main_layout.addWidget(self.main_splitter, stretch=1)
+		self.controls_scroll_area = QScrollArea(self.main_splitter)
+		self.controls_scroll_area.setWidgetResizable(True)
+		self.controls_scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+		self.controls_scroll_area.setMinimumWidth(220)
+		self.controls_panel = QWidget()
+		self.controls_panel_layout = QVBoxLayout(self.controls_panel)
+		self.controls_panel_layout.setContentsMargins(4, 4, 4, 4)
+		self.controls_panel_layout.setSpacing(6)
+		self.controls_scroll_area.setWidget(self.controls_panel)
+		self.views_panel = QWidget(self.main_splitter)
+		self.views_panel_layout = QVBoxLayout(self.views_panel)
+		self.views_panel_layout.setContentsMargins(0, 0, 0, 0)
+		self.main_splitter.addWidget(self.controls_scroll_area)
+		self.main_splitter.addWidget(self.views_panel)
+		self.main_splitter.setStretchFactor(0, 0)
+		self.main_splitter.setStretchFactor(1, 1)
+		self.main_splitter.setSizes([320, 1080])
+
+		display_group = QGroupBox("Display and RTG")
+		toolbar_layout = QGridLayout(display_group)
+		self.controls_panel_layout.addWidget(display_group)
 
 		self.rtg_check = QCheckBox("RTG all")
 		self.rtg_check.toggled.connect(self.on_rtg_all_toggled)
@@ -138,9 +219,9 @@ class DialogVolumetricPreview(QDialog):
 		toolbar_layout.addWidget(QLabel("Zoom"), 0, 12)
 		toolbar_layout.addWidget(self.zoom_spin, 0, 13)
 
-		reset_button = QPushButton("Reset center")
-		reset_button.clicked.connect(self.on_reset_center_clicked)
-		toolbar_layout.addWidget(reset_button, 0, 14)
+		self.reset_center_button = QPushButton("Reset center")
+		self.reset_center_button.clicked.connect(self.on_reset_center_clicked)
+		toolbar_layout.addWidget(self.reset_center_button, 0, 14)
 
 		self.win_min_spin = QDoubleSpinBox()
 		self.win_min_spin.setDecimals(3)
@@ -178,6 +259,7 @@ class DialogVolumetricPreview(QDialog):
 		toolbar_layout.addWidget(self.slab_mode_combo, 1, 9)
 
 		self.position_label = QLabel("")
+		self.position_label.setWordWrap(True)
 		toolbar_layout.addWidget(self.position_label, 3, 0, 1, 13)
 
 		self.oblique_yaw_spin = QDoubleSpinBox()
@@ -208,23 +290,48 @@ class DialogVolumetricPreview(QDialog):
 		toolbar_layout.addWidget(QLabel("Pitch axis"), 2, 6)
 		toolbar_layout.addWidget(self.oblique_pitch_axis_combo, 2, 7)
 
-		reset_oblique_button = QPushButton("Reset oblique")
-		reset_oblique_button.clicked.connect(self.on_reset_oblique_clicked)
-		toolbar_layout.addWidget(reset_oblique_button, 2, 8)
+		self.reset_oblique_button = QPushButton("Reset oblique")
+		self.reset_oblique_button.clicked.connect(self.on_reset_oblique_clicked)
+		toolbar_layout.addWidget(self.reset_oblique_button, 2, 8)
 
 		self.show_oblique_check = QCheckBox("Show oblique")
 		self.show_oblique_check.setChecked(False)
 		self.show_oblique_check.toggled.connect(self.on_show_oblique_toggled)
 		toolbar_layout.addWidget(self.show_oblique_check, 2, 9)
+		self._reorganize_toolbar_controls(toolbar_layout, display_group)
 
 		axis_layout = QGridLayout()
-		main_layout.addLayout(axis_layout)
+		navigation_group = QGroupBox("Navigation")
+		navigation_group.setLayout(axis_layout)
+		self.controls_panel_layout.addWidget(navigation_group)
 		self._add_axis_controls(axis_layout, axis_name="X", row=0)
 		self._add_axis_controls(axis_layout, axis_name="Y", row=1)
 		self._add_axis_controls(axis_layout, axis_name="Z", row=2)
+		self.voi_controls = VolumetricVoiControls(self.volumetric, self)
+		self.voi_select_check = QCheckBox('Select VOI: drag a rectangle in XY, YZ or ZX')
+		self.voi_select_check.setToolTip('Changes the two visible axes; the third range stays unchanged. Uncheck to navigate by clicking.')
+		self.voi_select_check.toggled.connect(self._toggle_voi_selection)
+		voi_group = QGroupBox("VOI selection")
+		voi_layout = QVBoxLayout(voi_group)
+		voi_layout.addWidget(self.voi_controls)
+		voi_layout.addWidget(self.voi_select_check)
+		self.controls_panel_layout.addWidget(voi_group)
+
+		self.extension_container = QWidget(self)
+		self.extension_layout = QHBoxLayout(self.extension_container)
+		self.extension_layout.setContentsMargins(0, 0, 0, 0)
+		self.extension_layout.setSpacing(6)
+		self.extension_container.hide()
+		extension_group = QGroupBox("Plugin extensions")
+		extension_layout = QVBoxLayout(extension_group)
+		extension_layout.addWidget(self.extension_container)
+		self.controls_panel_layout.addWidget(extension_group)
+		self.extension_group = extension_group
+		extension_group.hide()
+		self.controls_panel_layout.addStretch(1)
 
 		self.views_layout = QGridLayout()
-		main_layout.addLayout(self.views_layout, stretch=1)
+		self.views_panel_layout.addLayout(self.views_layout, stretch=1)
 
 		self._add_view_panel(self.views_layout, plane="XY", row=0, column=0)
 		self._add_view_panel(self.views_layout, plane="YZ", row=0, column=1)
@@ -235,6 +342,81 @@ class DialogVolumetricPreview(QDialog):
 		self.views_layout.setRowStretch(1, 1)
 		self.views_layout.setColumnStretch(0, 1)
 		self.views_layout.setColumnStretch(1, 1)
+
+	def _reorganize_toolbar_controls(self, toolbar_layout, old_group):
+		"""Place the existing toolbar widgets into compact, labeled sections."""
+		labels = {}
+		while toolbar_layout.count():
+			item = toolbar_layout.takeAt(0)
+			widget = item.widget()
+			if isinstance(widget, QLabel):
+				labels[widget.text()] = widget
+			else:
+				widget.setParent(None)
+		self.controls_panel_layout.removeWidget(old_group)
+		old_group.setParent(None)
+
+		def add_section(title, pairs, standalone=()):
+			group = QGroupBox(title)
+			layout = QGridLayout(group)
+			row = 0
+			for label_text, control in pairs:
+				layout.addWidget(labels[label_text], row, 0)
+				layout.addWidget(control, row, 1)
+				row += 1
+			for control in standalone:
+				layout.addWidget(control, row, 0, 1, 2)
+				row += 1
+			self.controls_panel_layout.insertWidget(0, group)
+
+		add_section("Oblique", [
+			("Yaw", self.oblique_yaw_spin), ("Yaw axis", self.oblique_yaw_axis_combo),
+			("Pitch", self.oblique_pitch_spin), ("Pitch axis", self.oblique_pitch_axis_combo),
+		], (self.reset_oblique_button, self.show_oblique_check))
+		add_section("RTG and slab", [
+			("RTG mode", self.rtg_mode_combo), ("Xray gain", self.xray_gain_spin),
+			("Xray gamma", self.xray_gamma_spin), ("Slab mm", self.slab_thickness_spin),
+			("Samples", self.slab_samples_spin), ("Slab mode", self.slab_mode_combo),
+		], (self.rtg_check,))
+		add_section("Display", [
+			("Win min", self.win_min_spin), ("Win max", self.win_max_spin),
+			("Zoom", self.zoom_spin),
+		], (self.displ_window_check, self.invert_check, self.fit_check,
+			self.reset_center_button, self.position_label))
+
+	def _toggle_controls_panel(self, hidden):
+		"""Hide or restore the control pane without changing its widget state."""
+		self.controls_scroll_area.setVisible(not hidden)
+		self.controls_toggle_button.setText("Show controls" if hidden else "Hide controls")
+
+	def set_controls_panel_visible(self, visible):
+		"""Set control pane visibility while keeping the restore action available."""
+		self.controls_toggle_button.setChecked(not visible)
+
+	def add_extension_widget(self, widget):
+		"""Attach a plugin-owned control widget to the scrollable control pane."""
+		if not isinstance(widget, QWidget):
+			raise TypeError("Extension controls must be QWidget instances")
+		if widget in self._extension_widgets:
+			return
+		widget.setParent(self.extension_container)
+		self.extension_layout.addWidget(widget)
+		self._extension_widgets.add(widget)
+		self.extension_container.show()
+		self.extension_group.show()
+		widget.show()
+
+	def remove_extension_widget(self, widget):
+		"""Detach a previously attached control widget and return ownership."""
+		if widget not in self._extension_widgets:
+			return False
+		self.extension_layout.removeWidget(widget)
+		self._extension_widgets.remove(widget)
+		widget.setParent(None)
+		if not self._extension_widgets:
+			self.extension_container.hide()
+			self.extension_group.hide()
+		return True
 
 	def _add_axis_controls(self, layout, axis_name, row):
 		"""Create synchronized slider and spin controls for one axis."""
@@ -263,6 +445,8 @@ class DialogVolumetricPreview(QDialog):
 		label = SliceViewLabel(plane)
 		if clickable:
 			label.planeClicked.connect(self.on_plane_clicked)
+			label.imageClicked.connect(self.imageClicked.emit)
+			label.voiSelected.connect(self.on_voi_selected)
 
 		rtg_checkbox = QCheckBox("RTG")
 		rtg_checkbox.toggled.connect(self.refresh_previews)
@@ -567,9 +751,99 @@ class DialogVolumetricPreview(QDialog):
 		pen_secondary.setWidth(1)
 		painter.setPen(pen_secondary)
 		painter.drawEllipse(draw_x - 3, draw_y - 3, 6, 6)
+		provider = self._overlay_providers.get(plane)
+		overlay_allowed = (plane != "OBLIQUE" and not self._plane_rtg_enabled(plane)
+			and self.slab_thickness_spin.value() == 0.0 and self.slab_samples_spin.value() == 1)
+		if provider is not None and overlay_allowed:
+			painter.end()
+			try:
+				overlay = provider(plane, self.get_slice_coordinates(plane), source_width, source_height)
+			except Exception:
+				overlay = None
+			if overlay is not None and not overlay.isNull():
+				overlay_pixmap = QPixmap.fromImage(overlay).scaled(
+					target_size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+				overlay_painter = QPainter(scaled)
+				overlay_painter.drawPixmap(0, 0, overlay_pixmap)
+				overlay_painter.end()
+			painter = QPainter(scaled)
+			painter.setRenderHint(QPainter.Antialiasing, False)
+		if plane != 'OBLIQUE':
+			axes = {'XY': (0, 1, 2), 'YZ': (2, 1, 0), 'ZX': (0, 2, 1)}[plane]
+			bounds = self.volumetric.get_voi_bounds()
+			(left, right), (top, bottom) = bounds[axes[0]], bounds[axes[1]]
+			low, high = bounds[axes[2]]
+			inside = low <= self._get_axis_value('XYZ'[axes[2]]) <= high
+			pen = QPen(QColor(255, 210, 0), 2)
+			if not inside and not self._plane_rtg_enabled(plane):
+				pen.setStyle(Qt.DashLine)
+			painter.setPen(pen)
+			x0, y0 = int(left * target_width / source_width), int(top * target_height / source_height)
+			x1 = min(target_width - 1, int((right + 1) * target_width / source_width))
+			y1 = min(target_height - 1, int((bottom + 1) * target_height / source_height))
+			painter.drawRect(x0, y0, max(0, x1 - x0), max(0, y1 - y0))
 		painter.end()
 
 		return scaled
+
+	def get_slice_coordinates(self, plane):
+		"""Return the current integer voxel coordinates used by a slice view."""
+		if plane == "OBLIQUE":
+			return None
+		return {"X": self._get_axis_value("X"), "Y": self._get_axis_value("Y"),
+			"Z": self._get_axis_value("Z"), "plane": plane}
+
+	def add_overlay_provider(self, plane, provider):
+		"""Register a callable returning a source-sized QImage overlay for one plane."""
+		if plane not in ("XY", "YZ", "ZX") or not callable(provider):
+			raise ValueError("An overlay provider requires XY, YZ or ZX and a callable.")
+		self._overlay_providers[plane] = provider
+		self.refresh_overlay(plane)
+
+	def remove_overlay_provider(self, plane, provider=None):
+		"""Remove one registered overlay provider, optionally checking its identity."""
+		current = self._overlay_providers.get(plane)
+		if current is not None and (provider is None or current is provider):
+			del self._overlay_providers[plane]
+			self.refresh_overlay(plane)
+
+	def refresh_overlay(self, plane=None):
+		"""Redraw overlays over cached scalar images without rebuilding those images."""
+		planes = (plane,) if plane is not None else tuple(self._images_by_plane)
+		for name in planes:
+			qimage = self._images_by_plane.get(name)
+			if qimage is None:
+				continue
+			label = self._view_widgets[name]["label"]
+			if label.pixmap() is not None:
+				label.setPixmap(self._scaled_pixmap_with_crosshair(name, qimage, label.pixmap().size()))
+
+	def set_seed_selection_enabled(self, enabled):
+		"""Enable explicit image-click seed selection while suspending VOI drags."""
+		for plane, widgets in self._view_widgets.items():
+			label = widgets["label"]
+			label.seed_selection_enabled = bool(enabled) and plane != "OBLIQUE"
+			label.setCursor(Qt.CrossCursor if label.seed_selection_enabled else Qt.ArrowCursor)
+
+	def _toggle_voi_selection(self, enabled):
+		for plane, widgets in self._view_widgets.items():
+			widgets['label'].voi_selection_enabled = enabled and plane != 'OBLIQUE'
+			widgets['label'].setCursor(Qt.CrossCursor if enabled and plane != 'OBLIQUE' else Qt.ArrowCursor)
+
+	def on_voi_selected(self, plane, left, top, right, bottom):
+		"""Update only the two voxel axes represented by the selected image."""
+		axis_u, axis_v = {'XY': (0, 1), 'YZ': (2, 1), 'ZX': (0, 2)}[plane]
+		bounds = list(self.volumetric.get_voi_bounds())
+		bounds[axis_u], bounds[axis_v] = (left, right), (top, bottom)
+		self.volumetric.set_voi_bounds(bounds)
+
+	def _voi_changed(self):
+		"""Redraw overlays from cached slices and synchronize the 3D views."""
+		for plane, qimage in self._images_by_plane.items():
+			label = self._view_widgets[plane]['label']
+			if label.pixmap() is not None:
+				label.setPixmap(self._scaled_pixmap_with_crosshair(plane, qimage, label.pixmap().size()))
+		AP.updateAllViews()
 
 	def _update_view_widget(self, plane):
 		"""Refresh one panel from the current crosshair position."""
@@ -593,7 +867,9 @@ class DialogVolumetricPreview(QDialog):
 
 		scaled = self._scaled_pixmap_with_crosshair(plane, qimage, target_size)
 		label.setPixmap(scaled)
-		label.resize(scaled.size())
+		# This is the image canvas, not a property panel: its dimensions must
+		# match the pixmap so scrolling and mouse coordinates share one scale.
+		label.setFixedSize(scaled.size())
 
 		mode = "RTG" if self._plane_rtg_enabled(plane) else "Slice"
 		self._view_widgets[plane]["group"].setTitle(f"{plane}  {mode}  {qimage.width()}x{qimage.height()}")
@@ -602,7 +878,12 @@ class DialogVolumetricPreview(QDialog):
 		"""Refresh panels when the dialog changes size in fit mode."""
 		super(DialogVolumetricPreview, self).resizeEvent(event)
 		if self.fit_check.isChecked():
-			self.refresh_previews()
+			self._resize_timer.start(0)
+
+	def showEvent(self, event):
+		"""Fit images after the layouts receive their visible panel sizes."""
+		super().showEvent(event)
+		self._resize_timer.start(0)
 
 	@pyqtSlot()
 	def refresh_previews(self):
@@ -666,6 +947,8 @@ class DialogVolumetricPreview(QDialog):
 			self._set_axis_value("Y", image_y)
 
 		self.refresh_previews()
+		self.slicePositionChanged.emit(
+			self._get_axis_value("X"), self._get_axis_value("Y"), self._get_axis_value("Z"))
 
 	@pyqtSlot(bool)
 	def on_rtg_all_toggled(self, enabled):
@@ -687,6 +970,8 @@ class DialogVolumetricPreview(QDialog):
 		spin.setValue(value)
 		spin.blockSignals(False)
 		self.refresh_previews()
+		self.slicePositionChanged.emit(
+			self._get_axis_value("X"), self._get_axis_value("Y"), self._get_axis_value("Z"))
 
 	@pyqtSlot(str, int)
 	def on_axis_spin_changed(self, axis_name, value):
@@ -696,6 +981,8 @@ class DialogVolumetricPreview(QDialog):
 		slider.setValue(value)
 		slider.blockSignals(False)
 		self.refresh_previews()
+		self.slicePositionChanged.emit(
+			self._get_axis_value("X"), self._get_axis_value("Y"), self._get_axis_value("Z"))
 
 	@pyqtSlot()
 	def on_reset_center_clicked(self):

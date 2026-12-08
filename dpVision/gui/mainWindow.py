@@ -1,10 +1,12 @@
 import dpVision.gui.dpVision_rc
+from ..version import __version__
 
 from PyQt5.QtWidgets import *
 from PyQt5.QtCore import Qt, QObject, QFileInfo, pyqtSlot
 from PyQt5 import uic
 
-from .. import AP, Workspace, Parser, Transform
+from .. import AP, Workspace, Parser, Transform, Mesh
+from ..parsers.parserATMDL import WriterATMDL
 
 from .dockWidgetWorkspace import DockWidgetWorkspace
 from .dockWidgetProperties import DockWidgetProperties
@@ -12,6 +14,7 @@ from .dockWidgetPluginList import DockWidgetPluginList
 from .dockWidgetPluginPanel import DockWidgetPluginPanel
 from .mdiChild import MdiChild
 from .gLViewer import GLViewer
+from .graphViewer import GraphViewer
 from .taskManager import TaskManager, ParserLoadTaskRunner, ParserSaveTaskRunner
 import os
 import re
@@ -24,7 +27,11 @@ class MainWindow(QMainWindow):
 		super(MainWindow, self).__init__()
 		#uic.loadUi('dpVision/gui/forms/mainWindow.ui', self)
 		AP.loadUi('mainWindow.ui', self)
+		self.actionNewGraphView = QAction("Scene graph", self)
+		self.menuNew.addAction(self.actionNewGraphView)
+		self.actionNewGraphView.triggered.connect(self.createGraphViewer)
 		self.action_File_SaveAs.triggered.connect(self.fileSave)
+		self.actionSaveWorkspace.triggered.connect(self.saveWorkspace)
 
 		self.workspace = Workspace()
 		
@@ -170,12 +177,17 @@ class MainWindow(QMainWindow):
 				# Without this guard, regaining window focus would overwrite the active
 				# object's property panel with the viewer properties.
 				if self.workspace.m_currentObject is None:
-					self.dock["properties"].selectionChanged(child.m_widget)
+					if not isinstance(child.m_widget, GraphViewer):
+						self.dock["properties"].selectionChanged(child.m_widget)
 
 	@pyqtSlot()
 	def createGLViewer(self):
 		# MdiChild.create(MdiChild::Type::GL, ui.mdiArea, MdiChild::Show::Normal);
 		MdiChild.create(self, self.mdiArea)
+
+	@pyqtSlot()
+	def createGraphViewer(self):
+		MdiChild.create_graph_viewer(self, self.mdiArea)
 
 	def currentGLViewer(self):
 		win = self.mdiArea.activeSubWindow()
@@ -526,7 +538,33 @@ class MainWindow(QMainWindow):
 			self.action_select_Vertex.setChecked(False)
 
 	def saveWorkspace(self):
-		pass
+		roots = [obj for obj in self.workspace.m_data if obj is not None]
+		if not roots:
+			QMessageBox.information(self, "Save Workspace", "Workspace jest pusty.")
+			return
+
+		file_name, _ = QFileDialog.getSaveFileName(
+			self, "Save Workspace", "workspace.atmdl", "ATMDL scene (*.atmdl)"
+		)
+		if not file_name:
+			return
+
+		if os.path.splitext(file_name)[1].lower() != '.atmdl':
+			file_name += '.atmdl'
+
+		use_rel = QMessageBox.question(
+			self,
+			"Save Workspace",
+			"Użyć ścieżek względnych do zewnętrznych plików?",
+			QMessageBox.Yes | QMessageBox.No,
+			QMessageBox.Yes,
+		) == QMessageBox.Yes
+
+		ok = WriterATMDL.save(roots, file_name, use_relative_paths=use_rel)
+		if ok:
+			self.statusBar.showMessage(f"Workspace saved: {file_name}", 5000)
+		else:
+			QMessageBox.warning(self, "Save Workspace", "Nie udało się zapisać workspace.")
 
 	def fileSave(self):
 		selected = self.dock["workspace"].getSelectedObjects()
@@ -571,9 +609,32 @@ class MainWindow(QMainWindow):
 		if runner.parser_cls is None:
 			QMessageBox.warning(self, "Save as...", "Nie udało się dobrać parsera zapisu dla wybranego formatu.")
 			return
+		if runner.parser_cls.__name__ == "ParserSTL":
+			def contains_polygon_mesh(node):
+				return (isinstance(node, Mesh) and node.hasPolygonTopology()) or any(
+					contains_polygon_mesh(child) for child in node.children()
+				)
+			if contains_polygon_mesh(obj):
+				choice = QMessageBox.question(
+					self,
+					"Export STL triangles",
+					"STL stores triangles only. Export the derived triangles from polygon meshes? The source mesh will remain unchanged.",
+					QMessageBox.Yes | QMessageBox.Cancel,
+					QMessageBox.Cancel,
+				)
+				if choice != QMessageBox.Yes:
+					return
+				runner.save_kwargs["allow_polygon_meshes"] = True
 
 		def handle_success(saved_path):
 			self.statusBar.showMessage(f"Saved: {saved_path}", 5000)
+			save_warnings = Parser.consume_save_warnings(obj)
+			if save_warnings:
+				QMessageBox.warning(
+					self,
+					"Save warning",
+					"\n\n".join(save_warnings),
+				)
 
 		def handle_error(_error):
 			QMessageBox.warning(self, "Save as...", "Nie udało się zapisać obiektu w wybranym formacie.")
@@ -594,7 +655,10 @@ class MainWindow(QMainWindow):
 
 	@pyqtSlot()
 	def helpAbout(self):
-		uic.loadUi('dpVision/gui/forms/aboutDialog.ui').exec()
+		dialog = QDialog(self)
+		AP.loadUi('aboutDialog.ui', dialog)
+		dialog.label_2.setText(dialog.label_2.text().replace('{version}', __version__))
+		dialog.exec()
 
 	def resetAllTransformations(self):
 		pass

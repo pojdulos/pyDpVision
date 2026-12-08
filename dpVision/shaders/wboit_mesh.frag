@@ -50,9 +50,9 @@ void main()
     // Gdy useVColors=true, per-vertex alpha zazwyczaj = 1.0, więc bez tego
     // mnożenia mesh wyglądałby na w pełni nieprzezroczysty mimo ustawienia
     // przezroczystości materiału.
-    //if (useVColors) {
-    //    alpha  = alpha * myColor.a;
-    //}
+    if (useVColors) {
+        alpha  = alpha * myColor.a;
+    }
 
     if (useTexture) {
         vec4 texColor = texture(texture1, TexCoord);

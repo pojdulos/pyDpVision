@@ -56,6 +56,38 @@ There is also a simple setup script:
 setup.bat
 ```
 
+To install the optional dependencies declared by a locally available plugin,
+pass its name to the setup script. For example, with the separate `virtRTG`
+repository cloned into `plugins/virtRTG`:
+
+```powershell
+setup.bat virtRTG
+```
+
+Start the application from the prepared environment with:
+
+```powershell
+run.bat
+```
+
+## Selecting and copying a volume of interest
+
+The Volumetric properties panel includes a VOI box with inclusive, zero-based
+ranges for X (columns), Y (rows), and Z (slices). Use **Full volume** to reset
+the ranges, or **Select VOI in 2D...** to select a rectangle on a slice preview.
+Each rectangle updates the two visible axes and keeps the third range unchanged.
+Use another plane to set the remaining range. Disable **Select VOI** to return
+to crosshair navigation.
+
+Yellow outlines show the VOI in XY, YZ, and ZX. A dashed outline means the
+current slice lies outside the VOI. The preview keeps the full image visible
+for orientation. Oblique views do not support VOI selection.
+
+**Copy VOI** creates an independent volume beside the source in the workspace.
+The copy preserves voxel values and spatial geometry; display windowing and
+color filters do not change the copied data. Select the new `_VOI` object and
+use the usual save action to export it. DICOM export creates a derived series.
+
 ## Repository Layout
 
 ```text

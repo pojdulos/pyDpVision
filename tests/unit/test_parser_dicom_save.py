@@ -1,0 +1,289 @@
+from pathlib import Path
+
+import numpy as np
+import pydicom
+from pydicom.dataset import FileDataset, FileMetaDataset
+
+from dpVision import Parser, SliceMetadata, Volumetric
+from dpVision.parsers.parserDICOM import ParserDICOM
+
+
+def _write_source_series(base_dir: Path) -> list[Path]:
+	"""Create a small two-slice DICOM series used by save/load tests."""
+	base_dir.mkdir(parents=True, exist_ok=True)
+	series_uid = pydicom.uid.generate_uid()
+	study_uid = pydicom.uid.generate_uid()
+	orientation = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+	pixel_spacing = [0.7, 0.8]
+	paths = []
+
+	for idx in range(2):
+		file_path = base_dir / f"source_{idx:04d}.dcm"
+		file_meta = FileMetaDataset()
+		file_meta.MediaStorageSOPClassUID = pydicom.uid.CTImageStorage
+		file_meta.MediaStorageSOPInstanceUID = pydicom.uid.generate_uid()
+		file_meta.TransferSyntaxUID = pydicom.uid.ImplicitVRLittleEndian
+		file_meta.ImplementationClassUID = pydicom.uid.PYDICOM_IMPLEMENTATION_UID
+
+		ds = FileDataset(str(file_path), {}, file_meta=file_meta, preamble=b"\0" * 128)
+		ds.SOPClassUID = file_meta.MediaStorageSOPClassUID
+		ds.SOPInstanceUID = file_meta.MediaStorageSOPInstanceUID
+		ds.StudyInstanceUID = study_uid
+		ds.SeriesInstanceUID = series_uid
+		ds.PatientName = "Test^Patient"
+		ds.PatientID = "P001"
+		ds.Modality = "CT"
+		ds.SeriesDescription = "Source series"
+		ds.Rows = 3
+		ds.Columns = 4
+		ds.SamplesPerPixel = 1
+		ds.PhotometricInterpretation = "MONOCHROME2"
+		ds.BitsAllocated = 16
+		ds.BitsStored = 16
+		ds.HighBit = 15
+		ds.PixelRepresentation = 0
+		ds.RescaleIntercept = -1024.0
+		ds.RescaleSlope = 1.0
+		ds.PixelSpacing = pixel_spacing
+		ds.SliceThickness = 1.5
+		ds.SpacingBetweenSlices = 1.5
+		ds.ImageOrientationPatient = orientation
+		ds.ImagePositionPatient = [10.0, 20.0, 30.0 + 1.5 * idx]
+		ds.SliceLocation = 30.0 + 1.5 * idx
+		ds.InstanceNumber = idx + 1
+		ds.PixelData = (np.arange(12, dtype=np.uint16).reshape(3, 4) + 1000 + idx).tobytes()
+		ds.save_as(str(file_path), enforce_file_format=True)
+		paths.append(file_path)
+
+	return paths
+
+
+def _make_generated_volume(values):
+	"""Create one small in-memory volume with explicit geometry metadata."""
+	vol = Volumetric()
+	volume = np.asarray(values, dtype=np.float32)
+	vol.m_volume = volume
+	vol.shape = volume.shape
+	for idx in range(volume.shape[0]):
+		metadata = SliceMetadata()
+		metadata.image_position_patient = [0.0, 0.0, float(idx) * 2.0]
+		metadata.pixel_spacing = [0.8, 0.7]
+		metadata.slice_thickness = 2.0
+		metadata.slice_distance = 2.0
+		metadata.slice_location = metadata.image_position_patient[2]
+		vol.metadata.append(metadata)
+	return vol
+
+
+def test_parser_dicom_save_cropped_voi(tmp_path):
+	"""A VOI saves as a derived series with cropped pixels and shifted geometry."""
+	paths = _write_source_series(tmp_path / 'source')
+	vol = Parser.load(str(paths[0]))
+	vol.set_voi_bounds(((1, 2), (1, 2), (1, 1)))
+	crop = vol.extract_voi()
+	assert Parser.save(crop, str(tmp_path / 'voi.dcm')) is True
+	output = list((tmp_path / 'voi').glob('*.dcm'))
+	assert len(output) == 1
+	ds = pydicom.dcmread(output[0])
+	assert (ds.Rows, ds.Columns) == (2, 2)
+	assert str(ds.PatientName) == 'Test^Patient'
+	assert list(ds.ImageType) == ['DERIVED', 'SECONDARY']
+	assert ds.SeriesInstanceUID != vol.get_original_dicom_datasets()[0].SeriesInstanceUID
+	np.testing.assert_allclose(ds.ImagePositionPatient, crop.metadata[0].image_position_patient)
+	np.testing.assert_allclose(ParserDICOM.convert_to_HU(ds), vol.m_volume[1][1:3, 1:3])
+
+
+def test_parser_dicom_save_preserves_original_headers_for_unmodified_volume(tmp_path):
+	source_paths = _write_source_series(tmp_path / "source")
+	vol = ParserDICOM.load(str(source_paths[0]))
+
+	assert Parser.save(vol, str(tmp_path / "saved_copy.dcm")) is True
+
+	export_dir = tmp_path / "saved_copy"
+	saved_paths = sorted(export_dir.glob("saved_copy_*.dcm"))
+	assert len(saved_paths) == 2
+	assert Parser.get_source_reference(vol)["kind"] == "dicom_series"
+
+	source_ds = pydicom.dcmread(str(source_paths[0]), force=True)
+	saved_ds = pydicom.dcmread(str(saved_paths[0]), force=True)
+	assert str(saved_ds.PatientName) == str(source_ds.PatientName)
+	assert saved_ds.Modality == source_ds.Modality
+	assert float(saved_ds.RescaleIntercept) == float(source_ds.RescaleIntercept)
+	assert saved_ds.PixelData == source_ds.PixelData
+
+
+def test_parser_dicom_save_preserves_original_headers_for_geometry_modified_volume(tmp_path):
+	source_paths = _write_source_series(tmp_path / "source")
+	vol = ParserDICOM.load(str(source_paths[0]))
+	vol.set_position(100.0, 200.0, 300.0)
+
+	assert Parser.save(vol, str(tmp_path / "derived_copy.dcm")) is True
+
+	export_dir = tmp_path / "derived_copy"
+	saved_paths = sorted(export_dir.glob("derived_copy_*.dcm"))
+	assert len(saved_paths) == 2
+
+	saved_ds = pydicom.dcmread(str(saved_paths[0]), force=True)
+	assert saved_ds.Modality == "CT"
+	assert saved_ds.SOPClassUID == pydicom.uid.CTImageStorage
+	assert list(saved_ds.ImageType) == ["DERIVED", "SECONDARY"]
+	assert str(saved_ds.PatientName) == "Test^Patient"
+	assert float(saved_ds.RescaleIntercept) == -1024.0
+	assert float(saved_ds.RescaleSlope) == 1.0
+	assert [float(v) for v in saved_ds.ImagePositionPatient] == [100.0, 200.0, 300.0]
+	assert int(ParserDICOM.convert_to_HU(saved_ds)[0, 0]) == int(np.rint(vol.m_volume[0][0, 0]))
+
+
+def test_parser_dicom_save_applies_metadata_overrides_without_dropping_other_tags(tmp_path):
+	source_paths = _write_source_series(tmp_path / "source")
+	vol = ParserDICOM.load(str(source_paths[0]))
+	vol.set_dicom_metadata_overrides({
+		"PatientName": "Anonymous",
+		"PatientID": "ANON-001",
+		"StudyDescription": "Anonymized study",
+	})
+
+	assert Parser.save(vol, str(tmp_path / "anonymized_copy.dcm")) is True
+
+	export_dir = tmp_path / "anonymized_copy"
+	saved_paths = sorted(export_dir.glob("anonymized_copy_*.dcm"))
+	assert len(saved_paths) == 2
+
+	saved_ds = pydicom.dcmread(str(saved_paths[0]), force=True)
+	assert str(saved_ds.PatientName) == "Anonymous"
+	assert saved_ds.PatientID == "ANON-001"
+	assert saved_ds.StudyDescription == "Anonymized study"
+	assert saved_ds.Modality == "CT"
+	assert getattr(saved_ds, "ImageType", None) is None
+	assert getattr(saved_ds, "DerivationDescription", None) is None
+	assert float(saved_ds.RescaleIntercept) == -1024.0
+
+
+def test_volumetric_copy_dicom_state_copies_source_templates(tmp_path):
+	source_paths = _write_source_series(tmp_path / "source")
+	vol = ParserDICOM.load(str(source_paths[0]))
+	vol.set_dicom_metadata_overrides({"PatientName": "Copied^Patient"})
+	copy_vol = Volumetric()
+
+	copy_vol.copy_dicom_state_from(vol)
+
+	assert copy_vol.m_dicom_files == vol.m_dicom_files
+	assert len(copy_vol.get_original_dicom_datasets()) == len(vol.get_original_dicom_datasets())
+	assert copy_vol.can_export_with_original_dicom_tags() is True
+	assert copy_vol.get_dicom_metadata_value("PatientName") == "Copied^Patient"
+	assert copy_vol.has_dicom_metadata_modifications() is True
+	assert copy_vol.has_dicom_geometry_modifications() is False
+	assert copy_vol.has_dicom_pixel_data_modifications() is False
+
+
+def test_parser_dicom_metadata_only_changes_do_not_require_derived_export(tmp_path):
+	"""Metadata-only edits should preserve original acquisition semantics."""
+	source_paths = _write_source_series(tmp_path / "source")
+	vol = ParserDICOM.load(str(source_paths[0]))
+	vol.set_dicom_metadata_overrides({"PatientName": "Anon"})
+
+	assert vol.has_dicom_metadata_modifications() is True
+	assert vol.requires_derived_dicom_export() is False
+
+
+def test_parser_dicom_geometry_change_requires_derived_export(tmp_path):
+	"""Geometry edits should mark the export as derived CT."""
+	source_paths = _write_source_series(tmp_path / "source")
+	vol = ParserDICOM.load(str(source_paths[0]))
+	vol.set_position(1.0, 2.0, 3.0)
+
+	assert vol.has_dicom_geometry_modifications() is True
+	assert vol.requires_derived_dicom_export() is True
+
+
+def test_parser_dicom_pixel_change_requires_derived_export(tmp_path):
+	"""Voxel edits should mark the export as derived CT."""
+	source_paths = _write_source_series(tmp_path / "source")
+	vol = ParserDICOM.load(str(source_paths[0]))
+	vol.drawBox(origin=[0, 0, 0], size=[1, 1, 1], color=2000.0)
+
+	assert vol.has_dicom_pixel_data_modifications() is True
+	assert vol.requires_derived_dicom_export() is True
+
+
+def test_parser_dicom_save_rescales_instead_of_clipping_when_values_exceed_original_domain(tmp_path):
+	"""Saving edited CT data should preserve decoded values instead of clipping them."""
+	source_paths = _write_source_series(tmp_path / "source")
+	vol = ParserDICOM.load(str(source_paths[0]))
+	vol.m_volume = np.asarray(vol.m_volume, dtype=np.float32)
+	vol.m_volume[0, 0, 0] = 80000.0
+	vol.m_volume[1, 2, 3] = -4000.0
+
+	assert Parser.save(vol, str(tmp_path / "wide_range_copy.dcm")) is True
+	save_warnings = Parser.consume_save_warnings(vol)
+
+	export_dir = tmp_path / "wide_range_copy"
+	saved_paths = sorted(export_dir.glob("wide_range_copy_*.dcm"))
+	saved_ds0 = pydicom.dcmread(str(saved_paths[0]), force=True)
+	saved_ds1 = pydicom.dcmread(str(saved_paths[1]), force=True)
+
+	assert len(save_warnings) == 1
+	assert "przeskalowania" in save_warnings[0]
+	assert float(saved_ds0.RescaleSlope) > 1.0
+	assert abs(float(ParserDICOM.convert_to_HU(saved_ds0)[0, 0]) - 80000.0) <= float(saved_ds0.RescaleSlope)
+	assert abs(float(ParserDICOM.convert_to_HU(saved_ds1)[2, 3]) + 4000.0) <= float(saved_ds1.RescaleSlope)
+
+
+def test_parser_dicom_save_generated_volume_avoids_int16_clipping(tmp_path):
+	"""Generated volumes should adapt rescale tags when values exceed signed int16 range."""
+	vol = _make_generated_volume([
+		[[50000.0, -50000.0], [123.0, -321.0]],
+		[[70000.0, -70000.0], [222.0, -111.0]],
+	])
+
+	assert Parser.save(vol, str(tmp_path / "generated_range.dcm")) is True
+	save_warnings = Parser.consume_save_warnings(vol)
+
+	export_dir = tmp_path / "generated_range"
+	saved_paths = sorted(export_dir.glob("generated_range_*.dcm"))
+	assert len(saved_paths) == 2
+
+	saved_ds0 = pydicom.dcmread(str(saved_paths[0]), force=True)
+	saved_ds1 = pydicom.dcmread(str(saved_paths[1]), force=True)
+	decoded0 = ParserDICOM.convert_to_HU(saved_ds0)
+	decoded1 = ParserDICOM.convert_to_HU(saved_ds1)
+
+	assert len(save_warnings) == 1
+	assert "precyzji" in save_warnings[0]
+	assert saved_ds0.SOPClassUID == pydicom.uid.CTImageStorage
+	assert saved_ds0.Modality == "CT"
+	assert list(saved_ds0.ImageType) == ["DERIVED", "SECONDARY"]
+	assert float(saved_ds0.RescaleSlope) > 1.0
+	assert abs(float(decoded0[0, 0]) - 50000.0) <= float(saved_ds0.RescaleSlope)
+	assert abs(float(decoded0[0, 1]) + 50000.0) <= float(saved_ds0.RescaleSlope)
+	assert abs(float(decoded1[0, 0]) - 70000.0) <= float(saved_ds1.RescaleSlope)
+	assert abs(float(decoded1[0, 1]) + 70000.0) <= float(saved_ds1.RescaleSlope)
+
+
+def test_parser_dicom_save_without_rescale_warning_for_lossless_roundtrip(tmp_path):
+	"""Lossless save should not produce a precision-loss warning."""
+	source_paths = _write_source_series(tmp_path / "source")
+	vol = ParserDICOM.load(str(source_paths[0]))
+
+	assert Parser.save(vol, str(tmp_path / "lossless_copy.dcm")) is True
+	assert Parser.consume_save_warnings(vol) == []
+
+
+def test_parser_dicom_save_sets_utf8_charset_for_non_ascii_metadata(tmp_path):
+	"""Non-ASCII metadata overrides should trigger UTF-8 DICOM text encoding."""
+	source_paths = _write_source_series(tmp_path / "source")
+	vol = ParserDICOM.load(str(source_paths[0]))
+	vol.set_dicom_metadata_overrides({
+		"PatientName": "Żółć^Łukasz",
+		"StudyDescription": "Zażółć gęślą jaźń",
+	})
+
+	assert Parser.save(vol, str(tmp_path / "utf8_copy.dcm")) is True
+
+	export_dir = tmp_path / "utf8_copy"
+	saved_path = sorted(export_dir.glob("utf8_copy_*.dcm"))[0]
+	saved_ds = pydicom.dcmread(str(saved_path), force=True)
+
+	assert saved_ds.SpecificCharacterSet == "ISO_IR 192"
+	assert str(saved_ds.PatientName) == "Żółć^Łukasz"
+	assert saved_ds.StudyDescription == "Zażółć gęślą jaźń"

@@ -1,10 +1,14 @@
 # -*- coding: utf-8 -*-
 
 import os
+import math
+import shutil
+import stat
+import struct
 import tempfile
 import zipfile
 import xml.etree.ElementTree as ET
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import numpy as np
 from PyQt5.QtGui import QColor
@@ -112,6 +116,150 @@ class ParserDPV(Parser):
         return values
 
     @staticmethod
+    def _write_mesh_sidecar(mesh, path):
+        """Write a language-neutral little-endian DPVM v1 array container."""
+        polygons = mesh.getPolygons() if mesh.hasPolygonTopology() else tuple(mesh.m_faces)
+        if mesh.m_vertices.ndim != 2 or mesh.m_vertices.shape[1] != 3 or not np.isfinite(mesh.m_vertices).all():
+            raise ValueError('DPVM requires finite (N,3) vertex coordinates')
+        if any(len(face) < 3 or int(np.min(face)) < 0 or int(np.max(face)) >= len(mesh.m_vertices)
+               for face in polygons):
+            raise ValueError('DPVM polygon connectivity is invalid')
+        if not mesh.hasPolygonTopology() and any(len(face) != 3 for face in polygons):
+            raise ValueError('DPVM legacy mesh mode requires triangles')
+        triangle_count = len(mesh.m_faces)
+        for name, array, rows, width in (
+            ('vertex colors', mesh.m_vcolors, len(mesh.m_vertices), 4),
+            ('vertex normals', mesh.m_vnormals, len(mesh.m_vertices), 3),
+            ('face colors', mesh.m_fcolors, triangle_count, 4),
+            ('face normals', mesh.m_fnormals, triangle_count, 3),
+            ('texture coordinates', mesh.m_tcoords, len(mesh.m_tcoords), 2),
+            ('texture indices', mesh.m_tindices, triangle_count, 3),
+        ):
+            if array.ndim != 2 or array.shape[1] != width or len(array) not in (0, rows):
+                raise ValueError(f'DPVM {name} has an invalid shape')
+        if mesh.m_tindices.size and (int(mesh.m_tindices.min()) < 0 or int(mesh.m_tindices.max()) >= len(mesh.m_tcoords)):
+            raise ValueError('DPVM texture index is out of range')
+        for name, array in (('vertex normals', mesh.m_vnormals), ('face normals', mesh.m_fnormals), ('texture coordinates', mesh.m_tcoords)):
+            if not np.isfinite(array).all():
+                raise ValueError(f'DPVM {name} contain non-finite values')
+        indices = np.asarray([int(v) for face in polygons for v in face], dtype='<u4')
+        offsets = np.zeros(len(polygons) + 1, dtype='<u8')
+        if polygons:
+            np.cumsum([len(face) for face in polygons], out=offsets[1:])
+        arrays = [
+            (1, np.asarray(mesh.m_vertices, dtype='<f4')),
+            (2, indices), (3, offsets),
+            (4, np.asarray(mesh.m_vcolors, dtype='u1')),
+            (5, np.asarray(mesh.m_vnormals, dtype='<f4')),
+            (6, np.asarray(mesh.m_fcolors, dtype='u1')),
+            (7, np.asarray(mesh.m_fnormals, dtype='<f4')),
+            (8, np.asarray(mesh.m_tcoords, dtype='<f4')),
+            (9, np.asarray(mesh.m_tindices, dtype='<u4')),
+        ]
+        dtype_codes = {np.dtype('float32'): 1, np.dtype('uint8'): 2,
+                       np.dtype('uint32'): 3, np.dtype('uint64'): 4}
+        with open(path, 'wb') as stream:
+            stream.write(struct.pack('<8sHHI', b'DPV MESH', 1,
+                                     int(mesh.hasPolygonTopology()), len(arrays)))
+            for array_id, array in arrays:
+                array = np.ascontiguousarray(array)
+                if array.ndim > 4:
+                    raise ValueError('DPVM arrays support at most four dimensions')
+                code = dtype_codes[array.dtype]
+                payload = array.tobytes(order='C')
+                stream.write(struct.pack('<HBB', array_id, code, array.ndim))
+                if array.ndim:
+                    stream.write(struct.pack('<' + 'Q' * array.ndim, *array.shape))
+                stream.write(struct.pack('<Q', len(payload)))
+                stream.write(payload)
+
+    @staticmethod
+    def _read_mesh_sidecar(path, mesh):
+        """Restore and validate DPVM v1 arrays without object deserialization."""
+        dtypes = {1: np.dtype('<f4'), 2: np.dtype('u1'),
+                  3: np.dtype('<u4'), 4: np.dtype('<u8')}
+        required_codes = {1: 1, 2: 3, 3: 4, 4: 2, 5: 1,
+                          6: 2, 7: 1, 8: 1, 9: 3}
+        with open(path, 'rb') as stream:
+            file_size = os.path.getsize(path)
+            header = stream.read(16)
+            if len(header) != 16:
+                raise ValueError('Truncated DPVM header')
+            magic, version, polygon_mode, count = struct.unpack('<8sHHI', header)
+            if magic != b'DPV MESH' or version != 1 or polygon_mode not in (0, 1) or count != 9:
+                raise ValueError('Unsupported DPVM geometry sidecar')
+            arrays = {}
+            for array_index in range(count):
+                raw = stream.read(4)
+                if len(raw) != 4:
+                    raise ValueError('Truncated DPVM array descriptor')
+                array_id, dtype_code, ndim = struct.unpack('<HBB', raw)
+                if (array_id != array_index + 1 or array_id not in required_codes
+                        or dtype_code != required_codes[array_id] or ndim > 4):
+                    raise ValueError('Invalid DPVM array type or rank')
+                shape_raw = stream.read(8 * ndim)
+                length_raw = stream.read(8)
+                if len(shape_raw) != 8 * ndim or len(length_raw) != 8:
+                    raise ValueError('Truncated DPVM array shape')
+                shape = struct.unpack('<' + 'Q' * ndim, shape_raw) if ndim else ()
+                length, = struct.unpack('<Q', length_raw)
+                dtype = dtypes[dtype_code]
+                expected_length = math.prod(shape) * dtype.itemsize
+                if length != expected_length or length > file_size - stream.tell():
+                    raise ValueError('DPVM array byte length does not match shape')
+                data = stream.read(length)
+                if len(data) != length:
+                    raise ValueError('Truncated DPVM array payload')
+                if array_id in arrays:
+                    raise ValueError('Duplicate DPVM array identifier')
+                arrays[array_id] = np.frombuffer(data, dtype=dtype).reshape(shape).copy()
+            if stream.read(1) or set(arrays) != set(range(1, 10)):
+                raise ValueError('Unexpected or missing DPVM array data')
+        vertices, indices, offsets = arrays[1], arrays[2], arrays[3]
+        if vertices.ndim != 2 or vertices.shape[1:] != (3,) or not np.isfinite(vertices).all():
+            raise ValueError('Invalid DPVM vertices')
+        if (indices.ndim != 1 or offsets.ndim != 1 or not len(offsets) or offsets[0] != 0
+                or offsets[-1] != len(indices)
+                or any(int(b) < int(a) for a, b in zip(offsets[:-1], offsets[1:]))
+                or any(int(b) - int(a) < 3 for a, b in zip(offsets[:-1], offsets[1:]))):
+            raise ValueError('Invalid DPVM polygon offsets')
+        if len(indices) and int(indices.max()) >= len(vertices):
+            raise ValueError('DPVM vertex index out of range')
+        polygons = [indices[int(a):int(b)] for a, b in zip(offsets[:-1], offsets[1:])]
+        if polygon_mode and any(len(face) not in (3, 4) for face in polygons):
+            raise ValueError('Unsupported polygon arity in DPVM polygon mode')
+        if not polygon_mode and any(len(face) != 3 for face in polygons):
+            raise ValueError('Non-triangle face in DPVM legacy mode')
+        triangle_count = sum(len(face) - 2 for face in polygons)
+        for name, array_id, width, expected_rows in (
+            ('vertex colors', 4, 4, len(vertices)),
+            ('vertex normals', 5, 3, len(vertices)),
+            ('face colors', 6, 4, triangle_count),
+            ('face normals', 7, 3, triangle_count),
+            ('texture coordinates', 8, 2, None),
+            ('texture indices', 9, 3, triangle_count),
+        ):
+            array = arrays[array_id]
+            if array.ndim != 2 or array.shape[1:] != (width,):
+                raise ValueError(f'Invalid DPVM {name} shape')
+            if expected_rows is not None and len(array) not in (0, expected_rows):
+                raise ValueError(f'Invalid DPVM {name} row count')
+        if (not np.isfinite(arrays[5]).all() or not np.isfinite(arrays[7]).all()
+                or not np.isfinite(arrays[8]).all()):
+            raise ValueError('DPVM attributes contain non-finite values')
+        if arrays[9].size and int(arrays[9].max()) >= len(arrays[8]):
+            raise ValueError('DPVM texture index out of range')
+        mesh.m_vertices = np.asarray(vertices, dtype=np.float32)
+        if polygon_mode:
+            mesh.setPolygons(polygons)
+        else:
+            mesh.m_faces = np.asarray(polygons, dtype=np.uint32).reshape(-1, 3)
+        (mesh.m_vcolors, mesh.m_vnormals, mesh.m_fcolors,
+         mesh.m_fnormals, mesh.m_tcoords, mesh.m_tindices) = (
+            arrays[i] for i in range(4, 10))
+        return polygon_mode
+
+    @staticmethod
     def _set_common_fields(elem, obj, obj_id, parent_id):
         elem.set("id", obj_id)
         elem.set("parent", parent_id or "")
@@ -131,7 +279,7 @@ class ParserDPV(Parser):
         new_material.shinines = float(material.shinines)
         new_material.dTexFileName = str(material.dTexFileName)
         new_material.dTexImage = material.dTexImage.copy() if getattr(material, "dTexImage", None) is not None else None
-        new_material.dTexture = material.dTexture
+        new_material.dTexture = None
         return new_material
 
     @staticmethod
@@ -145,6 +293,10 @@ class ParserDPV(Parser):
             clone.m_tindices = np.array(node.m_tindices, dtype=np.uint, copy=True)
             clone.b_renderTexture = bool(node.b_renderTexture)
             clone.b_renderSmooth = bool(node.b_renderSmooth)
+            clone.gl_renderAs = int(node.gl_renderAs)
+            clone.edge_display_mode = node.edge_display_mode
+            clone.edge_color = tuple(node.edge_color)
+            clone.edge_width = float(node.edge_width)
             clone.currentMaterial = str(node.currentMaterial)
             clone.materials = {
                 name: ParserDPV._copy_material(material)
@@ -159,6 +311,122 @@ class ParserDPV(Parser):
         clone.m_vcolors = np.array(node.m_vcolors, dtype=np.ubyte, copy=True)
         clone.m_vnormals = np.array(node.m_vnormals, dtype=np.float32, copy=True)
         return clone
+
+    @staticmethod
+    def _write_mesh_state(elem, mesh, node_dir, obj_id):
+        state = ET.SubElement(elem, "mesh_state")
+        state.set("version", "1")
+        state.set("polygon_mode", "1" if mesh.hasPolygonTopology() else "0")
+        state.set("current_material", str(mesh.currentMaterial))
+        state.set("render_texture", "1" if mesh.b_renderTexture else "0")
+        state.set("render_smooth", "1" if mesh.b_renderSmooth else "0")
+        state.set("render_as", str(int(mesh.gl_renderAs)))
+        state.set("edge_display_mode", mesh.edge_display_mode or "")
+        state.set("edge_color", ParserDPV._vec_to_text(mesh.edge_color))
+        state.set("edge_width", f"{float(mesh.edge_width):.8g}")
+        materials = ET.SubElement(state, "materials")
+        for index, (name, material) in enumerate(mesh.materials.items()):
+            values = np.asarray(material.ambient + material.diffuse + material.specular +
+                                [material.alpha, material.shinines], dtype=np.float64)
+            if not np.isfinite(values).all():
+                raise ValueError(f"DPV material {name!r} contains non-finite values")
+            item = ET.SubElement(materials, "material")
+            item.set("name", str(name))
+            item.set("ambient", ParserDPV._vec_to_text(material.ambient))
+            item.set("diffuse", ParserDPV._vec_to_text(material.diffuse))
+            item.set("specular", ParserDPV._vec_to_text(material.specular))
+            item.set("alpha", f"{float(material.alpha):.16g}")
+            item.set("shininess", f"{float(material.shinines):.16g}")
+            item.set("texture_file", os.path.basename(str(material.dTexFileName or "")))
+            image = getattr(material, "dTexImage", None)
+            if (image is None or image.isNull()) and material.dTexFileName:
+                from PyQt5.QtGui import QImage
+                candidate = QImage(str(material.dTexFileName))
+                if not candidate.isNull():
+                    image = candidate
+            if image is not None and not image.isNull():
+                texture_path = f"{obj_id}-material-{index}.png"
+                if not image.save(str(node_dir / texture_path)):
+                    raise ValueError(f"Could not store DPV material texture {name!r}")
+                item.set("texture_image", texture_path)
+
+    @staticmethod
+    def _read_mesh_state(elem, mesh, node_dir):
+        state = elem.find("mesh_state")
+        if state is None:
+            return
+        if state.get("version") != "1":
+            raise ValueError("Unsupported DPV mesh state version")
+        render_texture = state.get("render_texture", "1")
+        render_smooth = state.get("render_smooth", "1")
+        if render_texture not in ("0", "1") or render_smooth not in ("0", "1"):
+            raise ValueError("Invalid DPV mesh render flags")
+        mesh.b_renderTexture = render_texture == "1"
+        mesh.b_renderSmooth = render_smooth == "1"
+        mesh.gl_renderAs = int(state.get("render_as", str(mesh.gl_renderAs)))
+        if mesh.gl_renderAs not in (0, 1, 4):
+            raise ValueError("Unsupported DPV mesh render mode")
+        edge_mode = state.get("edge_display_mode", "")
+        if edge_mode not in ("", "faces", "edges", "faces_edges", "triangles", "vertices"):
+            raise ValueError("Unsupported DPV mesh edge display mode")
+        mesh.edge_display_mode = edge_mode or None
+        mesh.edge_color = tuple(ParserDPV._text_to_vec(state.get("edge_color", "0.05 0.05 0.05"), 3))
+        mesh.edge_width = float(state.get("edge_width", "1"))
+        if not np.isfinite(mesh.edge_width) or mesh.edge_width < 1:
+            raise ValueError("Invalid DPV mesh edge width")
+        mesh.currentMaterial = state.get("current_material", "")
+        restored = {}
+        material_group = state.find("materials")
+        if material_group is None:
+            raise ValueError("DPV mesh material state is missing")
+        for item in material_group.findall("material") if material_group is not None else ():
+            material = Mesh.Material()
+            material.ambient = ParserDPV._text_to_vec(item.get("ambient", "0.2 0.2 0.2"), 3)
+            material.diffuse = ParserDPV._text_to_vec(item.get("diffuse", "0.6 0.6 0.6"), 3)
+            material.specular = ParserDPV._text_to_vec(item.get("specular", "0 0 0"), 3)
+            material.alpha = float(item.get("alpha", "1"))
+            material.shinines = float(item.get("shininess", "0"))
+            if not np.isfinite(np.asarray(material.ambient + material.diffuse + material.specular +
+                                          [material.alpha, material.shinines], dtype=np.float64)).all():
+                raise ValueError("DPV material contains non-finite values")
+            material.dTexFileName = item.get("texture_file", "")
+            image_name = item.get("texture_image", "")
+            if image_name:
+                image_path = (node_dir / image_name).resolve()
+                if node_dir.resolve() not in image_path.parents:
+                    raise ValueError("Unsafe DPV material image path")
+                from PyQt5.QtGui import QImage
+                image = QImage(str(image_path))
+                if image.isNull():
+                    raise ValueError("Invalid embedded DPV material image")
+                material.dTexImage = image
+            material.dTexture = None
+            material_name = item.get("name", "")
+            if material_name in restored:
+                raise ValueError("Duplicate DPV material name")
+            restored[material_name] = material
+        if not restored:
+            raise ValueError("DPV mesh material list is empty")
+        mesh.materials = restored
+        if mesh.currentMaterial not in mesh.materials:
+            raise ValueError("DPV active material is missing")
+
+    @staticmethod
+    def _safe_member_path(root, relative):
+        value = str(relative or "")
+        if "\\" in value or "\x00" in value:
+            raise ValueError("Unsafe DPV archive path")
+        raw_parts = value.rstrip("/").split("/")
+        if not value or any(part in ("", ".", "..") for part in raw_parts):
+            raise ValueError("Unsafe DPV archive path")
+        pure = PurePosixPath(value)
+        if pure.is_absolute() or any(part in ("", ".", "..") for part in pure.parts) or ":" in value:
+            raise ValueError("Unsafe DPV archive path")
+        base = Path(root).resolve()
+        resolved = base.joinpath(*pure.parts).resolve()
+        if resolved != base and base not in resolved.parents:
+            raise ValueError("DPV archive path escapes extraction directory")
+        return resolved
 
     @staticmethod
     def _write_annotation(elem, obj):
@@ -259,7 +527,23 @@ class ParserDPV(Parser):
         try:
             with tempfile.TemporaryDirectory() as temp_dir:
                 with zipfile.ZipFile(path, "r") as archive:
-                    archive.extractall(temp_dir)
+                    names = set()
+                    for info in archive.infolist():
+                        cls._safe_member_path(temp_dir, info.filename)
+                        if info.filename in names:
+                            raise ValueError("Duplicate DPV archive member")
+                        names.add(info.filename)
+                        if stat.S_ISLNK(info.external_attr >> 16):
+                            raise ValueError("DPV archive may not contain symbolic links")
+                        target = cls._safe_member_path(temp_dir, info.filename)
+                        if info.is_dir():
+                            target.mkdir(parents=True, exist_ok=True)
+                        else:
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            with archive.open(info, "r") as source, open(target, "wb") as destination:
+                                shutil.copyfileobj(source, destination)
+                    if "structure.xml" not in names:
+                        raise ValueError("DPV archive does not contain structure.xml")
                     with archive.open("structure.xml", "r") as xml_file:
                         root = ET.parse(xml_file).getroot()
 
@@ -283,8 +567,23 @@ class ParserDPV(Parser):
                                 continue
                             rel_dir = elem.get("path", "")
                             rel_obj = file_elem.get("data", obj_id + ".obj")
-                            obj_path = os.path.join(temp_dir, rel_dir, rel_obj)
-                            obj = ParserOBJ.load(obj_path)
+                            obj_dir = cls._safe_member_path(temp_dir, rel_dir.rstrip("/")) if rel_dir else Path(temp_dir)
+                            obj_path = cls._safe_member_path(obj_dir, rel_obj)
+                            native_name = file_elem.get("native", "")
+                            if native_name:
+                                if file_elem.get("native_version") != "1":
+                                    raise ValueError("Unsupported DPV native geometry version")
+                                obj = Mesh()
+                                sidecar_mode = cls._read_mesh_sidecar(
+                                    cls._safe_member_path(obj_dir, native_name), obj)
+                                cls._read_mesh_state(elem, obj, obj_dir)
+                                state = elem.find("mesh_state")
+                                if state is None or state.get("polygon_mode") not in ("0", "1"):
+                                    raise ValueError("DPV native mesh state is missing or malformed")
+                                if int(state.get("polygon_mode")) != sidecar_mode:
+                                    raise ValueError("DPV polygon mode disagrees with native geometry")
+                            else:
+                                obj = ParserOBJ.load(obj_path)
                         else:
                             continue
                     elif obj_class == "annotation":
@@ -372,9 +671,21 @@ class ParserDPV(Parser):
                 node_dir = Path(temp_dir, rel_dir)
                 node_dir.mkdir(parents=True, exist_ok=True)
                 export_node = cls._clone_geometry_node(node)
+                if isinstance(export_node, Mesh):
+                    # The OBJ fallback is intentionally conventional and lossy;
+                    # the DPVM sidecar above preserves these triangle attributes.
+                    export_node.m_fcolors = np.empty((0, 4), dtype=np.ubyte)
                 if status_cb:
                     status_cb(f"EksportujÄ™ geometriÄ™ {getattr(node, 'label', obj_id)} do OBJ...")
-                ParserOBJ.save(export_node, str(node_dir / f"{obj_id}.obj"))
+                if not ParserOBJ.save(export_node, str(node_dir / f"{obj_id}.obj")):
+                    raise ValueError(f"Embedded OBJ export failed for {getattr(node, 'label', obj_id)}")
+
+                if isinstance(node, Mesh):
+                    native_name = f"{obj_id}.dpvm"
+                    file_elem.set("native", native_name)
+                    file_elem.set("native_version", "1")
+                    cls._write_mesh_sidecar(node, node_dir / native_name)
+                    cls._write_mesh_state(elem, node, node_dir, obj_id)
 
                 texture_name = None
                 if isinstance(export_node, Mesh):

@@ -17,6 +17,7 @@ from .propWidget import PropWidget
 from .propBaseObject import PropBaseObject
 
 import weakref
+from .volumetricVoiControls import VolumetricVoiControls
 
 class PropVolumetric(PropWidget):
 	def __init__(self, _obj, parent=None):
@@ -26,6 +27,9 @@ class PropVolumetric(PropWidget):
 
 		self.obj_ref = weakref.ref(_obj)
 		self._relax_ui_constraints()
+		self.voi_controls = VolumetricVoiControls(_obj, self, show_preview_button=True)
+		self.volTK.layout().insertWidget(1, self.voi_controls)
+		_obj.voiChanged.connect(self._voi_changed)
 
 		self.f_check = [self.f0CheckBox, self.f1CheckBox, self.f2CheckBox, self.f3CheckBox, self.f4CheckBox, self.f5CheckBox, self.f6CheckBox]
 		self.spin_min = [self.f0SpinMin, self.f1SpinMin, self.f2SpinMin, self.f3SpinMin, self.f4SpinMin, self.f5SpinMin, self.f6SpinMin]
@@ -41,9 +45,6 @@ class PropVolumetric(PropWidget):
 			self.renderSplatsCheckBox, self.splatTransparentCheckBox,
 			self.splatHQSortCheckBox,
 			self.splatAdditiveCheckBox, self.splatScaleSpin,
-			self.xBspin, self.xEspin,
-			self.yBspin, self.yEspin,
-			self.zBspin, self.zEspin,
 			self.f0CheckBox, self.f0SpinMin, self.f0SpinMax,
 			self.f1CheckBox, self.f1SpinMin, self.f1SpinMax,
 			self.f2CheckBox, self.f2SpinMin, self.f2SpinMax,
@@ -81,23 +82,7 @@ class PropVolumetric(PropWidget):
 		self.spinWinMax.setValue(obj.m_maxDisplWin)
 		self.spinWinMax.setMaximum(obj.m_max)
 
-		self.xBspin.setValue(obj.m_minColumn)
-		self.xBspin.setMinimum(0)
-
-		self.xEspin.setValue(obj.m_maxColumn)
-		self.xEspin.setMaximum(obj.shape[2]-1)
-
-		self.yBspin.setValue(obj.m_minRow)
-		self.yBspin.setMinimum(0)
-
-		self.yEspin.setValue(obj.m_maxRow)
-		self.yEspin.setMaximum(obj.shape[1]-1)
-
-		self.zBspin.setValue(obj.m_minSlice)
-		self.zBspin.setMinimum(0)
-
-		self.zEspin.setValue(obj.m_maxSlice)
-		self.zEspin.setMaximum(obj.shape[0]-1)
+		self.voi_controls.refresh()
 
 		for idx in range(7):
 			self.f_check[idx].setChecked(obj.m_filters[idx][0] != 0)
@@ -376,108 +361,5 @@ class PropVolumetric(PropWidget):
 	def removeFilter():
 		pass
 
-	@pyqtSlot(int)
-	def xValchanged(int):
-		pass
-
-	@pyqtSlot(int)
-	def xBchanged(self, val):
-		obj = self.obj_ref()
-		val = np.round(val,0)
-		print(f"min column={val}")
-
-		if val > obj.m_maxColumn:
-			val = obj.m_maxColumn
-		elif val < 0:
-			val = 0
-
-		obj.m_minColumn = val
-		self.xEspin.blockSignals(True)
-		self.xEspin.setMinimum(val)
-		self.xEspin.blockSignals(False)
-		AP.updateAllViews()
-
-	@pyqtSlot(int)
-	def yBchanged(self, val):
-		obj = self.obj_ref()
-		val = np.round(val,0)
-		print(f"min row={val}")
-
-		if val > obj.m_maxRow:
-			val = obj.m_maxRow
-		elif val < 0:
-			val = 0
-
-		obj.m_minRow = val
-		self.yEspin.blockSignals(True)
-		self.yEspin.setMinimum(val)
-		self.yEspin.blockSignals(False)
-		AP.updateAllViews()
-
-	@pyqtSlot(int)
-	def zBchanged(self, val):
-		obj = self.obj_ref()
-		val = np.round(val,0)
-		print(f"min slice={val}")
-
-		if val > obj.m_maxSlice:
-			val = obj.m_maxSlice
-		elif val < 0:
-			val = 0
-
-		obj.m_minSlice = val
-		self.zEspin.blockSignals(True)
-		self.zEspin.setMinimum(val)
-		self.zEspin.blockSignals(False)
-		AP.updateAllViews()
-
-	@pyqtSlot(int)
-	def xEchanged(self, val):
-		obj = self.obj_ref()
-		val = np.round(val,0)
-		print(f"max column={val}")
-
-		if val < obj.m_minColumn:
-			val = obj.m_minColumn
-		elif val >= obj.shape[2]:
-			val = obj.shape[2] - 1
-
-		obj.m_maxColumn = val
-		self.xBspin.blockSignals(True)
-		self.xBspin.setMaximum(val)
-		self.xBspin.blockSignals(False)
-		AP.updateAllViews()
-
-	@pyqtSlot(int)
-	def yEchanged(self, val):
-		obj = self.obj_ref()
-		val = np.round(val,0)
-		print(f"max row={val}")
-
-		if val < obj.m_minRow:
-			val = obj.m_minRow
-		elif val >= obj.shape[1]:
-			val = obj.shape[1] - 1
-
-		obj.m_maxRow = val
-		self.yBspin.blockSignals(True)
-		self.yBspin.setMaximum(val)
-		self.yBspin.blockSignals(False)
-		AP.updateAllViews()
-
-	@pyqtSlot(int)
-	def zEchanged(self, val):
-		obj = self.obj_ref()
-		val = np.round(val,0)
-		print(f"max slice={val}")
-
-		if val < obj.m_minSlice:
-			val = obj.m_minSlice
-		elif val >= obj.shape[0]:
-			val = obj.shape[0] - 1
-
-		obj.m_maxSlice = val
-		self.zBspin.blockSignals(True)
-		self.zBspin.setMaximum(val)
-		self.zBspin.blockSignals(False)
+	def _voi_changed(self):
 		AP.updateAllViews()

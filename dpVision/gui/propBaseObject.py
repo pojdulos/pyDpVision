@@ -26,18 +26,27 @@ class PropBaseObject(PropWidget):
 
 	def updateProperties(self):
 		obj = self.obj_ref()
+		if obj is None:
+			self.setEnabled(False)
+			return
+		self.setEnabled(True)
 		w = self.get_subwidgets()
-		for i in w:	i.blockSignals(True)
-		self.selfVisibleCheck.setChecked(obj.getSelfVisibility())
-		self.kidsVisibleCheck.setChecked(obj.getKidsVisibility())
-		self.labelEdit.setText(obj.label)
-		self.descrEdit.setText(obj.description)
-		self.selectedCheck.setChecked(obj.checked)
-		for i in w:	i.blockSignals(False)
+		previous = [widget.blockSignals(True) for widget in w]
+		try:
+			self.selfVisibleCheck.setChecked(obj.getSelfVisibility())
+			self.kidsVisibleCheck.setChecked(obj.getKidsVisibility())
+			self.labelEdit.setText(obj.label)
+			self.descrEdit.setText(obj.description)
+			self.selectedCheck.setChecked(obj.checked)
+		finally:
+			for widget, was_blocked in zip(w, previous):
+				widget.blockSignals(was_blocked)
 
 	@pyqtSlot(bool)
 	def onChangedKidsVisibility(self, b):
 		obj = self.obj_ref()
+		if obj is None:
+			return
 		obj.setKidsVisibility(b)
 		AP.mainWin.dock["workspace"].refreshAll()
 		AP.updateAllViews()
@@ -45,6 +54,8 @@ class PropBaseObject(PropWidget):
 	@pyqtSlot(bool)
 	def onChangedSelfVisibility(self, b):
 		obj = self.obj_ref()
+		if obj is None:
+			return
 		obj.setSelfVisibility(b)
 		AP.mainWin.dock["workspace"].refreshAll()
 		AP.updateAllViews()
@@ -53,13 +64,16 @@ class PropBaseObject(PropWidget):
 	def onChangedSelection(self, b):
 		print('PropBaseObject: checked' if b else 'PropBaseObject: unchecked')
 		obj = self.obj_ref()
-		if obj is not None:
-			obj.checked = b
-			self.object_updated.emit(obj)
+		if obj is None:
+			return
+		obj.checked = b
+		self.object_updated.emit(obj)
 
 	@pyqtSlot(str)
 	def onChangedLabel(self, s):
 		obj = self.obj_ref()
+		if obj is None:
+			return
 		obj.label = s
 		AP.mainWin.dock["workspace"].refreshAll()
 		AP.updateAllViews()
@@ -67,6 +81,8 @@ class PropBaseObject(PropWidget):
 	@pyqtSlot()
 	def onDescrChanged(self):
 		obj = self.obj_ref()
+		if obj is None:
+			return
 		obj.description = self.descrEdit.toPlainText()
 
 

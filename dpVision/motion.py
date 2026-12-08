@@ -65,6 +65,12 @@ class Motion(Object):
 			return self.m_seqlist[-1]
 		return self.m_seqlist[k]
 
+	def _after_deep_copy(self, clone):
+		"""Give the copy a stopped timer connected to its own callback."""
+		clone.m_animationTimer = QTimer(clone)
+		clone.setTimer()
+		clone.m_isPlaying = False
+
 	def setTimer(self): # wołać tylko w konstruktorze
 		self.m_animationTimer.setSingleShot(True)
 		self.m_animationTimer.timeout.connect(self.onTimeout)

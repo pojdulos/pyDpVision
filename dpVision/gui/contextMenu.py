@@ -17,10 +17,25 @@ from .dialogVolumetricMetadata import DialogVolumetricMetadata
 from .taskManager import FunctionTaskRunner
 
 import numpy as np
+import traceback
 
-from .. import AP, Transform, PointCloud
+from .. import AP, Transform, VirtualTransform, PointCloud
 
 class ContextMenu(QMenu):
+	extra_menu_factories = []
+
+	@classmethod
+	def register_extra_menu_factory(cls, factory):
+		"""Register one callback returning an optional extra submenu for the current object."""
+		if factory not in cls.extra_menu_factories:
+			cls.extra_menu_factories.append(factory)
+
+	@classmethod
+	def unregister_extra_menu_factory(cls, factory):
+		"""Remove one previously registered extra submenu factory."""
+		if factory in cls.extra_menu_factories:
+			cls.extra_menu_factories.remove(factory)
+
 	def __init__(self, obj=None, parent=None):
 		super( ContextMenu, self ).__init__( parent )
 		self.m_obj = obj
@@ -43,6 +58,9 @@ class ContextMenu(QMenu):
 			self.addAction(action)
 			self.addSeparator()
 			self.addMenu(self.create_move_menu())
+			self.addMenu(self.create_copy_menu())
+			if callable(getattr(self.m_obj, "addChild", None)):
+				self.addMenu(self.create_virtual_transform_menu())
 			if self.m_obj.hasType('GridData64'):
 				self.addSeparator()
 				self.addMenu(self.create_grid_menu())
@@ -61,6 +79,11 @@ class ContextMenu(QMenu):
 			elif self.m_obj.hasType('Image'):
 				self.addSeparator()
 				self.addMenu(self.create_image_menu())
+			for factory in tuple(self.extra_menu_factories):
+				extra_menu = factory(self, self.m_obj)
+				if extra_menu is not None:
+					self.addSeparator()
+					self.addMenu(extra_menu)
 
 		self.addSeparator()
 		action = QAction("Refresh tree", self)
@@ -235,6 +258,106 @@ class ContextMenu(QMenu):
 					menu.addAction(action)
 				else:
 					menu.addMenu(self.create_move_submenu(m.label, m))
+		return menu
+
+	def create_copy_menu(self):
+		"""Build copy-scope submenus, each with scene destinations."""
+		menu = QMenu("copy...", self)
+		menu.setIcon(QIcon(":/icons/Copy.ico"))
+		menu.addMenu(self.create_copy_destination_menu("object only...", False))
+		menu.addMenu(self.create_copy_destination_menu("object with descendants...", True))
+		return menu
+
+	def create_virtual_transform_menu(self):
+		"""Offer scene objects as targets for a read-only virtual relation."""
+		menu = QMenu("create virtual transform...", self)
+		for obj in AP.mainWin.workspace.m_data:
+			if isinstance(obj, VirtualTransform):
+				continue
+			if obj.children():
+				menu.addMenu(self.create_virtual_transform_submenu(obj.label, obj))
+			else:
+				self._add_virtual_transform_target(menu, obj)
+		return menu
+
+	def create_virtual_transform_submenu(self, label, obj):
+		"""Add a target and its descendants as nested menu choices."""
+		menu = QMenu(label, self)
+		self._add_virtual_transform_target(menu, obj, "... use this object")
+		for child in obj.children():
+			if isinstance(child, VirtualTransform):
+				continue
+			if child.children():
+				menu.addMenu(self.create_virtual_transform_submenu(child.label, child))
+			else:
+				self._add_virtual_transform_target(menu, child)
+		return menu
+
+	def _add_virtual_transform_target(self, menu, target, label=None):
+		if target is self.m_obj:
+			return
+		action = QAction(label or target.label, self)
+		action.triggered.connect(
+			lambda checked=False, child=target: self.create_virtual_transform(child)
+		)
+		menu.addAction(action)
+
+	@pyqtSlot(object)
+	def create_virtual_transform(self, child):
+		if self.m_obj is None or child is None or child is self.m_obj:
+			return
+		virtual_transform = VirtualTransform(self.m_obj, child)
+		AP.addObject(virtual_transform, self.m_obj)
+		AP.updateProperties()
+
+	def create_copy_destination_menu(self, title, copy_subtree):
+		"""Build destination choices for one copy scope."""
+		menu = QMenu(title, self)
+		action = QAction("...workspace root", self)
+		action.triggered.connect(
+			lambda checked=False, target=None, include_children=copy_subtree:
+				self.copy_to(target, include_children)
+		)
+		menu.addAction(action)
+		menu.addSeparator()
+
+		for obj in AP.mainWin.workspace.m_data:
+			if obj is self.m_obj:
+				continue
+			if obj.children():
+				menu.addMenu(self.create_copy_submenu(obj.label, obj, copy_subtree))
+			else:
+				action = QAction(obj.label, self)
+				action.triggered.connect(
+					lambda checked=False, target=obj, include_children=copy_subtree:
+						self.copy_to(target, include_children)
+				)
+				menu.addAction(action)
+		return menu
+
+	def create_copy_submenu(self, label, obj, copy_subtree):
+		"""Add one destination node and recursively expose its descendants."""
+		menu = QMenu(label, self)
+		action = QAction(".. here ..", self)
+		action.triggered.connect(
+			lambda checked=False, target=obj, include_children=copy_subtree:
+				self.copy_to(target, include_children)
+	)
+		menu.addAction(action)
+		menu.addSeparator()
+
+		for child in obj.children():
+			if child is self.m_obj:
+				continue
+			if child.children():
+				menu.addMenu(self.create_copy_submenu(child.label, child, copy_subtree))
+			else:
+				action = QAction(child.label, self)
+				action.triggered.connect(
+					lambda checked=False, target=child, include_children=copy_subtree:
+						self.copy_to(target, include_children)
+				)
+				menu.addAction(action)
 		return menu
 
 	def create_move_submenu(self, label, obj):
@@ -586,22 +709,28 @@ class ContextMenu(QMenu):
 
 		AP.updateAllViews()
 
-	@pyqtSlot()
-	def copy_to(self):
+	def copy_to(self, new_parent=None, copy_subtree=False):
 		if self.m_obj is None: return
-		
-		action = self.sender()
-		newParent = action.data()
-		oldParent = self.m_obj.parent
-
-		_m0 = oldParent.getGlobalTransformation() if oldParent else QMatrix4x4()
-		_m1 = newParent.getGlobalTransformation() if newParent else QMatrix4x4()
-
-		newModel = Transform()
-		newModel.matrix = Transform.fromTo(m0 = _m0, m1 = _m1)
-
-		AP.addObject(child=newModel, parent=newParent)
-		AP.addObject(child=self.m_obj, parent=newModel)
-		AP.removeObject(child=self.m_obj, parent=oldParent)
-
-		AP.updateAllViews()
+		try:
+			clone = (self.m_obj.deep_copy_subtree() if copy_subtree
+				else self.m_obj.deep_copy())
+			base_label = f"{self.m_obj.label}_copy"
+			siblings = (AP.mainWin.workspace.m_data if new_parent is None
+				else new_parent.children())
+			used_labels = {obj.label for obj in siblings}
+			clone.label = base_label
+			suffix = 2
+			while clone.label in used_labels:
+				clone.label = f"{base_label}_{suffix}"
+				suffix += 1
+			AP.addObject(child=clone, parent=new_parent)
+			AP.updateProperties()
+		except Exception as error:
+			details = traceback.format_exc()
+			print(details)
+			message = QMessageBox(QMessageBox.Warning, "Copy object",
+				"Could not copy object.", QMessageBox.Ok, self)
+			message.setInformativeText(str(error))
+			message.setDetailedText(details)
+			message.exec_()
+			return

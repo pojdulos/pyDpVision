@@ -6,6 +6,8 @@ in vec2 TexCoord;  // Współrzędne tekstury dodane do wejść
 in vec3 FragPos; // Pozycja fragmentu/prymitywu w przestrzeni świata
 
 uniform sampler2D texture1;  // Sampler tekstury
+uniform vec4 myColor;
+uniform bool useVColors;
 uniform bool useTexture;
 uniform bool useFlatShading;
 
@@ -35,13 +37,19 @@ void main()
 
     vec3 result = (ambientStrength * lightColor + diffuse + specular) * vertexColor.rgb;
 
+	float alpha = vertexColor.a;
+	if (useVColors)
+	{
+		alpha *= myColor.a;
+	}
+
   if (useTexture)
   {
 		vec4 texColor = texture(texture1, TexCoord);  // Odczytanie koloru z tekstury
-		FragColor = vec4(result, 1.0) * texColor;  // Mieszanie koloru tekstury z oświetleniem
+		FragColor = vec4(result, alpha) * texColor;  // Mieszanie koloru tekstury z oświetleniem
 	}
   else
   {
-		FragColor = vec4(result, vertexColor.a);
+		FragColor = vec4(result, alpha);
 	}
 }

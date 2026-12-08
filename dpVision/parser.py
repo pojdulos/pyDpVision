@@ -89,20 +89,189 @@ class Parser(QObject):
 		for p in tuple(Parser.parsers):
 			if p.canLoadExt(path=path) or p.check_by_content(path=path):
 				obj = p.load(path)
-				obj.label = os.path.basename(path)
+				if obj is not None:
+					obj.label = os.path.basename(path)
+					if Parser.get_source_reference(obj) is None:
+						Parser.mark_loaded_from_path(obj, path)
 				return obj
 
 		print(f"File format is not supported yet: {path}")
 		return None
 	
 	@staticmethod	
-	def save(obj, path):
+	def save(obj, path, **save_options):
+		"""Save through the selected parser, forwarding explicit format options."""
 		fname, fext = os.path.splitext(path)
 		fext = fext.lower()
+		Parser.clear_save_warnings(obj)
 		for p in Parser.parsers:
 			if p.canSaveExt(fext):
-				return p.save(obj, path)
+				result = p.save(obj, path, **save_options) if save_options else p.save(obj, path)
+				if result and not p.manages_saved_source_reference():
+					Parser.mark_saved_to_path(obj, path)
+				return result
 		return False
+
+	@staticmethod
+	def _normalize_path(path):
+		"""Return one normalized absolute filesystem path."""
+		return os.path.abspath(os.path.normpath(os.fspath(path)))
+
+	@staticmethod
+	def _normalize_source_reference(source_reference):
+		"""Return one normalized source-reference mapping or ``None``."""
+		if not isinstance(source_reference, dict):
+			return None
+		kind = str(source_reference.get("kind", "")).strip().lower()
+		if kind == "file":
+			path = source_reference.get("path", None)
+			if path is None or not str(path).strip():
+				return None
+			return {
+				"kind": "file",
+				"path": Parser._normalize_path(path),
+			}
+		if kind == "dicom_series":
+			files = source_reference.get("files", [])
+			if not isinstance(files, (list, tuple)):
+				return None
+			normalized_files = [
+				Parser._normalize_path(path)
+				for path in files
+				if path is not None and str(path).strip()
+			]
+			if not normalized_files:
+				return None
+			return {
+				"kind": "dicom_series",
+				"files": normalized_files,
+			}
+		return None
+
+	@staticmethod
+	def _iter_source_tracked_objects(obj):
+		"""Yield one object subtree that should share the same source reference."""
+		if obj is None:
+			return
+		if isinstance(obj, (list, tuple, set)):
+			for item in obj:
+				yield from Parser._iter_source_tracked_objects(item)
+			return
+
+		yield obj
+		children_getter = getattr(obj, "children", None)
+		if callable(children_getter):
+			for child in children_getter() or []:
+				yield from Parser._iter_source_tracked_objects(child)
+
+	@staticmethod
+	def set_source_reference(obj, source_reference, overwrite_existing=True):
+		"""Attach one normalized source reference to an object subtree.
+
+		Parameters
+		----------
+		overwrite_existing:
+		    Gdy False, wezly juz posiadajace wlasne source_reference nie zostana
+		    nadpisane. Jest to istotne np. dla scen ATMDL, gdzie korzen sceny
+		    powinien pamietac plik sceny, ale dzieci-shell musza zachowac swoje
+		    oryginalne pliki geometrii.
+		"""
+		normalized = Parser._normalize_source_reference(source_reference)
+		if normalized is None:
+			return False
+
+		for node in Parser._iter_source_tracked_objects(obj):
+			if (not overwrite_existing) and Parser.get_source_reference(node) is not None:
+				continue
+			if normalized["kind"] == "file":
+				node.source_reference = {
+					"kind": "file",
+					"path": normalized["path"],
+				}
+				setattr(node, "source_path", normalized["path"])
+			elif normalized["kind"] == "dicom_series":
+				node.source_reference = {
+					"kind": "dicom_series",
+					"files": list(normalized["files"]),
+				}
+				if hasattr(node, "m_dicom_files"):
+					node.m_dicom_files = list(normalized["files"])
+		return True
+
+	@staticmethod
+	def get_source_reference(obj):
+		"""Return one normalized source reference inferred from object state."""
+		if obj is None:
+			return None
+
+		explicit_reference = Parser._normalize_source_reference(getattr(obj, "source_reference", None))
+		if explicit_reference is not None:
+			return explicit_reference
+
+		dicom_files = getattr(obj, "m_dicom_files", None)
+		if isinstance(dicom_files, (list, tuple)):
+			normalized_dicom_reference = Parser._normalize_source_reference(
+				{"kind": "dicom_series", "files": list(dicom_files)}
+			)
+			if normalized_dicom_reference is not None:
+				return normalized_dicom_reference
+
+		for attr_name in ("source_path", "file_path", "path", "m_source_path"):
+			path_value = getattr(obj, attr_name, None)
+			if isinstance(path_value, str) and path_value.strip():
+				return Parser._normalize_source_reference(
+					{"kind": "file", "path": path_value}
+				)
+
+		return None
+
+	@staticmethod
+	def mark_loaded_from_path(obj, path):
+		"""Record one file-based origin for freshly loaded nodes lacking their own source."""
+		return Parser.set_source_reference(
+			obj,
+			{"kind": "file", "path": path},
+			overwrite_existing=False,
+		)
+
+	@staticmethod
+	def mark_saved_to_path(obj, path):
+		"""Record one latest saved location for an object subtree."""
+		return Parser.set_source_reference(obj, {"kind": "file", "path": path})
+
+	@staticmethod
+	def clear_save_warnings(obj):
+		"""Remove accumulated save warnings from an object subtree."""
+		for node in Parser._iter_source_tracked_objects(obj):
+			if hasattr(node, "_save_warnings"):
+				node._save_warnings = []
+
+	@staticmethod
+	def add_save_warning(obj, message):
+		"""Append one save warning to an object subtree."""
+		message = str(message).strip()
+		if not message:
+			return
+		for node in Parser._iter_source_tracked_objects(obj):
+			warnings = list(getattr(node, "_save_warnings", []))
+			if message not in warnings:
+				warnings.append(message)
+			node._save_warnings = warnings
+
+	@staticmethod
+	def consume_save_warnings(obj):
+		"""Return and clear save warnings collected on an object subtree."""
+		collected = []
+		seen = set()
+		for node in Parser._iter_source_tracked_objects(obj):
+			for message in getattr(node, "_save_warnings", []):
+				if message in seen:
+					continue
+				seen.add(message)
+				collected.append(message)
+			if hasattr(node, "_save_warnings"):
+				node._save_warnings = []
+		return collected
 
 	@staticmethod
 	def get_save_parser_class(obj, path):
@@ -155,6 +324,11 @@ class Parser(QObject):
 
 	@classmethod
 	def supports_save_progress(cls):
+		return False
+
+	@classmethod
+	def manages_saved_source_reference(cls):
+		"""Return True when the parser updates source_reference on save by itself."""
 		return False
 
 	@classmethod

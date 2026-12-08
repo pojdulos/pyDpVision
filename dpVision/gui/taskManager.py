@@ -6,6 +6,7 @@ from .progressIndicator import ProgressIndicator
 
 import os
 import threading
+import time
 
 
 class TaskPanel(QWidget):
@@ -64,6 +65,7 @@ class ParserLoadTaskRunner(BaseTaskRunner):
 		)
 		self.file_path = file_path
 		self.parser = parser
+		self.operation_id = None
 		if self.parser is not None:
 			self.parser.progressStarted.connect(self.progressStarted)
 			self.parser.progressValueChanged.connect(self.progressValueChanged)
@@ -98,11 +100,31 @@ class ParserLoadTaskRunner(BaseTaskRunner):
 		self.parser = None
 
 	def _on_finished(self, result):
+		if self.parser is not None:
+			self.operation_id = getattr(self.parser,
+				"_last_import_operation_id", None)
+		operation_id = None
+		if result is not None:
+			try:
+				from ..performance import object_operation_id, log_event
+				operation_id = object_operation_id(result) or self.operation_id
+			except (ImportError, TypeError):
+				pass
 		if result is not None and Parser.get_source_reference(result) is None:
 			Parser.mark_loaded_from_path(result, self.file_path)
 		if result is not None and not self.file_path.lower().endswith((".atmdl", ".dpw")):
 			from ..externalPersistence import record_loaded_external_baseline
-			record_loaded_external_baseline(result)
+			started = time.perf_counter()
+			if operation_id:
+				log_event(operation_id, "FINGERPRINT_BEGIN", source=self.file_path,
+				          object_id=id(result), object_type=type(result).__name__)
+			try:
+				record_loaded_external_baseline(result)
+			finally:
+				if operation_id:
+					log_event(operation_id, "FINGERPRINT_COMPLETE", source=self.file_path,
+					          object_id=id(result),
+					          duration_seconds=time.perf_counter() - started)
 		self.finished.emit(result)
 
 	def _on_failed(self):
@@ -413,9 +435,19 @@ class Task(QObject):
 		self.indicator.setText(self._format_text(text))
 
 	def _on_finished(self, result):
+		if self.state in ("cancelling", "cancelled"):
+			self.state = "cancelled"
+			self.cancelled.emit()
+			return
+		self.state = "finished"
 		self.finished.emit(result)
 
 	def _on_failed(self, error):
+		if self.state in ("cancelling", "cancelled"):
+			self.state = "cancelled"
+			self.cancelled.emit()
+			return
+		self.state = "failed"
 		self.failed.emit(error)
 
 

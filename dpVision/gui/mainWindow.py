@@ -25,6 +25,8 @@ from .taskManager import (
 import os
 import re
 import logging
+import sys
+import uuid
 
 
 MAX_NUMBER_OF_RECENT_FILES = 10
@@ -34,6 +36,34 @@ logger = logging.getLogger(__name__)
 def _default_shell_path(obj, context):
 	"""Format and validate an object source path using ATMDL's shared resolver."""
 	return _default_shell_resolver(obj, context)
+
+
+def _get_e57_import_options(parent):
+	"""Show mode and associated-image choices; return None when cancelled."""
+	labels = ["Spherical (legacy)", "Cartesian - Resident", "Cartesian - Disk-backed"]
+	modes = ["spherical", "cartesian_resident", "cartesian_disk"]
+	selected = AP.settings.value("e57ImportMode", "spherical")
+	index = modes.index(selected) if selected in modes else 0
+	options = QDialog(parent)
+	options.setWindowTitle("E57 import options")
+	form = QVBoxLayout(options)
+	form.addWidget(QLabel("Import mode"))
+	mode_box = QComboBox(options)
+	mode_box.addItems(labels)
+	mode_box.setCurrentIndex(index)
+	form.addWidget(mode_box)
+	form.addWidget(QLabel("Disk-backed authoritative geometry is currently read-only."))
+	use_color_image = QCheckBox("Use associated color image if available", options)
+	use_color_image.setChecked(AP.settings.value(
+		"e57UseAssociatedColorImage", True, type=bool))
+	form.addWidget(use_color_image)
+	buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, options)
+	buttons.accepted.connect(options.accept)
+	buttons.rejected.connect(options.reject)
+	form.addWidget(buttons)
+	if options.exec_() != QDialog.Accepted:
+		return None
+	return modes[mode_box.currentIndex()], use_color_image.isChecked()
 
 
 class _WorkspaceLoadDialog(QDialog):
@@ -91,6 +121,27 @@ class MainWindow(QMainWindow):
 		self.actionNewMultiview = QAction("Workspace multiview (XY, XZ, YZ, 3D)", self)
 		self.menuNew.addAction(self.actionNewMultiview)
 		self.actionNewMultiview.triggered.connect(self.createMultiview)
+		self.actionFixedViewSplats = QAction("Render splats in fixed multiview panels", self)
+		self.actionFixedViewSplats.setCheckable(True)
+		self.actionFixedViewSplats.setChecked(AP.settings.value(
+			"render/splatsInFixedViews", False, type=bool))
+		self.actionFixedViewSplats.setToolTip(
+			"By default fixed XY, XZ and YZ panels render SphereGrid splats as points.")
+		self.menuWindows.addAction(self.actionFixedViewSplats)
+		self.actionFixedViewSplats.toggled.connect(self._set_fixed_view_splats)
+		self.actionPerformanceDebug = QAction("Enable DEBUG performance logging", self)
+		self.actionPerformanceDebug.setCheckable(True)
+		self.actionPerformanceDebug.setChecked(AP.settings.value(
+			"diagnostics/performanceDebug", False, type=bool))
+		self.menuWindows.addAction(self.actionPerformanceDebug)
+		self.actionPerformanceDebug.toggled.connect(self._set_performance_debug_logging)
+		self._performance_log_handler = None
+		self._performance_log_path = None
+		self._performance_session_id = uuid.uuid4().hex
+		self.actionOpenPerformanceLog = QAction("Open performance log", self)
+		self.actionOpenPerformanceLog.triggered.connect(self._open_performance_log)
+		self.menuWindows.addAction(self.actionOpenPerformanceLog)
+		self._set_performance_debug_logging(self.actionPerformanceDebug.isChecked())
 		self._build_navigation_toolbar()
 		self.action_File_SaveAs.triggered.connect(self.fileSave)
 		self.actionSaveWorkspace.triggered.connect(self.saveWorkspace)
@@ -165,6 +216,84 @@ class MainWindow(QMainWindow):
 	# 		# Tryb developerski
 	# 		ui_path = os.path.join(os.path.dirname(__file__), 'forms/mainWindow.ui')
 	# 	uic.loadUi(ui_path, self)
+
+	def _set_fixed_view_splats(self, enabled):
+		"""Persist the viewer-local fixed-projection splat override."""
+		AP.settings.setValue("render/splatsInFixedViews", bool(enabled))
+		AP.updateAllViews()
+
+	def _set_performance_debug_logging(self, enabled):
+		"""Enable correlated performance DEBUG records in the application log."""
+		import logging
+		from logging.handlers import RotatingFileHandler
+		from PyQt5.QtCore import QStandardPaths
+		from pathlib import Path
+		AP.settings.setValue("diagnostics/performanceDebug", bool(enabled))
+		logger_names = ("dpVision.performance", "dpVision.fingerprint")
+		if enabled and self._performance_log_handler is None:
+			log_dir = Path(QStandardPaths.writableLocation(
+				QStandardPaths.AppDataLocation)) / "logs"
+			log_dir.mkdir(parents=True, exist_ok=True)
+			log_path = log_dir / "performance.log"
+			self._performance_log_path = log_path
+			handler = RotatingFileHandler(str(log_path), maxBytes=5_000_000,
+				backupCount=3, encoding="utf-8")
+			handler.setLevel(logging.DEBUG)
+			handler.setFormatter(logging.Formatter(
+				"%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+			states = {}
+			for name in logger_names:
+				child_logger = logging.getLogger(name)
+				states[name] = (child_logger.level, child_logger.propagate)
+				child_logger.setLevel(logging.DEBUG)
+				child_logger.propagate = False
+				child_logger.addHandler(handler)
+			self._performance_logger_states = states
+			self._performance_log_handler = handler
+			import os
+			logger = logging.getLogger("dpVision.performance")
+			logger.debug("APP_SESSION %s", {
+				"session_id": self._performance_session_id,
+				"revision_or_version": os.environ.get(
+					"PYDPVISION_REVISION", __version__),
+				"process_id": os.getpid(),
+				"log_path": str(log_path.resolve()),
+				"debug_enabled": True,
+				"application_name": QApplication.applicationName(),
+				"organization_name": QApplication.organizationName(),
+				"argv0": os.path.abspath(sys.argv[0]) if sys.argv else None,
+				"handler": type(handler).__name__,
+				"handler_path": str(Path(handler.baseFilename).resolve()),
+				"app_data_location": str(log_dir.parent.resolve()),
+				"logger_levels": {name: logging.getLogger(name).getEffectiveLevel()
+								  for name in logger_names},
+			})
+			self.statusBar.showMessage(
+				f"Performance DEBUG enabled | session {self._performance_session_id} | "
+				f"log: {log_path.resolve()}", 30000)
+		elif not enabled and self._performance_log_handler is not None:
+			for name in logger_names:
+				child_logger = logging.getLogger(name)
+				child_logger.removeHandler(self._performance_log_handler)
+				level, propagate = self._performance_logger_states[name]
+				child_logger.setLevel(level)
+				child_logger.propagate = propagate
+			self._performance_log_handler.close()
+			self._performance_log_handler = None
+			self._performance_logger_states = None
+			self.statusBar.showMessage("Performance DEBUG logging disabled", 5000)
+
+	def _open_performance_log(self):
+		"""Open the configured log file in the platform's default text viewer."""
+		from PyQt5.QtCore import QStandardPaths, QUrl
+		from PyQt5.QtGui import QDesktopServices
+		from pathlib import Path
+		log_path = self._performance_log_path
+		if log_path is None:
+			log_path = (Path(QStandardPaths.writableLocation(
+				QStandardPaths.AppDataLocation)) / "logs" / "performance.log")
+		log_path.parent.mkdir(parents=True, exist_ok=True)
+		QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_path)))
 
 	def closeEvent(self, event):
 		if getattr(self, "_close_decision_pending", False):
@@ -562,9 +691,21 @@ class MainWindow(QMainWindow):
 		if not os.path.exists(fileName):
 			print(f"File not exists: {fileName}")
 			return False
+		e57_mode = None
+		if fileName.lower().endswith(".e57"):
+			choices = _get_e57_import_options(self)
+			if choices is None:
+				return None
+			e57_mode, use_color_image = choices
+			AP.settings.setValue("e57ImportMode", e57_mode)
+			AP.settings.setValue("e57UseAssociatedColorImage", use_color_image)
 		runner = ParserLoadTaskRunner(fileName, parent=self.taskManager)
 		if runner.parser is None:
 			return False
+		if e57_mode is not None:
+			runner.parser.mode = e57_mode
+			runner.parser.use_associated_color_image = use_color_image
+			runner.import_mode = e57_mode
 
 		def handle_success(obj):
 			if obj:
@@ -588,7 +729,19 @@ class MainWindow(QMainWindow):
 				print(f"{obj.info()}")
 
 				self.workspace.m_data.append(tra)
+				operation_id = runner.operation_id
+				if operation_id:
+					from ..performance import register_object_operation
+					register_object_operation(tra, operation_id)
 				self.dock["workspace"].addNewItem(tra)
+				if operation_id:
+					from ..performance import log_event
+					log_event(operation_id, "SCENE_ATTACHED",
+					          scene_root_type=type(tra).__name__,
+					          object_id=id(tra), source=os.path.abspath(fileName),
+					          mode=getattr(runner, "import_mode", "unknown"),
+					          viewer_ids=[id(viewer) for viewer in self.allGLViewers()])
+					log_event(operation_id, "IMPORT_COMPLETE", outcome="success")
 				self.update_recent_files(fileName)
 				from ..globals import AP
 				AP.updateAllViews()
@@ -632,7 +785,7 @@ class MainWindow(QMainWindow):
 		action = self.sender()
 		if action:
 			fileName = action.data()
-			if not self.load_file(fileName):
+			if self.load_file(fileName) is False:
 				self.remove_from_recent_files(fileName)
 
 	def stereoscopyOff(self):
@@ -1261,6 +1414,8 @@ class MainWindow(QMainWindow):
 		def handle_error(_error):
 			warnings = Parser.consume_save_warnings(obj)
 			message = "The object could not be saved in the selected format."
+			if _error:
+				message += f"\n\n{_error}"
 			if warnings:
 				message += "\n\n" + "\n\n".join(warnings)
 			QMessageBox.warning(self, "Save as...", message)

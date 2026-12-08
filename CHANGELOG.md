@@ -2,6 +2,12 @@
 
 Public version numbering continues from the original 1.0.0 baseline.
 
+## [1.75.0] - Introduce organized scan geometry and memory-efficient E57 processing
+
+- Add organized scan geometry with authoritative Cartesian coordinates, source record masks and faithful E57 import/export.
+- Support Cartesian resident and temporary disk-backed storage, bounded decoding, associated color images and GUI import modes.
+- Improve scan navigation, splat footprints and rendering policy; add performance logging and production E57 regression fixtures.
+
 ## [1.66.0] - Introduce multiview visualization and advanced camera navigation
 
 - Add camera-relative navigation, WBOIT resource lifecycle management and a production multiview layout with orthographic and 3D views.

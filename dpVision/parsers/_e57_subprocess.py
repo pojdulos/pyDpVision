@@ -13,7 +13,74 @@ Uzycie:
 import sys
 import os
 import json
+import time
 import numpy as np
+try:
+    from .e57_color_image import load_associated_color_jpeg
+except ImportError:  # standalone subprocess execution places this directory on sys.path
+    from e57_color_image import load_associated_color_jpeg
+
+DEBUG_COLOR_SOURCE = False
+
+
+def _performance_event(name, **details):
+    """Forward measured subprocess phase durations to the parent parser."""
+    print("PERF:" + json.dumps({"event": str(name),
+          "process_id": os.getpid(), **details}, sort_keys=True), flush=True)
+
+
+def _timed_read(e57, scan_index, *, raw=False, **kwargs):
+    """Read one scan payload and report the actual pye57 call duration."""
+    started = time.perf_counter()
+    data = (e57.read_scan_raw(scan_index) if raw else
+            e57.read_scan(scan_index, **kwargs))
+    first = next(iter(data.values()), ())
+    try:
+        record_count = len(first)
+    except TypeError:
+        record_count = None
+    _performance_event("RECORD_DECODE_COMPLETE", scan_index=int(scan_index),
+                       read_method="read_scan_raw" if raw else "read_scan",
+                       record_count=record_count,
+                       duration_seconds=time.perf_counter() - started)
+    return data
+
+
+def _log_legacy_color_source(scan_index, source, rgb, selected, **details):
+    """Report source selection; compute optional statistics in bounded row blocks."""
+    if rgb is None:
+        channels = {"dtype": None, "shape": None}
+    else:
+        channels = {"dtype": str(rgb.dtype), "shape": list(rgb.shape)}
+    if DEBUG_COLOR_SOURCE and rgb is not None and rgb.ndim == 3:
+        minimum = np.full(3, 255, dtype=np.uint8)
+        maximum = np.zeros(3, dtype=np.uint8)
+        equal = np.zeros(3, dtype=np.int64)
+        chromatic = count = 0
+        for start in range(0, rgb.shape[0], 256):
+            stop = min(rgb.shape[0], start + 256)
+            block = rgb[start:stop]
+            mask = selected[start:stop] if selected is not None else None
+            samples = block.reshape(-1, 3) if mask is None else block[mask]
+            if not len(samples):
+                continue
+            minimum = np.minimum(minimum, samples.min(axis=0))
+            maximum = np.maximum(maximum, samples.max(axis=0))
+            equal += [np.count_nonzero(samples[:, 0] == samples[:, 1]),
+                      np.count_nonzero(samples[:, 0] == samples[:, 2]),
+                      np.count_nonzero(samples[:, 1] == samples[:, 2])]
+            chromatic += int(np.count_nonzero(np.logical_or(
+                samples[:, 0] != samples[:, 1], samples[:, 0] != samples[:, 2])))
+            count += len(samples)
+        channels.update({"minimum": minimum.astype(int).tolist() if count else None,
+                         "maximum": maximum.astype(int).tolist() if count else None,
+                         "chromatic_samples": chromatic, "sample_count": count,
+                         "chromatic_fraction": chromatic / count if count else 0.0,
+                         "equal_channel_counts": dict(zip(
+                             ("red_green", "red_blue", "green_blue"), equal.tolist()))})
+    record = {"scan_index": int(scan_index), "source": source,
+              "channels": channels, **details}
+    print("STATUS:COLOR_SOURCE:" + json.dumps(record, sort_keys=True), flush=True)
 
 
 def _pose_rotation_matrix(header):
@@ -262,36 +329,6 @@ def _process_spherical(header, raw, prefix, arrays):
     return meta
 
 
-def _try_load_color_jpg(e57_path, idx, n_scans, rows, cols):
-    stem = os.path.splitext(os.path.basename(e57_path))[0]
-    dirpath = os.path.dirname(os.path.abspath(e57_path))
-
-    candidates = [
-        os.path.join(dirpath, f"{stem}_{idx}_color.jpg"),
-        os.path.join(dirpath, f"{stem}_color.jpg"),
-    ]
-
-    for path in candidates:
-        if not os.path.isfile(path):
-            continue
-        try:
-            from PIL import Image
-            img = Image.open(path).convert('RGB')
-            w_img, h_img = img.size
-            if (w_img == cols and h_img == rows) or (w_img == cols - 1 and h_img == rows - 1):
-                if w_img == cols - 1:
-                    print(f"STATUS:  Color JPG: rozm. {img.size} = skan-1xskan-1 (piksele miedzy punktami)", flush=True)
-            else:
-                print(f"STATUS:  Color JPG: resize {img.size} -> ({cols}x{rows})", flush=True)
-                img = img.resize((cols, rows), Image.BILINEAR)
-            rgb = np.array(img, dtype=np.uint8)
-            print(f"STATUS:  Color JPG wczytany: {os.path.basename(path)} {rgb.shape}", flush=True)
-            return rgb
-        except Exception as exc:
-            print(f"STATUS:  Blad wczytywania color JPG {os.path.basename(path)}: {exc}", flush=True)
-    return None
-
-
 def _process_point_cloud(data, origin, prefix, arrays):
     x = np.asarray(data['cartesianX'], dtype=np.float32)
     y = np.asarray(data['cartesianY'], dtype=np.float32)
@@ -375,12 +412,18 @@ def main():
 
     e57_path = sys.argv[1]
     npz_path = sys.argv[2]
+    global DEBUG_COLOR_SOURCE
+    use_color_image = "--no-associated-color-image" not in sys.argv[3:]
+    DEBUG_COLOR_SOURCE = "--debug-color-source" in sys.argv[3:]
 
     import pye57
 
     print(f"STATUS:Otwieram {os.path.basename(e57_path)}...", flush=True)
+    open_started = time.perf_counter()
     e57 = pye57.E57(e57_path)
     n_scans = e57.scan_count
+    _performance_event("SOURCE_METADATA_READY", scan_count=int(n_scans),
+                       metadata_open_seconds=time.perf_counter() - open_started)
     print(f"STATUS:{n_scans} skan(ow)", flush=True)
 
     arrays = {}
@@ -391,7 +434,12 @@ def main():
         print(f"PROGRESS:{int(idx / n_scans * 90)}", flush=True)
         print(f"STATUS:Skan {idx+1}/{n_scans}...", flush=True)
 
+        metadata_started = time.perf_counter()
         header = e57.get_header(idx)
+        _performance_event("SCAN_METADATA_READY", scan_index=int(idx),
+                           metadata_seconds=time.perf_counter() - metadata_started,
+                           point_count=int(header.point_count),
+                           point_fields=sorted(header.point_fields))
         prefix = f"scan_{idx}"
 
         t_pose, R_pose = _log_and_get_pose(header, idx)
@@ -417,18 +465,18 @@ def main():
         if is_structured:
             try:
                 if coord_sys == 'spherical':
-                    raw = e57.read_scan_raw(idx)
+                    raw = _timed_read(e57, idx, raw=True)
                     if 'sphericalRange' in raw and 'sphericalAzimuth' in raw:
                         meta = _process_spherical(header, raw, prefix, arrays)
                     else:
-                        data = e57.read_scan(idx, intensity=True, colors=True,
-                                             row_column=True, transform=False,
-                                             ignore_missing_fields=True)
+                        data = _timed_read(e57, idx, intensity=True, colors=True,
+                                           row_column=True, transform=False,
+                                           ignore_missing_fields=True)
                         meta = _process_cartesian(header, data, prefix, arrays)
                 else:
-                    data = e57.read_scan(idx, intensity=True, colors=True,
-                                         row_column=True, transform=False,
-                                         ignore_missing_fields=True)
+                    data = _timed_read(e57, idx, intensity=True, colors=True,
+                                       row_column=True, transform=False,
+                                       ignore_missing_fields=True)
                     meta = _process_cartesian(header, data, prefix, arrays)
             except Exception as exc:
                 import traceback
@@ -438,8 +486,8 @@ def main():
 
         if meta is None:
             try:
-                data = e57.read_scan(idx, intensity=True, colors=True,
-                                     transform=False, ignore_missing_fields=True)
+                data = _timed_read(e57, idx, intensity=True, colors=True,
+                                   transform=False, ignore_missing_fields=True)
                 meta = _process_point_cloud(data, [0.0, 0.0, 0.0], prefix, arrays)
             except Exception as exc:
                 import traceback
@@ -460,10 +508,63 @@ def main():
         if meta is not None and meta.get('type') == 'sphere_grid':
             rows_m = meta['rows']
             cols_m = meta['cols']
-            jpg_rgb = _try_load_color_jpg(e57_path, idx, n_scans, rows_m, cols_m)
+            rgb_key = f'{prefix}_rgb'
+            point_rgb = arrays.get(rgb_key)
+            point_fields = set(header.point_fields)
+            has_point_rgb = all(name in point_fields for name in
+                                ('colorRed', 'colorGreen', 'colorBlue'))
+            range_map = arrays[f'{prefix}_range_map']
+            selected = np.isfinite(range_map)
+            _log_legacy_color_source(
+                idx, 'e57_point_records' if has_point_rgb and point_rgb is not None
+                else 'no_point_rgb', point_rgb, selected,
+                source_path=os.path.abspath(e57_path),
+                point_rgb_fields_present=has_point_rgb,
+                point_fields=sorted(point_fields),
+                decoded_representation='pye57.read_scan colors=True' if coord_sys != 'spherical'
+                else 'pye57.read_scan_raw',
+                selected_cells=int(selected.sum()) if DEBUG_COLOR_SOURCE else None)
+            image_started = time.perf_counter()
+            jpg_rgb, color_provenance = (load_associated_color_jpeg(
+                e57_path, idx, rows_m, cols_m) if use_color_image else
+                (None, {"source": "embedded_e57_point_rgb" if point_rgb is not None else "none"}))
+            _performance_event("ASSOCIATED_IMAGE_LOOKUP_DECODE_COMPLETE",
+                               scan_index=int(idx),
+                               duration_seconds=time.perf_counter() - image_started,
+                               source=color_provenance.get("source"),
+                               filename=color_provenance.get("filename"),
+                               layout=color_provenance.get("layout"))
             if jpg_rgb is not None:
                 arrays[f'{prefix}_rgb'] = jpg_rgb
                 meta['has_rgb'] = True
+                _log_legacy_color_source(
+                    idx, 'external_jpeg_override', jpg_rgb,
+                    np.ones(jpg_rgb.shape[:2], dtype=bool),
+                    source_path=os.path.abspath(e57_path),
+                    overridden_point_rgb='e57_point_records' if point_rgb is not None else 'none',
+                    image_filename=color_provenance.get("filename"),
+                    image_dimensions=color_provenance.get("source_dimensions"),
+                    image_layout=color_provenance.get("layout"),
+                    mapping_policy=color_provenance.get("mapping_policy"),
+                    selected_cells=(int(jpg_rgb.shape[0] * jpg_rgb.shape[1])
+                                    if DEBUG_COLOR_SOURCE else None))
+                color_provenance["embedded_point_rgb_present"] = point_rgb is not None
+                color_provenance["embedded_point_rgb_retained"] = False
+                meta['color_provenance'] = color_provenance
+            else:
+                _log_legacy_color_source(
+                    idx, 'e57_point_records' if point_rgb is not None else 'none',
+                    point_rgb, selected,
+                    source_path=os.path.abspath(e57_path),
+                    external_jpeg_candidates_checked=True,
+                    external_jpeg_found=False,
+                    external_jpeg_errors=color_provenance.get("errors", []),
+                    selected_cells=int(selected.sum()) if DEBUG_COLOR_SOURCE else None)
+                meta['color_provenance'] = {
+                    "source": "embedded_e57_point_rgb" if point_rgb is not None else "none",
+                    "mapping_policy": "source_record_indices",
+                    **{key: value for key, value in color_provenance.items()
+                       if key in ("errors", "candidates_checked")}}
 
         scan_metas.append(meta)
         scan_labels.append(scan_label)
@@ -477,11 +578,15 @@ def main():
     }
 
     print("STATUS:Zapisuje wyniki...", flush=True)
+    storage_started = time.perf_counter()
     np.savez_compressed(
         npz_path,
         meta=np.array(json.dumps(root_meta), dtype=object),
         **arrays
     )
+    _performance_event("LEGACY_STORAGE_COMPLETE",
+                       storage_seconds=time.perf_counter() - storage_started,
+                       scan_count=int(len(scan_metas)))
 
     print("PROGRESS:100", flush=True)
     print("DONE", flush=True)

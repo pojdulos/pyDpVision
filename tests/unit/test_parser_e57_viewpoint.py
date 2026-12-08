@@ -72,5 +72,6 @@ def test_spheregrid_local_radial_origin_remains_available(tmp_path):
 	scan_transform = root.children()[0]
 	grid = scan_transform.children()[0]
 	assert isinstance(grid, SphereGrid)
+	assert grid.geometry_mode == SphereGrid.REGULAR_SPHERICAL
 	assert np.array_equal(grid.origin, [1.0, 2.0, 3.0])
 	assert np.allclose(grid.getGlobalTransformation(), scan_transform.toNumPy())

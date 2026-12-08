@@ -6,6 +6,12 @@ Created on Sat Nov 25 13:15:53 2023
 """
 
 from .baseObject import BaseObject
+import logging
+import time
+import threading
+
+_perf_logger = logging.getLogger("dpVision.performance")
+_bounds_local = threading.local()
 
 
 class Object(BaseObject):
@@ -109,7 +115,29 @@ class Object(BaseObject):
 		return False, None, None
 
 	def getHierarchyBB(self):
+		"""Return cached hierarchy bounds and measure this existing call when enabled."""
+		depth = getattr(_bounds_local, "depth", 0)
+		_bounds_local.depth = depth + 1
+		try:
+			return self._get_hierarchy_bb()
+		finally:
+			_bounds_local.depth = depth
+
+	def _get_hierarchy_bb(self):
+		operation_id = None
+		started = None
+		if _perf_logger.isEnabledFor(logging.DEBUG):
+			from .performance import object_operation_id
+			operation_id = object_operation_id(self)
+			if operation_id:
+				started = time.perf_counter()
 		if not self._dirty and self._cached_bb is not None:
+			if started is not None:
+				from .performance import log_event
+				log_event(operation_id, "BOUNDS_READY", object_type=type(self).__name__,
+				          object_id=id(self), object_label=self.label,
+				          nesting_depth=max(0, getattr(_bounds_local, "depth", 1) - 1),
+				          cached=True, elapsed_call_seconds=time.perf_counter() - started)
 			return self._cached_bb
 
 		bb = self._merge_bb(None, self.getLocalBB())
@@ -122,6 +150,12 @@ class Object(BaseObject):
 
 		self._cached_bb = bb
 		self._dirty = False
+		if started is not None:
+			from .performance import log_event
+			log_event(operation_id, "BOUNDS_READY", object_type=type(self).__name__,
+			          object_id=id(self), object_label=self.label,
+			          nesting_depth=max(0, getattr(_bounds_local, "depth", 1) - 1),
+			          cached=False, elapsed_call_seconds=time.perf_counter() - started)
 		return self._cached_bb
 
 	# def getBB(self):

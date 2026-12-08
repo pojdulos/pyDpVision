@@ -123,6 +123,15 @@ class DockWidgetProperties(QDockWidget):
 			self.m_widget.updateProperties()
 		self.update()
 
+	def updateCameraPose(self):
+		"""Refresh only the active viewer's read-only camera pose values."""
+		if self.m_widget is None:
+			return
+		for widget in [self.m_widget] + self.m_widget.findChildren(QWidget):
+			update_pose = getattr(widget, "updateCameraPose", None)
+			if callable(update_pose):
+				update_pose()
+
 	def isShowingViewer(self, viewer):
 		"""Return whether the current composite panel contains this viewer's controls."""
 		widgets = [self.m_widget] + self.m_widget.findChildren(QWidget)

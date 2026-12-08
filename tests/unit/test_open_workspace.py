@@ -340,24 +340,25 @@ def test_task_framework_queued_and_running_cancel_update_workspace_runner_state(
 	task_manager.set_kind_limit("load", 1)
 	running_runner = WorkspaceLoadTaskRunner(str(path), parent=task_manager)
 	running_task = task_manager.start_runner(running_runner, kind="load")
-	finished = threading.Event()
 	results = []
-	# Add an observer to the task manager's real result callback boundary.
-	running_task.finished.connect(lambda result: (results.append(result), finished.set()))
+	cancelled = threading.Event()
+	running_task.finished.connect(lambda result: results.append(result))
+	running_task.cancelled.connect(cancelled.set)
 	assert started.wait(5)
 	running_task.cancel()
 	assert running_task.state == "cancelling"
 	assert running_runner.is_cancelled()
 	release.set()
 	deadline = time.monotonic() + 5
-	while not finished.is_set() and time.monotonic() < deadline:
+	while not cancelled.is_set() and time.monotonic() < deadline:
 		qt_app.processEvents()
 		time.sleep(0.01)
-	assert finished.is_set()
+	assert cancelled.is_set()
+	assert running_task.state == "cancelled"
 	assert running_runner.is_cancelled()
 	assert task_manager._tasks == []
 	assert task_manager._queue == []
-	assert len(results) == 1
+	assert results == []
 
 	main_window.close()
 	main_window.deleteLater()

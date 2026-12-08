@@ -80,6 +80,9 @@ class Camera:
 class GLViewer(QOpenGLWidget):
 	ORTHO_VIEW_SIZE_MIN = 1e-6
 	ORTHO_VIEW_SIZE_MAX = 1e12
+	OBSERVER_FOV_MIN_DEG = 5.0
+	OBSERVER_FOV_MAX_DEG = 120.0
+	OBSERVER_FOV_PER_DETENT = 0.9
 	class NavigationMode(Enum):
 		ORBIT = "orbit"
 		LOOK_AROUND = "look_around"
@@ -136,6 +139,7 @@ class GLViewer(QOpenGLWidget):
 		self._scan_reference_up_workspace = np.array([0.0, 0.0, 1.0])
 		self.movement_scale = 200.0
 		self.movement_speed = 1.0
+		self._projection_reference_distance = 200.0
 		self.near_plane_mm = 10.0
 		self._scene_workspace_corners = None
 
@@ -300,25 +304,21 @@ class GLViewer(QOpenGLWidget):
 		if workspace is None:
 			return
 		from ..mesh import Mesh
+		from ..sphereGrid import SphereGrid
 		for obj in workspace._get_all_objects_recursive():
 			if isinstance(obj, Mesh):
 				obj._forget_context_resources(context_id)
+			elif isinstance(obj, SphereGrid):
+				obj._forget_context_resources(context_id)
 
 	def recalcView(self):
-		if (self._fAspect >= 1.0):
-			if (self._projection == GLViewer.Projection.ORTHOGONAL):
-				self._top = self._dOrthoViewSize
-			else:
-				self._top = self._near * tan(pi * self._dViewingAngle / 360.0)
-
+		if self._projection == GLViewer.Projection.ORTHOGONAL:
+			# viewSize is always the vertical half-extent; aspect changes width only.
+			self._top = self._dOrthoViewSize
 			self._right = self._fAspect * self._top
 		else:
-			if (self._projection == GLViewer.Projection.ORTHOGONAL):
-				self._right = self._dOrthoViewSize
-			else:
-				self._right = self._near * tan(pi * self._dViewingAngle / 360.0)
-			
-			self._top = self._right / self._fAspect
+			self._top = self._near * tan(pi * self._dViewingAngle / 360.0)
+			self._right = self._fAspect * self._top
 	
 		self._bottom = -self._top
 		self._left = -self._right
@@ -360,31 +360,56 @@ class GLViewer(QOpenGLWidget):
 		self.update()
 		self._refresh_active_viewer_properties()
 
-	def set_display_unit(self, unit):
-		"""Change coordinate representation while preserving the rendered view."""
+	@staticmethod
+	def preserve_view_when_changing_units_setting():
+		"""Read the persisted camera preference, defaulting to legacy behavior."""
+		settings = AP.settings
+		if settings is None:
+			return True
+		value = settings.value("camera/preserveViewWhenChangingUnits", True)
+		if isinstance(value, str):
+			return value.strip().lower() not in ("0", "false", "no", "off", "")
+		return bool(value)
+
+	@staticmethod
+	def set_preserve_view_when_changing_units_setting(enabled):
+		"""Persist the application-wide camera unit-switching preference."""
+		if AP.settings is not None:
+			AP.settings.setValue("camera/preserveViewWhenChangingUnits", bool(enabled))
+
+	def set_display_unit(self, unit, preserve_view=None):
+		"""Change the camera display unit, optionally keeping its view unchanged.
+
+		When ``preserve_view`` is false, camera values remain numerically
+		unchanged and the visible magnification changes with the display unit.
+		"""
 		new_scale = millimeters_to_display_scale(unit)
 		old_scale = millimeters_to_display_scale(self.display_unit)
 		if new_scale == old_scale:
 			return
-		ratio = new_scale / old_scale
-		camera_pos = np.asarray(self._camera.pos, dtype=np.float64) * ratio
-		camera_dir = np.asarray(self._camera.dir, dtype=np.float64) * ratio
-		translation = np.asarray(self.transform.getTranslation(), dtype=np.float64) * ratio
-		lengths = np.asarray((self._near, self._far, self._dOrthoViewSize,
-		                      self.movement_scale, self._dCurrentViewSize,
-		                      self._dDefaultViewSize), dtype=np.float64) * ratio
-		if (not np.isfinite(ratio) or ratio <= 0.0 or
-				not np.isfinite(camera_pos).all() or not np.isfinite(camera_dir).all() or
-				not np.isfinite(translation).all() or not np.isfinite(lengths).all() or
-				lengths[0] <= 0.0 or lengths[1] <= lengths[0] or np.any(lengths[2:] <= 0.0)):
-			raise NavigationRejected("display-unit conversion exceeds the supported range")
-		self._camera.pos = camera_pos.tolist()
-		self._camera.dir = camera_dir.tolist()
-		self.transform.m_translation[:] = translation
-		self.transform.matrix[:3, 3] = translation
-		(self._near, self._far, self._dOrthoViewSize,
-		 self.movement_scale, self._dCurrentViewSize,
-		 self._dDefaultViewSize) = lengths.tolist()
+		if preserve_view is None:
+			preserve_view = self.preserve_view_when_changing_units_setting()
+		if preserve_view:
+			ratio = new_scale / old_scale
+			camera_pos = np.asarray(self._camera.pos, dtype=np.float64) * ratio
+			camera_dir = np.asarray(self._camera.dir, dtype=np.float64) * ratio
+			translation = np.asarray(self.transform.getTranslation(), dtype=np.float64) * ratio
+			lengths = np.asarray((self._near, self._far, self._dOrthoViewSize,
+			                      self.movement_scale, self._dCurrentViewSize,
+			                      self._dDefaultViewSize,
+			                      self._projection_reference_distance), dtype=np.float64) * ratio
+			if (not np.isfinite(ratio) or ratio <= 0.0 or
+					not np.isfinite(camera_pos).all() or not np.isfinite(camera_dir).all() or
+					not np.isfinite(translation).all() or not np.isfinite(lengths).all() or
+					lengths[0] <= 0.0 or lengths[1] <= lengths[0] or np.any(lengths[2:] <= 0.0)):
+				raise NavigationRejected("display-unit conversion exceeds the supported range")
+			self._camera.pos = camera_pos.tolist()
+			self._camera.dir = camera_dir.tolist()
+			self.transform.m_translation[:] = translation
+			self.transform.matrix[:3, 3] = translation
+			(self._near, self._far, self._dOrthoViewSize,
+			 self.movement_scale, self._dCurrentViewSize,
+			 self._dDefaultViewSize, self._projection_reference_distance) = lengths.tolist()
 		self.display_unit = unit
 		self.recalcView()
 		self.update()
@@ -410,23 +435,22 @@ class GLViewer(QOpenGLWidget):
 		self._dCurrentViewSize = size
 		if self.navigation_mode == GLViewer.NavigationMode.ORBIT:
 			self._camera.pos = [0.0, 0.0, size]
-			self.movement_scale = size
 		if self._fixed_orientation is not None:
 			eye, up = self._fixed_orientation
 			self._camera.pos = (np.asarray(eye, dtype=float) * size).tolist()
 			self._camera.dir = [0.0, 0.0, 0.0]
 			self._camera.up = list(up)
-		self._dOrthoViewSize = (float(np.clip(
-			size * 0.45, self.ORTHO_VIEW_SIZE_MIN, self.ORTHO_VIEW_SIZE_MAX))
-			if self._fixed_orientation is not None else max(1, round(size * 0.45)))
+		if self._fixed_orientation is not None:
+			self._dOrthoViewSize = float(np.clip(
+				size * 0.45, self.ORTHO_VIEW_SIZE_MIN, self.ORTHO_VIEW_SIZE_MAX))
 		if self.navigation_mode == GLViewer.NavigationMode.LOOK_AROUND and self._fixed_orientation is None:
-			self.movement_scale = size
 			near, far = self._observer_clipping()
 			self._set_clipping(near, far)
 		else:
 			near = max(0.001, size * 0.0005)
 			self._set_clipping(near, max(size * 500.0, near * 2.0))
 		self.update()
+		self._refresh_active_viewer_properties(camera_pose_only=True)
 
 	def resetView(self):
 		"""Restore the viewer's default camera, mode, movement speed and transform."""
@@ -434,6 +458,7 @@ class GLViewer(QOpenGLWidget):
 		self.navigation_mode = GLViewer.NavigationMode.ORBIT
 		self.movement_speed = 1.0
 		self.movement_scale = self._dDefaultViewSize
+		self._projection_reference_distance = self._dDefaultViewSize
 		self._camera.dir = [0.0, 0.0, -1.0]
 		self._camera.up = [0.0, 1.0, 0.0]
 		self.setViewScale(self._dDefaultViewSize)
@@ -441,6 +466,7 @@ class GLViewer(QOpenGLWidget):
 			self.transform.setTranslation(*(-self._fixed_center *
 				millimeters_to_display_scale(self.display_unit)))
 		self.update()
+		self._refresh_active_viewer_properties(camera_pose_only=True)
 
 	def set_navigation_mode(self, mode):
 		"""Change navigation policy without changing the rendered camera view."""
@@ -469,6 +495,7 @@ class GLViewer(QOpenGLWidget):
 		self._camera.pos = new_pos.tolist()
 		self._camera.dir = new_target.tolist()
 		self._set_clipping(near, far)
+		self._refresh_active_viewer_properties(camera_pose_only=True)
 
 	def _observer_clipping(self, eye=None, direction=None):
 		"""Compute clipping from cached bounds without querying scene geometry."""
@@ -660,6 +687,7 @@ class GLViewer(QOpenGLWidget):
 		self._camera.up = new_up.tolist()
 		self._set_clipping(near, far)
 		self.update()
+		self._refresh_active_viewer_properties(camera_pose_only=True)
 
 	def set_reference_up(self, reference_up):
 		"""Set the viewer-local horizon policy without reorienting the camera."""
@@ -734,6 +762,18 @@ class GLViewer(QOpenGLWidget):
 			return None, None
 		return eye.tolist(), forward.tolist()
 
+	def _camera_workspace_direction(self, direction):
+		"""Map a camera-input direction to a normalized Workspace direction."""
+		linear = self.transform.toNumPy()[:3, :3]
+		try:
+			workspace_direction = np.linalg.solve(linear, np.asarray(direction, dtype=float))
+		except (ValueError, np.linalg.LinAlgError):
+			return None
+		length = float(np.linalg.norm(workspace_direction))
+		if not np.isfinite(workspace_direction).all() or not np.isfinite(length) or length <= 1e-12:
+			return None
+		return (workspace_direction / length).tolist()
+
 	def _scene_camera_bounds(self):
 		"""Return scene AABB corners in camera-input coordinates, if nonempty."""
 		linear = self.transform.toNumPy()[:3, :3] * millimeters_to_display_scale(self.display_unit)
@@ -775,34 +815,28 @@ class GLViewer(QOpenGLWidget):
 			fov = np.radians(float(self._dViewingAngle))
 			aspect = max(float(self._fAspect), 1e-6)
 			vertical_half = fov * 0.5
-			horizontal_half = np.arctan(np.tan(vertical_half) * max(1.0, aspect))
-			if aspect < 1.0:
-				vertical_half = np.arctan(np.tan(vertical_half) / aspect)
+			horizontal_half = np.arctan(np.tan(vertical_half) * aspect)
 			right, camera_up, _, backward = self._camera_basis()
 			ortho_size = self._dOrthoViewSize
 			if self._projection == GLViewer.Projection.ORTHOGONAL:
 				half_width = float(np.max(np.abs((corners - center) @ right)))
 				half_height = float(np.max(np.abs((corners - center) @ camera_up)))
-				ortho_size = max(
-					(half_height if aspect >= 1.0 else half_width),
-					(half_width / aspect if aspect >= 1.0 else half_height * aspect),
-					1e-6) * 1.05
+				ortho_size = max(half_height, half_width / aspect, 1e-6) * 1.05
 				distance = max(2.0 * radius, 1.0)
 			else:
 				distance = radius / max(np.sin(min(vertical_half, horizontal_half)), 1e-6) * 1.05
 			new_pos = center + backward * distance
-			movement_scale = max(2.0 * radius, 1e-6)
 			near = max(radius * 0.002, 1e-9)
 			far = max(distance + radius * 1.1, near * 2.0)
 		if (not np.isfinite(center).all() or not np.isfinite(new_pos).all() or
-				not np.isfinite((movement_scale, near, far, ortho_size)).all() or far <= near):
+				not np.isfinite((near, far, ortho_size)).all() or far <= near):
 			return False
 		self._camera.dir = center.tolist()
 		self._camera.pos = new_pos.tolist()
 		self._dOrthoViewSize = float(np.clip(
 			ortho_size, self.ORTHO_VIEW_SIZE_MIN, self.ORTHO_VIEW_SIZE_MAX))
-		self.movement_scale = movement_scale
-		self._dCurrentViewSize = self.movement_scale
+		self._dCurrentViewSize = max(2.0 * radius, 1e-6)
+		self._projection_reference_distance = float(np.linalg.norm(new_pos - center))
 		self._update_observer_clipping()
 		self.update()
 		self._refresh_active_viewer_properties()
@@ -897,10 +931,13 @@ class GLViewer(QOpenGLWidget):
 			radius = 0.5
 		if not np.isfinite(radius):
 			raise NavigationRejected("scene bounds exceed the supported navigation range")
-		movement_scale = max(radius * 2.0, 1e-6)
 		camera_eye = display_point[:3]
-		camera_target = camera_eye + forward_camera * max(radius, 1.0)
-		if not np.isfinite(movement_scale) or not np.isfinite(camera_target).all():
+		reference_depth = self._representative_acquisition_range(
+			obj, global_transform, viewer_mapping, sample_count=4096)
+		if reference_depth is None:
+			reference_depth = max(radius, 1e-6)
+		camera_target = camera_eye + forward_camera * reference_depth
+		if not np.isfinite(camera_target).all():
 			raise NavigationRejected("scan viewpoint exceeds the supported navigation range")
 		near, far = self._observer_clipping(camera_eye, forward_camera)
 		self.reference_up = new_reference_up
@@ -908,15 +945,57 @@ class GLViewer(QOpenGLWidget):
 		self._camera.pos = camera_eye.tolist()
 		self._camera.dir = camera_target.tolist()
 		self._camera.up = camera_up.tolist()
+		if self._projection == GLViewer.Projection.ORTHOGONAL:
+			self._dOrthoViewSize = float(np.clip(
+				reference_depth * tan(pi * self._dViewingAngle / 360.0),
+				self.ORTHO_VIEW_SIZE_MIN, self.ORTHO_VIEW_SIZE_MAX))
 		self.navigation_mode = GLViewer.NavigationMode.LOOK_AROUND
-		self.movement_scale = movement_scale
-		self._dCurrentViewSize = movement_scale
+		self._dCurrentViewSize = max(radius * 2.0, 1e-6)
+		self._projection_reference_distance = reference_depth
 		self._set_clipping(near, far)
 		self.update()
 		self._refresh_active_viewer_properties()
 		update_toolbar = getattr(self.mainWindow, "updateNavigationToolbar", None)
 		if callable(update_toolbar):
 			update_toolbar()
+
+	def _representative_acquisition_range(self, obj, global_transform,
+	                                      viewer_mapping, sample_count=4096):
+		"""Return a bounded median valid range in active camera coordinates."""
+		from ..sphereGrid import SphereGrid
+		from ..pointCloud import PointCloud
+		if isinstance(obj, SphereGrid):
+			valid = np.asarray(obj.validity).reshape(-1)
+			if not valid.size:
+				return None
+			indices = np.linspace(0, valid.size - 1,
+			                      min(int(sample_count), valid.size), dtype=np.int64)
+			indices = indices[valid[indices]]
+			if not indices.size:
+				return None
+			rows, columns = np.unravel_index(indices, obj.shape)
+			points = np.asarray(obj.get_xyz_at_indices(rows, columns), dtype=np.float64)
+			origin = np.asarray(obj.acquisition_origin, dtype=np.float64)
+		elif isinstance(obj, PointCloud):
+			vertices = np.asarray(obj.m_vertices)
+			if vertices.ndim != 2 or vertices.shape[1] != 3 or not len(vertices):
+				return None
+			indices = np.linspace(0, len(vertices) - 1,
+			                      min(int(sample_count), len(vertices)), dtype=np.int64)
+			points = np.asarray(vertices[indices], dtype=np.float64)
+			origin = np.asarray(getattr(
+				obj, "e57_acquisition_origin", (0.0, 0.0, 0.0)), dtype=np.float64)
+		else:
+			return None
+		vectors = points - origin
+		finite = np.isfinite(vectors).all(axis=1)
+		if not finite.any():
+			return None
+		linear = viewer_mapping @ global_transform[:3, :3]
+		camera_vectors = vectors[finite] @ linear.T
+		ranges = np.linalg.norm(camera_vectors, axis=1)
+		ranges = ranges[np.isfinite(ranges) & (ranges > 0.0)]
+		return None if not ranges.size else float(np.median(ranges))
 
 	@staticmethod
 	def can_use_scan_viewpoint(obj):
@@ -950,15 +1029,85 @@ class GLViewer(QOpenGLWidget):
 		self.update()
 		self._refresh_active_viewer_properties()
 
-	def _refresh_active_viewer_properties(self):
+	def set_orthographic_view_size(self, half_height):
+		"""Set the vertical orthographic half-height in viewer units."""
+		half_height = float(half_height)
+		if (not np.isfinite(half_height) or
+			half_height < self.ORTHO_VIEW_SIZE_MIN or
+			half_height > self.ORTHO_VIEW_SIZE_MAX):
+			raise ValueError("orthographic half-height is outside the supported range")
+		self._dOrthoViewSize = half_height
+		self.recalcView()
+		self.update()
+		self._refresh_active_viewer_properties()
+
+	def zoom_observer_fov(self, wheel_delta):
+		"""Optically zoom the observer while keeping its acquisition position fixed."""
+		if not np.isfinite(wheel_delta) or wheel_delta == 0.0:
+			return
+		old_fov = float(self._dViewingAngle)
+		new_fov = float(np.clip(
+			old_fov * (self.OBSERVER_FOV_PER_DETENT ** (float(wheel_delta) / 120.0)),
+			self.OBSERVER_FOV_MIN_DEG, self.OBSERVER_FOV_MAX_DEG))
+		if new_fov == old_fov:
+			return
+		self._dViewingAngle = new_fov
+		self.recalcView()
+		self.update()
+		self._refresh_active_viewer_properties()
+
+	def _projection_reference_depth(self):
+		"""Return the separately stored camera plane depth for projection changes."""
+		depth = float(self._projection_reference_distance)
+		if not np.isfinite(depth) or depth <= 1e-9:
+			depth = float(np.linalg.norm(np.asarray(self._camera.dir, dtype=float)
+									 - np.asarray(self._camera.pos, dtype=float)))
+		if not np.isfinite(depth) or depth <= 1e-9:
+			depth = max(float(self._dCurrentViewSize), 1e-6)
+		return depth
+
+	def set_projection_reference_depth(self, depth):
+		"""Set projection-conversion reference distance in active camera units."""
+		depth = float(depth)
+		if not np.isfinite(depth) or depth <= 0.0:
+			raise ValueError("projection reference depth must be finite and positive")
+		self._projection_reference_distance = depth
+		self._refresh_active_viewer_properties()
+
+	def set_navigation_scale(self, scale):
+		"""Set translation scale independently from scene and projection scales."""
+		scale = float(scale)
+		if not np.isfinite(scale) or scale <= 0.0:
+			raise ValueError("navigation scale must be finite and positive")
+		self.movement_scale = scale
+		self.update()
+		self._refresh_active_viewer_properties()
+
+	def set_navigation_speed(self, speed):
+		"""Set dimensionless navigation speed without changing camera framing."""
+		speed = float(speed)
+		if not np.isfinite(speed) or speed <= 0.0:
+			raise ValueError("navigation speed must be finite and positive")
+		self.movement_speed = speed
+		self._refresh_active_viewer_properties()
+
+	def _refresh_active_viewer_properties(self, camera_pose_only=False):
 		"""Refresh viewer controls without replacing a selected object's panel."""
 		window = self.mainWindow
+		try:
+			current_viewer = window.currentGLViewer() if hasattr(window, "currentGLViewer") else None
+		except AttributeError:
+			# The viewer may be created before the window selects its first view.
+			return
 		if (window.workspace.m_currentObject is not None or
-				window.currentGLViewer() is not self):
+				current_viewer is not self):
 			return
 		properties = window.dock["properties"]
 		if properties.isShowingViewer(self):
-			properties.updateProperties()
+			if camera_pose_only:
+				properties.updateCameraPose()
+			else:
+				properties.updateProperties()
 
 	def pan_to_bounding_box(self, bb_min, bb_max):
 		"""Przesuwa scenę (pan) tak by środek AABB znalazł się w punkcie [0,0,0]
@@ -1103,7 +1252,26 @@ class GLViewer(QOpenGLWidget):
 		if self._fixed_orientation is not None and projection not in (None, GLViewer.Projection.ORTHOGONAL):
 			return
 		if projection is not None:
-			self._projection = projection
+			if isinstance(projection, int):
+				projection = GLViewer.Projection(projection)
+			if projection not in (GLViewer.Projection.PERSPECTIVE,
+								  GLViewer.Projection.ORTHOGONAL):
+				raise ValueError("unsupported camera projection")
+			if projection != self._projection:
+				depth = self._projection_reference_depth()
+				if projection == GLViewer.Projection.ORTHOGONAL:
+					# _dOrthoViewSize is the half vertical extent in Workspace units.
+					self._dOrthoViewSize = float(np.clip(
+						depth * tan(pi * self._dViewingAngle / 360.0),
+						self.ORTHO_VIEW_SIZE_MIN, self.ORTHO_VIEW_SIZE_MAX))
+				else:
+					self._dViewingAngle = float(np.clip(
+						2.0 * np.degrees(np.arctan(self._dOrthoViewSize / depth)),
+						self.OBSERVER_FOV_MIN_DEG, self.OBSERVER_FOV_MAX_DEG))
+				self._projection = projection
+				self.recalcView()
+				self.update()
+			return
 
 		if not ( self._projection == GLViewer.Projection.ORTHOGONAL ):
 			# //gluPerspective( _dViewingAngle, _fAspect, _near, _far );
@@ -1204,7 +1372,7 @@ class GLViewer(QOpenGLWidget):
 			self.transformChanged.emit(self)
 
 		self.update()
-		self.mainWindow.dock["properties"].updateProperties()
+		self._refresh_active_viewer_properties()
 
 	def translate(self, dx, dy, dz=0.0):
 		"""Move the viewer or current object along camera right, up and forward."""
@@ -1251,6 +1419,7 @@ class GLViewer(QOpenGLWidget):
 			#print("translacja OBIEKTU:", move)
 
 		self.update()
+		self._refresh_active_viewer_properties()
 
 	def drawSelectionPath(self, pos=None):
 		if self.selection_mode:
@@ -1461,21 +1630,27 @@ class GLViewer(QOpenGLWidget):
 
 	def wheelEvent(self, event):
 		self._navigation_rejection_reported = False
+		angle_delta = float(event.angleDelta().y())
+		pixel_delta = float(event.pixelDelta().y())
+		# Qt high-resolution pixel events use 40 px as one conventional 120-unit detent.
+		wheel_delta = angle_delta if angle_delta != 0.0 else pixel_delta * 3.0
 		if self.selection_mode:
-			# W trybie zaznaczania - zmień grubość pędzla
-			dy = float(event.angleDelta().y())
-			if dy > 0:
+			# W trybie zaznaczania zmień grubość pędzla.
+			if wheel_delta > 0:
 				self.brush_size = min(self.brush_size + 1, 300)  # Maksymalnie 50
-			else:
+			elif wheel_delta < 0:
 				self.brush_size = max(self.brush_size - 1, 1)   # Minimalnie 1
 			self.update()
 		elif self._fixed_orientation is not None:
-			self.zoom_orthographic(float(event.angleDelta().y()))
+			self.zoom_orthographic(wheel_delta)
+		elif self._projection == GLViewer.Projection.ORTHOGONAL:
+			self.zoom_orthographic(wheel_delta)
+		elif self.navigation_mode == GLViewer.NavigationMode.LOOK_AROUND:
+			self.zoom_observer_fov(wheel_delta)
 		else:
-			# Normalny zoom
-			dy = float(event.angleDelta().y())
+			# Normalny zoom.
 			try:
-				self.translate(0.0, 0.0, -dy)
+				self.translate(0.0, 0.0, -wheel_delta)
 			except NavigationRejected as error:
 				if self.navigation_mode != GLViewer.NavigationMode.LOOK_AROUND:
 					raise
@@ -1594,6 +1769,9 @@ class GLViewer(QOpenGLWidget):
 		try:
 			cam_pos, view_dir = self._camera_workspace_pose()
 			ws = self.mainWindow.workspace
+			from ..renderPolicy import rendering_in_viewer
+			viewer_policy = rendering_in_viewer(self)
+			viewer_policy.__enter__()
 
 			# Pass 1: normalny render dla obiektów nieprzezroczystych.
 			# Renderuje opaque geometry i zapełnia depth buffer.
@@ -1680,6 +1858,8 @@ class GLViewer(QOpenGLWidget):
 						self._fBgColor.blueF(),
 						self._fBgColor.alphaF())
 		finally:
+			if 'viewer_policy' in locals():
+				viewer_policy.__exit__(None, None, None)
 			glPopMatrix()
 			# Upewnij się że stos attribs jest czysty po renderowaniu obiektów
 			self._drainGLAttribStack()

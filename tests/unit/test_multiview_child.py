@@ -5,7 +5,7 @@ import pytest
 from PyQt5.QtCore import QObject, QEvent
 from PyQt5.QtCore import QPoint, QPointF, Qt
 from PyQt5.QtGui import QWheelEvent
-from PyQt5.QtWidgets import QAction, QApplication, QMdiArea, QMainWindow
+from PyQt5.QtWidgets import QAction, QApplication, QHeaderView, QMdiArea, QMainWindow
 
 from dpVision import AP
 from dpVision.gui.gLViewer import GLViewer
@@ -249,6 +249,9 @@ def test_real_properties_dock_preserves_fractional_orthographic_scale(host):
         _fBgColor = QColor(0, 0, 0)
         _projection = ProductionGLViewer.Projection.ORTHOGONAL
         _dOrthoViewSize = 0.125
+        _projection_reference_distance = 12.5
+        movement_scale = 4.25
+        movement_speed = 1.5
         _fixed_orientation = ((0, 0, 1), (0, 1, 0))
         _dViewingAngle = 45
         _dCurrentViewSize = 200.0
@@ -259,16 +262,57 @@ def test_real_properties_dock_preserves_fractional_orthographic_scale(host):
         def recalcView(self):
             pass
 
+        def set_orthographic_view_size(self, value):
+            self._dOrthoViewSize = value
+            self.recalcView()
+            self.update()
+
         def update(self):
             pass
 
+        def set_projection_reference_depth(self, value):
+            self._projection_reference_distance = value
+
+        def set_navigation_scale(self, value):
+            self.movement_scale = value
+
+        def set_navigation_speed(self, value):
+            self.movement_speed = value
+
     viewer = GLViewer()
     dock = DockWidgetProperties(host)
+    host.setCentralWidget(host.mdiArea)
+    host.addDockWidget(Qt.RightDockWidgetArea, dock)
+    host.resize(900, 600)
+    host.show()
+    host.resizeDocks([dock], [380], Qt.Horizontal)
     dock.selectionChanged(viewer)
     panel = dock.m_widget
     viewer_panel = panel.findChild(PropViewer)
     assert viewer_panel is not None
     assert viewer_panel.spinOrthoViewSize.value() == pytest.approx(0.125)
+    assert viewer_panel.spinProjectionReferenceDepth.value() == pytest.approx(12.5)
+    assert viewer_panel.spinNavigationScale.value() == pytest.approx(4.25)
+    assert viewer_panel.spinNavigationSpeed.value() == pytest.approx(1.5)
+    assert viewer_panel.spinAngleOfView.minimum() == pytest.approx(
+        ProductionGLViewer.OBSERVER_FOV_MIN_DEG)
+    assert viewer_panel.spinAngleOfView.maximum() == pytest.approx(
+        ProductionGLViewer.OBSERVER_FOV_MAX_DEG)
+    assert viewer_panel.minimumSizeHint().width() < 500
+    app = QApplication.instance()
+    dock.resize(380, dock.height())
+    app.processEvents()
+    wide_group_width = viewer_panel.groupBoxView.width()
+    assert dock.width() > 300
+    assert wide_group_width > 200
+    assert viewer_panel.matrixTable.width() > 150
+    assert viewer_panel.matrixTable.horizontalHeader().sectionResizeMode(0) == QHeaderView.Stretch
+    host.resizeDocks([dock], [230], Qt.Horizontal)
+    app.processEvents()
+    assert 0 < viewer_panel.groupBoxView.width() < wide_group_width
+    assert viewer_panel.groupBoxView.width() <= viewer_panel.width()
+    assert dock.minimumWidth() <= 230
+    assert viewer_panel.labelCameraPositionValue.wordWrap()
     for current_size in (0.5, 2e7):
         viewer._dCurrentViewSize = current_size
         viewer_panel.updateProperties()
@@ -281,6 +325,13 @@ def test_real_properties_dock_preserves_fractional_orthographic_scale(host):
     for invalid in (0.0, -1.0, float("nan"), float("inf")):
         viewer_panel.changedOrthoViewSize(invalid)
     assert viewer._dOrthoViewSize == pytest.approx(1e12)
+
+    viewer_panel.spinProjectionReferenceDepth.setValue(0.25)
+    viewer_panel.spinNavigationScale.setValue(0.75)
+    viewer_panel.spinNavigationSpeed.setValue(2.0)
+    assert viewer._projection_reference_distance == pytest.approx(0.25)
+    assert viewer.movement_scale == pytest.approx(0.75)
+    assert viewer.movement_speed == pytest.approx(2.0)
     assert viewer_panel.spinOrthoViewSize.minimum() > 0.0
     assert viewer_panel.spinOrthoViewSize.maximum() >= 1e12
 

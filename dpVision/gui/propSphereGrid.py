@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
+import json
 from PyQt5.QtCore import pyqtSlot
 from PyQt5.QtWidgets import (QFormLayout, QComboBox, QDoubleSpinBox,
-                              QLabel, QGroupBox, QVBoxLayout)
+                              QLabel, QGroupBox, QVBoxLayout, QSizePolicy)
 
 from .propBaseObject import PropBaseObject
 from .propWidget import PropWidget
@@ -80,11 +81,20 @@ class PropSphereGrid(PropWidget):
         self.lbl_az     = QLabel()
         self.lbl_el     = QLabel()
         self.lbl_pts    = QLabel()
+        self.lbl_color_source = QLabel()
+        self.lbl_color_source.setWordWrap(False)
+        self.lbl_color_source.setMinimumWidth(0)
+        color_source_policy = self.lbl_color_source.sizePolicy()
+        color_source_policy.setHorizontalPolicy(QSizePolicy.Ignored)
+        self.lbl_color_source.setSizePolicy(color_source_policy)
         layout.addRow("shape (rows×cols):", self.lbl_shape)
         layout.addRow("origin [m]:",        self.lbl_origin)
-        layout.addRow("azimuth [°]:",       self.lbl_az)
-        layout.addRow("elevation [°]:",     self.lbl_el)
+        self.lbl_az_label = QLabel("azimuth [°]:")
+        layout.addRow(self.lbl_az_label, self.lbl_az)
+        self.lbl_el_label = QLabel("elevation [°]:")
+        layout.addRow(self.lbl_el_label, self.lbl_el)
         layout.addRow("valid points:",      self.lbl_pts)
+        layout.addRow("color source:",      self.lbl_color_source)
 
         self.setLayout(layout)
 
@@ -129,7 +139,7 @@ class PropSphereGrid(PropWidget):
 
         # Wyłącz tryby niedostępne
         for i, (label, dm, need_rgb, need_inten) in enumerate(_MODES):
-            available = True
+            available = not (obj.is_cartesian and dm == DisplayMode.UNCERTAINTY)
             if need_rgb   and obj._rgb       is None: available = False
             if need_inten and obj._intensity  is None: available = False
             item_flags = self.mode_combo.model().item(i).flags()
@@ -168,7 +178,7 @@ class PropSphereGrid(PropWidget):
         self.splat_color_combo.setCurrentIndex(sc_idx)
         # Wyłącz niedostępne opcje koloru w splat combo
         for i, (lbl, dm, need_rgb, need_inten) in enumerate(_SPLAT_COLOR_MODES):
-            avail = True
+            avail = not (obj.is_cartesian and dm == DisplayMode.UNCERTAINTY)
             if need_rgb   and obj._rgb       is None: avail = False
             if need_inten and obj._intensity  is None: avail = False
             from PyQt5.QtCore import Qt
@@ -183,13 +193,47 @@ class PropSphereGrid(PropWidget):
         self.lbl_shape.setText(f"{rows} × {cols}")
         ox, oy, oz = obj.origin
         self.lbl_origin.setText(f"{ox:.3f},  {oy:.3f},  {oz:.3f}")
-        self.lbl_az.setText(
-            f"{obj.azimuth_range[0]:.1f}  …  {obj.azimuth_range[1]:.1f}")
-        self.lbl_el.setText(
-            f"{obj.elevation_range[0]:.1f}  …  {obj.elevation_range[1]:.1f}")
+        angular_supported = not obj.is_cartesian
+        self.lbl_az_label.setVisible(angular_supported)
+        self.lbl_el_label.setVisible(angular_supported)
+        self.lbl_az.setVisible(angular_supported)
+        self.lbl_el.setVisible(angular_supported)
+        if angular_supported:
+            self.lbl_az.setText(
+                f"{obj.azimuth_range[0]:.1f}  …  {obj.azimuth_range[1]:.1f}")
+            self.lbl_el.setText(
+                f"{obj.elevation_range[0]:.1f}  …  {obj.elevation_range[1]:.1f}")
         import numpy as np
         n_valid = int(np.count_nonzero(obj._mask))
         self.lbl_pts.setText(f"{n_valid:,}")
+        provenance = getattr(obj, "e57_color_provenance", {})
+        source = provenance.get("source")
+        if source == "associated_external_jpeg":
+            dimensions = provenance.get("source_dimensions", [])
+            detail = " x ".join(str(value) for value in dimensions)
+            description = f"External image: {provenance.get('filename', 'JPEG')}"
+            if detail:
+                description += f" ({detail}; {provenance.get('layout', 'unknown layout')})"
+            if provenance.get("mapping_policy") == "bilinear_resize_to_point_grid":
+                description += "; bilinear resampling"
+        elif source == "embedded_e57_point_rgb":
+            description = "E57 point RGB"
+        elif source == "none":
+            description = "No color source"
+        elif source is None:
+            description = "Not recorded"
+        else:
+            description = str(source)
+        # Keep the dock row compact; the tooltip retains full image provenance.
+        visible_description = (
+            "External image" if source == "associated_external_jpeg"
+            else description)
+        if len(visible_description) > 48:
+            visible_description = visible_description[:45] + "..."
+        self.lbl_color_source.setText(visible_description)
+        self.lbl_color_source.setToolTip(json.dumps(
+            provenance, ensure_ascii=False, sort_keys=True, indent=2, default=str)
+            if provenance else description)
 
         for w in widgets:
             w.blockSignals(False)
@@ -260,4 +304,3 @@ class PropSphereGrid(PropWidget):
         self.colormap_range.setEnabled(is_colormap)
         self.uniform_color.setEnabled(is_uniform)
         AP.updateAllViews()
-

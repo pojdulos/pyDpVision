@@ -7,6 +7,10 @@ from __future__ import annotations
 
 import enum
 import hashlib
+import itertools
+import logging
+import time
+import threading
 import json
 import os
 import struct
@@ -452,6 +456,48 @@ def fingerprint_value(value) -> FingerprintResult:
     return _fingerprint(lambda digest: _encode(value, digest, set(), "$value"), scope="value")
 
 
+_fingerprint_logger = logging.getLogger("dpVision.fingerprint")
+_fingerprint_invocations = itertools.count(1)
+_fingerprint_local = threading.local()
+
+
+def _measure_fingerprint(scope):
+    """Measure an existing fingerprint call only when DEBUG logging is enabled."""
+    def decorate(function):
+        def measured(obj, *args, **kwargs):
+            enabled = _fingerprint_logger.isEnabledFor(logging.DEBUG)
+            started = time.perf_counter() if enabled else None
+            invocation = next(_fingerprint_invocations) if enabled else None
+            depth = getattr(_fingerprint_local, "depth", 0) if enabled else 0
+            if enabled:
+                _fingerprint_local.depth = depth + 1
+            try:
+                return function(obj, *args, **kwargs)
+            finally:
+                if enabled:
+                    _fingerprint_local.depth = depth
+                    operation_id = None
+                    try:
+                        from .performance import object_operation_id
+                        operation_id = object_operation_id(obj)
+                    except Exception:
+                        pass
+                    _fingerprint_logger.debug(
+                        "FINGERPRINT_PERF %s", {
+                            "scope": scope, "object_type": type(obj).__name__,
+                            "object_id": id(obj),
+                            "object_label": getattr(obj, "label", None),
+                            "invocation": invocation, "nesting_depth": depth,
+                            "nested": depth > 0, "operation_id": operation_id,
+                            "elapsed_seconds": time.perf_counter() - started,
+                        })
+        measured.__name__ = function.__name__
+        measured.__doc__ = function.__doc__
+        return measured
+    return decorate
+
+
+@_measure_fingerprint("object")
 def content_fingerprint(obj) -> FingerprintResult:
     """Fingerprint one object's own content, excluding declared technical fields.
 
@@ -463,6 +509,7 @@ def content_fingerprint(obj) -> FingerprintResult:
     return _fingerprint(lambda digest: _encode(obj, digest, set(), "$object"), scope="object")
 
 
+@_measure_fingerprint("external-object")
 def external_content_fingerprint(obj) -> FingerprintResult:
     """Fingerprint content represented by an external asset for this object.
 

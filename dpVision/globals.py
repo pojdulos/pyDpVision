@@ -36,6 +36,7 @@ class Globals:
 	def removeObject(self, child, parent=None):
 		if child is None:
 			return
+		self._release_object_render_resources(child)
 		if parent:
 			parent.removeChild(child)
 		elif child.parent is not None:
@@ -45,6 +46,30 @@ class Globals:
 		self.mainWin.dock["workspace"].removeItem(child)
 		self.mainWin.dock["properties"].selectionChanged(None)
 		self.updateAllViews()
+
+	def _release_object_render_resources(self, root):
+		"""Release context-owned GPU data for a removed object subtree."""
+		objects = []
+		pending = [root]
+		while pending:
+			obj = pending.pop()
+			objects.append(obj)
+			children = getattr(obj, "children", None)
+			if callable(children):
+				pending.extend(children())
+		viewers = getattr(self.mainWin, "allGLViewers", lambda: [])()
+		for viewer in viewers:
+			try:
+				viewer.makeCurrent()
+			except RuntimeError:
+				continue
+			try:
+				for obj in objects:
+					release = getattr(obj, "release_gl_resources", None)
+					if callable(release):
+						release()
+			finally:
+				viewer.doneCurrent()
 
 	def updateProperties(self):
 		self.mainWin.dock["properties"].updateProperties()

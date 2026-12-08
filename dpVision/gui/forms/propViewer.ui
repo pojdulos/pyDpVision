@@ -30,13 +30,13 @@
     <widget class="QGroupBox" name="groupBoxView">
      <property name="minimumSize">
       <size>
-       <width>200</width>
+       <width>0</width>
        <height>0</height>
       </size>
      </property>
      <property name="maximumSize">
       <size>
-       <width>200</width>
+       <width>16777215</width>
        <height>16777215</height>
       </size>
      </property>
@@ -71,7 +71,7 @@
          <item>
           <widget class="QLabel" name="label_sceneScale">
            <property name="text">
-            <string>Scene size:</string>
+            <string>Scale:</string>
            </property>
           </widget>
          </item>
@@ -102,6 +102,22 @@ Przykłady: głowa ~250 mm → 250; próbka 10×10 mm → 10; domyślne → 200<
            <property name="value">
             <double>200.000000000000000</double>
            </property>
+         </widget>
+         </item>
+         <item>
+          <widget class="QPushButton" name="btnResetScale">
+           <property name="maximumSize">
+            <size>
+             <width>34</width>
+             <height>16777215</height>
+            </size>
+           </property>
+           <property name="toolTip">
+            <string>Reset scale to 1.0</string>
+           </property>
+           <property name="text">
+            <string>1.0</string>
+           </property>
           </widget>
          </item>
          <item>
@@ -115,6 +131,16 @@ Przykłady: głowa ~250 mm → 250; próbka 10×10 mm → 10; domyślne → 200<
           </widget>
          </item>
         </layout>
+       </widget>
+      </item>
+      <item>
+       <widget class="QCheckBox" name="checkPreserveViewWhenChangingUnits">
+        <property name="toolTip">
+         <string>Keep the current visual size when changing the camera display unit.</string>
+        </property>
+        <property name="text">
+         <string>Preserve view when changing units</string>
+        </property>
        </widget>
       </item>
       <item>
@@ -254,7 +280,7 @@ Przykłady: głowa ~250 mm → 250; próbka 10×10 mm → 10; domyślne → 200<
              </widget>
             </item>
             <item>
-             <widget class="QSpinBox" name="spinAngleOfView">
+             <widget class="QDoubleSpinBox" name="spinAngleOfView">
               <property name="sizePolicy">
                <sizepolicy hsizetype="Preferred" vsizetype="Fixed">
                 <horstretch>0</horstretch>
@@ -268,13 +294,19 @@ Przykłady: głowa ~250 mm → 250; próbka 10×10 mm → 10; domyślne → 200<
                <string/>
               </property>
               <property name="minimum">
-               <number>15</number>
+               <double>5.000000000000000</double>
               </property>
               <property name="maximum">
-               <number>170</number>
+               <double>120.000000000000000</double>
+              </property>
+              <property name="decimals">
+               <number>6</number>
+              </property>
+              <property name="singleStep">
+               <double>1.000000000000000</double>
               </property>
               <property name="value">
-               <number>35</number>
+               <double>35.000000000000000</double>
               </property>
              </widget>
             </item>
@@ -304,6 +336,48 @@ Przykłady: głowa ~250 mm → 250; próbka 10×10 mm → 10; domyślne → 200<
              </widget>
             </item>
            </layout>
+         </widget>
+         </item>
+         <item>
+          <widget class="QWidget" name="projectionReferenceWidget" native="true">
+           <layout class="QHBoxLayout" name="horizontalLayout_ProjectionReference">
+            <property name="leftMargin"><number>0</number></property>
+            <property name="topMargin"><number>0</number></property>
+            <property name="rightMargin"><number>0</number></property>
+            <property name="bottomMargin"><number>0</number></property>
+            <item><widget class="QLabel" name="labelProjectionReferenceDepth">
+             <property name="text"><string>Projection reference depth:</string></property>
+            </widget></item>
+            <item><widget class="QDoubleSpinBox" name="spinProjectionReferenceDepth"/></item>
+           </layout>
+          </widget>
+         </item>
+         <item>
+          <widget class="QWidget" name="navigationScaleWidget" native="true">
+           <layout class="QHBoxLayout" name="horizontalLayout_NavigationScale">
+            <property name="leftMargin"><number>0</number></property>
+            <property name="topMargin"><number>0</number></property>
+            <property name="rightMargin"><number>0</number></property>
+            <property name="bottomMargin"><number>0</number></property>
+            <item><widget class="QLabel" name="labelNavigationScale">
+             <property name="text"><string>Navigation scale:</string></property>
+            </widget></item>
+            <item><widget class="QDoubleSpinBox" name="spinNavigationScale"/></item>
+           </layout>
+          </widget>
+         </item>
+         <item>
+          <widget class="QWidget" name="navigationSpeedWidget" native="true">
+           <layout class="QHBoxLayout" name="horizontalLayout_NavigationSpeed">
+            <property name="leftMargin"><number>0</number></property>
+            <property name="topMargin"><number>0</number></property>
+            <property name="rightMargin"><number>0</number></property>
+            <property name="bottomMargin"><number>0</number></property>
+            <item><widget class="QLabel" name="labelNavigationSpeed">
+             <property name="text"><string>Navigation speed:</string></property>
+            </widget></item>
+            <item><widget class="QDoubleSpinBox" name="spinNavigationSpeed"/></item>
+           </layout>
           </widget>
          </item>
          <item>
@@ -327,7 +401,7 @@ Przykłady: głowa ~250 mm → 250; próbka 10×10 mm → 10; domyślne → 200<
             <item>
              <widget class="QLabel" name="label_11">
               <property name="text">
-               <string>View size (ortho):</string>
+               <string>Vertical half extent (ortho):</string>
               </property>
              </widget>
             </item>
@@ -342,6 +416,64 @@ Przykłady: głowa ~250 mm → 250; próbka 10×10 mm → 10; domyślne → 200<
              </widget>
             </item>
            </layout>
+          </widget>
+         </item>
+        </layout>
+       </widget>
+      </item>
+      <item>
+       <widget class="QGroupBox" name="groupCameraPose">
+        <property name="title">
+         <string>Camera pose (Workspace)</string>
+        </property>
+        <layout class="QGridLayout" name="gridCameraPose">
+         <property name="leftMargin"><number>5</number></property>
+         <property name="topMargin"><number>4</number></property>
+         <property name="rightMargin"><number>5</number></property>
+         <property name="bottomMargin"><number>4</number></property>
+         <item row="0" column="0">
+          <widget class="QLabel" name="labelCameraPosition">
+           <property name="text"><string>Position (mm):</string></property>
+          </widget>
+         </item>
+         <item row="0" column="1">
+         <widget class="QLabel" name="labelCameraPositionValue">
+           <property name="sizePolicy">
+            <sizepolicy hsizetype="Expanding" vsizetype="Preferred"><horstretch>1</horstretch><verstretch>0</verstretch></sizepolicy>
+           </property>
+           <property name="wordWrap"><bool>true</bool></property>
+           <property name="text"><string>-</string></property>
+           <property name="textInteractionFlags"><set>Qt::TextSelectableByMouse</set></property>
+          </widget>
+         </item>
+         <item row="1" column="0">
+          <widget class="QLabel" name="labelCameraForward">
+           <property name="text"><string>Forward:</string></property>
+          </widget>
+         </item>
+         <item row="1" column="1">
+         <widget class="QLabel" name="labelCameraForwardValue">
+           <property name="sizePolicy">
+            <sizepolicy hsizetype="Expanding" vsizetype="Preferred"><horstretch>1</horstretch><verstretch>0</verstretch></sizepolicy>
+           </property>
+           <property name="wordWrap"><bool>true</bool></property>
+           <property name="text"><string>-</string></property>
+           <property name="textInteractionFlags"><set>Qt::TextSelectableByMouse</set></property>
+          </widget>
+         </item>
+         <item row="2" column="0">
+          <widget class="QLabel" name="labelCameraUp">
+           <property name="text"><string>Up:</string></property>
+          </widget>
+         </item>
+         <item row="2" column="1">
+         <widget class="QLabel" name="labelCameraUpValue">
+           <property name="sizePolicy">
+            <sizepolicy hsizetype="Expanding" vsizetype="Preferred"><horstretch>1</horstretch><verstretch>0</verstretch></sizepolicy>
+           </property>
+           <property name="wordWrap"><bool>true</bool></property>
+           <property name="text"><string>-</string></property>
+           <property name="textInteractionFlags"><set>Qt::TextSelectableByMouse</set></property>
           </widget>
          </item>
         </layout>
@@ -413,8 +545,9 @@ Przykłady: głowa ~250 mm → 250; próbka 10×10 mm → 10; domyślne → 200<
           <layout class="QVBoxLayout" name="verticalLayout_4">
            <item>
             <widget class="QLabel" name="label_7">
+             <property name="wordWrap"><bool>true</bool></property>
              <property name="text">
-              <string>Rotation</string>
+              <string>Workspace view transform: Rotation</string>
              </property>
             </widget>
            </item>
@@ -704,8 +837,9 @@ Przykłady: głowa ~250 mm → 250; próbka 10×10 mm → 10; domyślne → 200<
           <layout class="QVBoxLayout" name="verticalLayout_3">
            <item>
             <widget class="QLabel" name="label_6">
+             <property name="wordWrap"><bool>true</bool></property>
              <property name="text">
-              <string>Translation</string>
+              <string>Workspace view transform: Translation</string>
              </property>
             </widget>
            </item>
@@ -975,8 +1109,8 @@ Przykłady: głowa ~250 mm → 250; próbka 10×10 mm → 10; domyślne → 200<
       <item>
        <widget class="QWidget" name="widget_12" native="true">
         <property name="sizePolicy">
-         <sizepolicy hsizetype="Fixed" vsizetype="Fixed">
-          <horstretch>0</horstretch>
+         <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
+          <horstretch>1</horstretch>
           <verstretch>0</verstretch>
          </sizepolicy>
         </property>
@@ -1029,7 +1163,7 @@ Przykłady: głowa ~250 mm → 250; próbka 10×10 mm → 10; domyślne → 200<
             <item>
              <widget class="QLabel" name="matrixLabel">
               <property name="text">
-               <string>Transf. matrix:</string>
+               <string>Workspace view transform matrix:</string>
               </property>
               <property name="alignment">
                <set>Qt::AlignLeading|Qt::AlignLeft|Qt::AlignVCenter</set>
@@ -1106,10 +1240,10 @@ Przykłady: głowa ~250 mm → 250; próbka 10×10 mm → 10; domyślne → 200<
           </widget>
          </item>
          <item>
-          <widget class="QWidget" name="widget_15" native="true">
-           <property name="sizePolicy">
-            <sizepolicy hsizetype="Minimum" vsizetype="Minimum">
-             <horstretch>0</horstretch>
+         <widget class="QWidget" name="widget_15" native="true">
+          <property name="sizePolicy">
+            <sizepolicy hsizetype="Expanding" vsizetype="Minimum">
+             <horstretch>1</horstretch>
              <verstretch>0</verstretch>
             </sizepolicy>
            </property>
@@ -1129,20 +1263,20 @@ Przykłady: głowa ~250 mm → 250; próbka 10×10 mm → 10; domyślne → 200<
             <item>
              <widget class="QTableWidget" name="matrixTable">
               <property name="sizePolicy">
-               <sizepolicy hsizetype="Preferred" vsizetype="Fixed">
-                <horstretch>0</horstretch>
+               <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
+                <horstretch>1</horstretch>
                 <verstretch>0</verstretch>
                </sizepolicy>
               </property>
               <property name="minimumSize">
                <size>
-                <width>182</width>
+                <width>0</width>
                 <height>82</height>
                </size>
               </property>
               <property name="maximumSize">
                <size>
-                <width>182</width>
+                <width>16777215</width>
                 <height>82</height>
                </size>
               </property>
@@ -1334,9 +1468,9 @@ Przykłady: głowa ~250 mm → 250; próbka 10×10 mm → 10; domyślne → 200<
   </connection>
   <connection>
    <sender>spinAngleOfView</sender>
-   <signal>valueChanged(int)</signal>
+   <signal>valueChanged(double)</signal>
    <receiver>propViewer</receiver>
-   <slot>changedAngle(int)</slot>
+   <slot>changedAngle(double)</slot>
    <hints>
     <hint type="sourcelabel">
      <x>138</x>
@@ -1379,6 +1513,27 @@ Przykłady: głowa ~250 mm → 250; próbka 10×10 mm → 10; domyślne → 200<
      <y>129</y>
     </hint>
    </hints>
+  </connection>
+  <connection>
+   <sender>spinProjectionReferenceDepth</sender>
+   <signal>valueChanged(double)</signal>
+   <receiver>propViewer</receiver>
+   <slot>changedProjectionReferenceDepth(double)</slot>
+   <hints><hint type="sourcelabel"><x>150</x><y>130</y></hint><hint type="destinationlabel"><x>100</x><y>130</y></hint></hints>
+  </connection>
+  <connection>
+   <sender>spinNavigationScale</sender>
+   <signal>valueChanged(double)</signal>
+   <receiver>propViewer</receiver>
+   <slot>changedNavigationScale(double)</slot>
+   <hints><hint type="sourcelabel"><x>150</x><y>150</y></hint><hint type="destinationlabel"><x>100</x><y>150</y></hint></hints>
+  </connection>
+  <connection>
+   <sender>spinNavigationSpeed</sender>
+   <signal>valueChanged(double)</signal>
+   <receiver>propViewer</receiver>
+   <slot>changedNavigationSpeed(double)</slot>
+   <hints><hint type="sourcelabel"><x>150</x><y>170</y></hint><hint type="destinationlabel"><x>100</x><y>170</y></hint></hints>
   </connection>
   <connection>
    <sender>bgColorButton</sender>
@@ -1452,9 +1607,12 @@ Przykłady: głowa ~250 mm → 250; próbka 10×10 mm → 10; domyślne → 200<
   <slot>changedTraXYZ(double)</slot>
   <slot>changedScale(double)</slot>
   <slot>changedBGcolor(double)</slot>
-  <slot>changedAngle(int)</slot>
+  <slot>changedAngle(double)</slot>
   <slot>rotXeditingFinished()</slot>
   <slot>changedOrthoViewSize(double)</slot>
+  <slot>changedProjectionReferenceDepth(double)</slot>
+  <slot>changedNavigationScale(double)</slot>
+  <slot>changedNavigationSpeed(double)</slot>
   <slot>radioPropToggled(bool)</slot>
   <slot>onBackgroundColorButton()</slot>
   <slot>onClearMatrixButton()</slot>

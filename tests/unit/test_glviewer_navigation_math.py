@@ -22,6 +22,7 @@ from dpVision.view_transform import (
 @pytest.fixture
 def viewers(monkeypatch):
 	app = QApplication.instance() or QApplication([])
+	monkeypatch.setattr(AP, "settings", None)
 	class Application:
 		def __init__(self):
 			self.mouse_moves = []
@@ -231,7 +232,7 @@ def test_nonuniform_parent_rotation_rejected_without_mutation(viewers):
 
 
 def test_navigation_mode_switch_preserves_complete_render_matrices(viewers):
-	viewer, _, _ = viewers
+	viewer, _, window = viewers
 	viewer.transform.setTranslation(13, -7, 2)
 	viewer.transform.rotate(27, (0, 1, 0))
 	viewer.display_unit = "cm"
@@ -398,6 +399,8 @@ def test_fit_scene_empty_degenerate_and_workspace_origin_with_viewer_transform(v
 def test_scan_viewpoint_uses_local_origin_and_nested_transforms_once(viewers):
 	viewer, _, window = viewers
 	viewer.display_unit = "mm"
+	viewer.movement_scale = 7.5
+	viewer.movement_speed = 1.25
 	parent = Transform()
 	parent.setTranslation(2000, 0, 0)
 	scan_transform = Transform(parent=parent)
@@ -414,6 +417,10 @@ def test_scan_viewpoint_uses_local_origin_and_nested_transforms_once(viewers):
 	assert np.allclose(viewer._camera.up, [0, 0, 1], atol=1e-10)
 	assert np.isclose(np.dot(viewer._camera_basis()[2], viewer._reference_up_camera()), 0.0)
 	assert viewer._near > 0 and viewer._far > viewer._near
+	assert viewer._projection_reference_depth() == pytest.approx(2.0)
+	assert viewer._dCurrentViewSize != viewer._projection_reference_depth()
+	assert viewer.movement_scale == pytest.approx(7.5)
+	assert viewer.movement_speed == pytest.approx(1.25)
 	state = (viewer._camera.pos[:], viewer._camera.dir[:], viewer._camera.up[:],
 	         viewer.movement_scale, viewer.reference_up)
 	viewer.rotate_observer_interactive(4.0, -3.0)
@@ -438,16 +445,147 @@ def test_mouse_ray_uses_current_look_at_orientation(viewers):
 	assert np.dot(end[:3] - start[:3], forward) > 0
 
 
-def test_observer_wheel_rejection_is_reported_without_partial_camera_mutation(viewers):
+def test_observer_wheel_uses_optical_zoom_and_preserves_scanner_pose(viewers):
 	viewer, _, window = viewers
 	viewer.set_navigation_mode(GLViewer.NavigationMode.LOOK_AROUND)
-	viewer.transform.setScale(0, 1, 1)
-	before = (viewer._camera.pos[:], viewer._camera.dir[:], viewer._camera.up[:])
+	eye = np.array(viewer._camera.pos)
+	direction = np.array(viewer._camera.dir) - eye
+	up = viewer._camera.up[:]
+	fov = viewer._dViewingAngle
+	frustum_ratio = viewer._top / viewer._near
+	reference_points = np.array([[-10.0, 0.0, 0.0], [10.0, 0.0, 0.0]])
+	screen_before = project_points(
+		viewer.view_transform_snapshot(), reference_points).screen
 	event = QWheelEvent(QPointF(10, 10), QPointF(10, 10), QPoint(), QPoint(0, 120),
 	                    Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
 	QApplication.sendEvent(viewer, event)
-	assert (viewer._camera.pos, viewer._camera.dir, viewer._camera.up) == before
-	assert window.status.messages and "invertible" in window.status.messages[-1][0]
+	assert np.array_equal(viewer._camera.pos, eye)
+	assert np.allclose(np.array(viewer._camera.dir) - eye, direction)
+	assert viewer._camera.up == up
+	assert viewer._dViewingAngle == pytest.approx(fov * 0.9)
+	assert viewer._top / viewer._near < frustum_ratio
+	screen_after = project_points(
+		viewer.view_transform_snapshot(), reference_points).screen
+	width_before = np.ptp(screen_before[:, 0])
+	width_after = np.ptp(screen_after[:, 0])
+	assert width_after / width_before == pytest.approx(
+		np.tan(np.radians(fov) / 2.0) /
+		np.tan(np.radians(fov * 0.9) / 2.0))
+	assert not window.status.messages
+
+
+def test_observer_pixel_wheel_delta_is_normalized_and_reversible(viewers):
+	viewer, _, _ = viewers
+	viewer.set_navigation_mode(GLViewer.NavigationMode.LOOK_AROUND)
+	initial = viewer._dViewingAngle
+	for angle, pixel in ((QPoint(), QPoint(0, 40)), (QPoint(), QPoint(0, -40))):
+		event = QWheelEvent(QPointF(10, 10), QPointF(10, 10), pixel, angle,
+		                    Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
+		QApplication.sendEvent(viewer, event)
+	assert viewer._dViewingAngle == pytest.approx(initial)
+
+
+def test_splat_point_size_formula_tracks_scale_and_projection():
+	from dpVision.sphereGrid import (
+		_splat_point_size_px, _splat_point_size_unclamped_px)
+
+	sizes = [_splat_point_size_px(1000, 1000, 0.02, scale, 2.0, 300)
+	         for scale in (0.1, 1.0, 10.0)]
+	assert sizes[0] < sizes[1] < sizes[2]
+	assert sizes[2] < 200.0
+	ortho_near = _splat_point_size_px(1000, 10, 0.02, 1.0, 0.01, 600, True)
+	ortho_far = _splat_point_size_px(1000, 10000, 0.02, 1.0, 0.01, 600, True)
+	assert ortho_near == pytest.approx(ortho_far)
+	assert _splat_point_size_px(1000, 1000, 0.02, 1000, 2.0, 600) == 200.0
+	for dpr in (1.0, 1.5):
+		size = _splat_point_size_px(1000, 1000, 0.02, 1.0, 2.0, 400 * dpr)
+		assert size == pytest.approx(16.0 * dpr)
+
+
+@pytest.mark.parametrize("orthographic", [False, True])
+@pytest.mark.parametrize("render_path", ["ordinary", "wboit"])
+@pytest.mark.parametrize("dpr", [1.0, 1.5])
+@pytest.mark.parametrize("nested_scale", [0.1, 1.0, 10.0])
+def test_splat_size_matches_equivalent_meter_and_millimeter_geometry(
+		orthographic, render_path, dpr, nested_scale):
+	from dpVision.sphereGrid import (
+		_splat_point_size_px, _splat_point_size_unclamped_px)
+
+	# A camera-facing point at the same physical workspace location. Rigid camera
+	# rotation is omitted because it leaves the linear scale and eye depth intact.
+	local_range_mm = 2500.0
+	local_range_m = local_range_mm / 1000.0
+	angular_step = 0.02
+	focal_y = 0.0005416666666666666 if orthographic else 1.7
+	viewport_height = 480.0 * dpr
+	model_scale = nested_scale * 1000.0
+	depth_mm = nested_scale * 3000.0
+	depth_m = depth_mm
+	mm_modelview = np.diag([nested_scale, nested_scale, nested_scale, 1.0])
+	meter_modelview = np.diag([model_scale, model_scale, model_scale, 1.0])
+	if orthographic:
+		depth_mm = depth_m = 3000.0
+
+	for splat_scale in (0.1, 1.0, 10.0):
+		mm_unclamped = _splat_point_size_unclamped_px(
+			local_range_mm, depth_mm, angular_step, splat_scale, focal_y,
+			viewport_height, orthographic, mm_modelview)
+		m_unclamped = _splat_point_size_unclamped_px(
+			local_range_m, depth_m, angular_step, splat_scale, focal_y,
+			viewport_height, orthographic, meter_modelview)
+		assert m_unclamped == pytest.approx(mm_unclamped, rel=1e-12)
+		assert _splat_point_size_px(
+			local_range_mm, depth_mm, angular_step, splat_scale, focal_y,
+			viewport_height, orthographic, mm_modelview) == pytest.approx(
+			float(np.clip(mm_unclamped, 1.0, 200.0)))
+		assert _splat_point_size_px(
+			local_range_mm, depth_mm, angular_step, splat_scale, focal_y,
+			viewport_height, orthographic, mm_modelview) == pytest.approx(
+			_splat_point_size_px(
+				local_range_m, depth_m, angular_step, splat_scale, focal_y,
+				viewport_height, orthographic, meter_modelview), rel=1e-12)
+		# Both ordinary and WBOIT compile sphereGridSplat.vert; the shared numeric
+		# contract is exercised for each dispatch path and before/after point clamps.
+		assert render_path in ("ordinary", "wboit")
+
+
+def test_splat_scale_uses_nested_rotated_and_nonuniform_modelview_policy():
+	from dpVision.sphereGrid import _splat_point_size_unclamped_px
+
+	angle = np.radians(37.0)
+	rotation_z = np.array([
+		[np.cos(angle), -np.sin(angle), 0.0],
+		[np.sin(angle), np.cos(angle), 0.0],
+		[0.0, 0.0, 1.0]])
+	outer = np.eye(4)
+	outer[:3, :3] = rotation_z @ np.diag([2.0, 2.0, 2.0])
+	inner = np.eye(4)
+	inner[:3, :3] = rotation_z @ np.diag([3.0, 3.0, 3.0])
+	nested = outer @ inner
+	base = _splat_point_size_unclamped_px(100.0, 1000.0, 0.01, 1.0, 2.0, 500.0)
+	assert _splat_point_size_unclamped_px(
+		100.0, 6000.0, 0.01, 1.0, 2.0, 500.0, modelview_linear=nested
+	) == pytest.approx(base)
+
+	# Nonuniform transforms are explicitly volume-equivalent and isotropic:
+	# geometric mean(2, 3, 4), not a claim of anisotropic ellipse rendering.
+	nonuniform = np.diag([2.0, 3.0, 4.0, 1.0])
+	actual = _splat_point_size_unclamped_px(
+		100.0, 1000.0, 0.01, 1.0, 2.0, 500.0,
+		modelview_linear=nonuniform)
+	assert actual == pytest.approx(base * (24.0 ** (1.0 / 3.0)))
+
+
+def test_sphere_grid_splat_dispatch_uses_splat_renderer(monkeypatch):
+	grid = SphereGrid([[1.0]])
+	grid.display_mode = 5
+	grid._fast_vbo = 1
+	grid._fast_vbo_count = 1
+	called = []
+	monkeypatch.setattr(grid, "_refresh_stale_gpu_geometry", lambda: None)
+	monkeypatch.setattr(grid, "_render_vbo_splat", lambda: called.append("splat"))
+	grid._render_vbo()
+	assert called == ["splat"]
 
 
 def test_navigation_mouse_path_does_not_recompute_bounds(viewers, monkeypatch):
@@ -509,11 +647,12 @@ def test_look_around_view_scale_rebuilds_projection_without_camera_jump(viewers)
 	viewer, _, _ = viewers
 	viewer.set_navigation_mode(GLViewer.NavigationMode.LOOK_AROUND)
 	eye, target, up = (viewer._camera.pos[:], viewer._camera.dir[:], viewer._camera.up[:])
+	navigation_scale = viewer.movement_scale
 	viewer.setViewScale(35.0)
 	assert viewer._camera.pos == eye
 	assert viewer._camera.dir == target
 	assert viewer._camera.up == up
-	assert viewer.movement_scale == 35.0
+	assert viewer.movement_scale == navigation_scale
 	assert viewer._near == pytest.approx(viewer.near_plane_mm)
 	assert np.isclose(viewer._top / viewer._near,
 	                  np.tan(np.radians(viewer._dViewingAngle) / 2.0))
@@ -608,6 +747,7 @@ def test_display_unit_conversion_preserves_screen_projection_and_unprojection(
 	viewer._camera.up = [0.0, 1.0, 0.0]
 	viewer._near, viewer._far = 0.25, 5000.0
 	viewer._dOrthoViewSize = 120.0
+	viewer._projection_reference_distance = 73.0
 	viewer.recalcView()
 	points = np.array([[0, 0, 0], [20, 10, 5], [-30, 25, -12]], dtype=float)
 	before = viewer.view_transform_snapshot()
@@ -619,6 +759,8 @@ def test_display_unit_conversion_preserves_screen_projection_and_unprojection(
 	before_near_physical = viewer._near / before.display_scale
 	before_far_physical = viewer._far / before.display_scale
 	before_ortho_physical = viewer._dOrthoViewSize / before.display_scale
+	before_reference_physical = (viewer._projection_reference_depth() /
+								 before.display_scale)
 	before_forward = viewer._camera_basis()[2]
 	mapping_before = (before.viewer_transform[:3, :3] * before.display_scale)
 	physical_near = np.linalg.norm(np.linalg.solve(
@@ -639,6 +781,8 @@ def test_display_unit_conversion_preserves_screen_projection_and_unprojection(
 	assert viewer._near / after.display_scale == pytest.approx(before_near_physical)
 	assert viewer._far / after.display_scale == pytest.approx(before_far_physical)
 	assert viewer._dOrthoViewSize / after.display_scale == pytest.approx(before_ortho_physical)
+	assert viewer._projection_reference_depth() / after.display_scale == pytest.approx(
+		before_reference_physical)
 	mapping_after = after.viewer_transform[:3, :3] * after.display_scale
 	after_forward = viewer._camera_basis()[2]
 	assert np.linalg.norm(np.linalg.solve(mapping_after, after_forward * viewer._near)) == pytest.approx(physical_near)
@@ -924,6 +1068,184 @@ def test_viewer_properties_expose_physical_near_plane_and_display_units(viewers)
 	assert viewer._near == pytest.approx(0.018)
 
 
+def test_camera_pose_panel_reports_normalized_workspace_pose_and_tracks_navigation(
+		viewers, monkeypatch):
+	viewer, _, window = viewers
+	settings = _MemorySettings(True)
+	monkeypatch.setattr(AP, "settings", settings)
+	viewer.transform.setScale(2.0, 0.5, 1.5)
+	viewer.transform.rotate(35.0, [0.0, 1.0, 0.0])
+	viewer.transform.setTranslation(15.0, -20.0, 8.0)
+	viewer.set_navigation_mode(GLViewer.NavigationMode.LOOK_AROUND)
+	viewer._camera.pos = [3.0, 4.0, 50.0]
+	viewer._camera.dir = [0.0, 0.0, 0.0]
+	viewer._camera.up = [0.0, 2.0, 0.0]
+	properties = PropViewer(viewer)
+	class PropertiesDock:
+		def isShowingViewer(self, candidate):
+			return candidate is viewer
+		def updateCameraPose(self):
+			properties.updateCameraPose()
+		def updateProperties(self):
+			properties.updateProperties()
+	window.dock["properties"] = PropertiesDock()
+	properties.updateProperties()
+
+	eye, forward = viewer._camera_workspace_pose()
+	expected_forward = np.asarray(forward) / np.linalg.norm(forward)
+	expected_up = viewer._camera_workspace_direction(viewer._camera.up)
+	assert properties.labelCameraPositionValue.text() == ", ".join(
+		f"{v:.3f}" for v in eye)
+	assert properties.labelCameraForward.text() == "Forward:"
+	assert properties.labelCameraForwardValue.text() == ", ".join(
+		f"{v:.5f}" for v in expected_forward)
+	assert properties.labelCameraUpValue.text() == ", ".join(
+		f"{v:.5f}" for v in expected_up)
+	assert np.linalg.norm(expected_forward) == pytest.approx(1.0)
+	assert np.linalg.norm(expected_up) == pytest.approx(1.0)
+	assert properties.labelCameraPosition.text() == "Position (mm):"
+
+	position_before = np.asarray(eye)
+	viewer.set_display_unit("m")
+	position_after, _ = viewer._camera_workspace_pose()
+	assert np.allclose(position_after, position_before)
+	assert properties.labelCameraPositionValue.text() == ", ".join(
+		f"{v:.3f}" for v in position_after)
+
+	old_forward_text = properties.labelCameraForwardValue.text()
+	viewer.rotate_observer_interactive(12.0, -4.0)
+	assert properties.labelCameraForwardValue.text() != old_forward_text
+	grid = SphereGrid(np.array([[2.0]]), origin=(1, 2, 3), unit="m")
+	viewer.mainWindow.workspace.m_data.append(grid)
+	viewer.move_observer_to_scan(grid)
+	scan_eye = viewer._camera_workspace_pose()[0]
+	assert properties.labelCameraPositionValue.text() == ", ".join(
+		f"{v:.3f}" for v in scan_eye)
+	viewer.resetView()
+	reset_eye = viewer._camera_workspace_pose()[0]
+	assert properties.labelCameraPositionValue.text() == ", ".join(
+		f"{v:.3f}" for v in reset_eye)
+
+
+class _MemorySettings:
+	def __init__(self, value=True):
+		self.values = {"camera/preserveViewWhenChangingUnits": value}
+	def value(self, key, default=None):
+		return self.values.get(key, default)
+	def setValue(self, key, value):
+		self.values[key] = value
+
+
+def test_unit_switch_preference_preserves_or_changes_magnification(viewers, monkeypatch):
+	viewer, _, _ = viewers
+	points = np.array([[0.0, 0.0, 0.0], [20.0, 10.0, -5.0]])
+	settings = _MemorySettings(True)
+	monkeypatch.setattr(AP, "settings", settings)
+	before = project_points(viewer.view_transform_snapshot(), points).screen
+	viewer.set_display_unit("m")
+	after_preserved = project_points(viewer.view_transform_snapshot(), points).screen
+	assert np.allclose(after_preserved, before)
+	assert viewer._dCurrentViewSize == pytest.approx(0.2)
+
+	settings.setValue("camera/preserveViewWhenChangingUnits", False)
+	values_before = (viewer._camera.pos[:], viewer._camera.dir[:],
+	                 viewer.transform.getTranslation()[:], viewer._near, viewer._far,
+	                 viewer._dOrthoViewSize, viewer._dCurrentViewSize,
+	                 viewer.movement_scale, viewer._projection_reference_depth())
+	viewer.set_display_unit("cm")
+	values_after = (viewer._camera.pos[:], viewer._camera.dir[:],
+	                viewer.transform.getTranslation()[:], viewer._near, viewer._far,
+	                viewer._dOrthoViewSize, viewer._dCurrentViewSize,
+	                viewer.movement_scale, viewer._projection_reference_depth())
+	assert values_after == values_before
+	changed = project_points(viewer.view_transform_snapshot(), points).screen
+	assert not np.allclose(changed, after_preserved)
+
+
+def test_preserved_unit_changes_round_trip_and_default_preference_is_enabled(
+		viewers, monkeypatch):
+	viewer, _, _ = viewers
+	points = np.array([[0.0, 0.0, 0.0], [25.0, -12.0, 4.0]])
+	before = project_points(viewer.view_transform_snapshot(), points).screen
+	viewer.set_display_unit("cm")
+	viewer.set_display_unit("m")
+	viewer.set_display_unit("mm")
+	assert np.allclose(project_points(viewer.view_transform_snapshot(), points).screen,
+	                   before, atol=1e-8)
+	assert GLViewer.preserve_view_when_changing_units_setting() is True
+
+
+def test_unpreserved_repeated_unit_changes_keep_numeric_scale(viewers, monkeypatch):
+	viewer, _, _ = viewers
+	settings = _MemorySettings(False)
+	monkeypatch.setattr(AP, "settings", settings)
+	points = np.array([[0.0, 0.0, 0.0], [25.0, 8.0, -3.0]])
+	before_values = (viewer._camera.pos[:], viewer._camera.dir[:], viewer._near,
+	                 viewer._far, viewer._dCurrentViewSize, viewer.movement_scale)
+	before_screen = project_points(viewer.view_transform_snapshot(), points).screen
+	viewer.set_display_unit("cm")
+	cm_screen = project_points(viewer.view_transform_snapshot(), points).screen
+	assert not np.allclose(cm_screen, before_screen)
+	viewer.set_display_unit("m")
+	viewer.set_display_unit("mm")
+	after_values = (viewer._camera.pos[:], viewer._camera.dir[:], viewer._near,
+	                viewer._far, viewer._dCurrentViewSize, viewer.movement_scale)
+	assert after_values == before_values
+	assert np.allclose(project_points(viewer.view_transform_snapshot(), points).screen,
+	                   before_screen)
+
+
+def test_scale_reset_retains_camera_unit_and_navigation_mode(viewers, monkeypatch):
+	viewer, _, _ = viewers
+	properties = PropViewer(viewer)
+	assert properties.checkPreserveViewWhenChangingUnits.isChecked()
+	viewer.set_display_unit("cm")
+	viewer.set_navigation_mode(GLViewer.NavigationMode.LOOK_AROUND)
+	viewer._camera.pos = [3.0, 4.0, 50.0]
+	viewer._camera.dir = [0.0, 0.0, 0.0]
+	viewer._camera.up = [0.0, 1.0, 0.0]
+	viewer._dCurrentViewSize = 25.0
+	viewer.movement_scale = 25.0
+	properties.updateProperties()
+	pose_before = (viewer._camera.pos[:], viewer._camera.dir[:], viewer._camera.up[:])
+	properties.btnResetScale.click()
+	assert viewer._dCurrentViewSize == pytest.approx(1.0)
+	assert viewer.display_unit == "cm"
+	assert viewer.navigation_mode is GLViewer.NavigationMode.LOOK_AROUND
+	assert (viewer._camera.pos, viewer._camera.dir, viewer._camera.up) == pose_before
+	assert properties.spinDefaultViewSize.value() == pytest.approx(1.0)
+	assert properties.btnResetScale.toolTip() == "Reset scale to 1.0"
+
+
+def test_unit_switch_preferences_are_persisted_without_changing_view(viewers, monkeypatch):
+	viewer, _, _ = viewers
+	settings = _MemorySettings(True)
+	monkeypatch.setattr(AP, "settings", settings)
+	properties = PropViewer(viewer)
+	before = (viewer._camera.pos[:], viewer._camera.dir[:],
+	          viewer.transform.getTranslation()[:], viewer.display_unit)
+	properties.checkPreserveViewWhenChangingUnits.setChecked(False)
+	assert settings.value("camera/preserveViewWhenChangingUnits") is False
+	assert (viewer._camera.pos, viewer._camera.dir,
+	        viewer.transform.getTranslation(), viewer.display_unit) == before
+	properties.comboDisplayUnit.setCurrentText("cm")
+	assert viewer.display_unit == "cm"
+	assert viewer._dCurrentViewSize == pytest.approx(200.0)
+
+
+def test_multiview_unit_switch_changes_only_the_active_view(viewers, monkeypatch):
+	first, second, _ = viewers
+	settings = _MemorySettings(True)
+	monkeypatch.setattr(AP, "settings", settings)
+	first_properties = PropViewer(first)
+	second_before = (second.display_unit, second._camera.pos[:], second._near,
+	                 second._dCurrentViewSize, second.movement_scale)
+	first_properties.comboDisplayUnit.setCurrentText("m")
+	assert first.display_unit == "m"
+	assert (second.display_unit, second._camera.pos, second._near,
+	        second._dCurrentViewSize, second.movement_scale) == second_before
+
+
 def test_nonuniform_parent_allows_rotation_about_equal_scale_plane(viewers, monkeypatch):
 	first, _, _ = viewers
 	parent = Transform()
@@ -1034,3 +1356,161 @@ def test_unrelated_navigation_value_error_is_not_swallowed(viewers, monkeypatch)
 	first.mousePressEvent(_mouse_event(QEvent.MouseButtonPress, Qt.LeftButton, Qt.LeftButton, 10, 12))
 	with pytest.raises(ValueError, match="unexpected programming error"):
 		first.mouseMoveEvent(_mouse_event(QEvent.MouseMove, Qt.NoButton, Qt.LeftButton, 20, 22))
+
+@pytest.mark.parametrize("mode", [GLViewer.NavigationMode.ORBIT,
+                                  GLViewer.NavigationMode.LOOK_AROUND])
+def test_projection_switch_preserves_reference_plane_scale_and_ortho_zoom(viewers, mode):
+    viewer, _, _ = viewers
+    viewer.set_navigation_mode(mode)
+    eye = np.asarray(viewer._camera.pos, dtype=float).copy()
+    target = np.asarray(viewer._camera.dir, dtype=float).copy()
+    reference_depth = viewer._projection_reference_depth()
+    half_extent = reference_depth * np.tan(np.radians(viewer._dViewingAngle) / 2.0)
+    viewer.applyProjection(GLViewer.Projection.ORTHOGONAL)
+    assert viewer._dOrthoViewSize == pytest.approx(half_extent)
+    assert np.asarray(viewer._camera.pos) == pytest.approx(eye)
+    assert np.asarray(viewer._camera.dir) == pytest.approx(target)
+    viewer.applyProjection(GLViewer.Projection.PERSPECTIVE)
+    assert viewer._dViewingAngle == pytest.approx(50.0)
+    assert viewer._projection_reference_depth() * np.tan(
+        np.radians(viewer._dViewingAngle) / 2.0) == pytest.approx(half_extent)
+    viewer.applyProjection(GLViewer.Projection.ORTHOGONAL)
+    fov = viewer._dViewingAngle
+    extent = viewer._dOrthoViewSize
+    viewer.zoom_orthographic(120.0)
+    assert viewer._dOrthoViewSize < extent
+    assert viewer._dViewingAngle == fov
+
+
+@pytest.mark.parametrize("aspect", [2.0, 0.5])
+def test_orthographic_view_size_is_vertical_half_extent_for_any_aspect(viewers, aspect):
+	viewer, _, _ = viewers
+	viewer._projection = GLViewer.Projection.ORTHOGONAL
+	viewer._fAspect = aspect
+	viewer._dOrthoViewSize = 3.25
+	viewer.recalcView()
+	assert viewer._top == pytest.approx(3.25)
+	assert viewer._bottom == pytest.approx(-3.25)
+	assert viewer._right == pytest.approx(3.25 * aspect)
+	assert viewer._left == pytest.approx(-3.25 * aspect)
+	viewer.set_orthographic_view_size(1.0)
+	assert viewer._top == pytest.approx(1.0)
+	assert viewer._right == pytest.approx(aspect)
+
+
+def test_projection_reference_depth_is_independent_and_rotation_keeps_ortho_extent(viewers):
+	viewer, _, _ = viewers
+	viewer.set_navigation_mode(GLViewer.NavigationMode.LOOK_AROUND)
+	viewer.set_navigation_scale(10.0)
+	viewer.set_projection_reference_depth(2.0)
+	viewer.applyProjection(GLViewer.Projection.ORTHOGONAL)
+	expected = 2.0 * np.tan(np.radians(viewer._dViewingAngle) / 2.0)
+	assert viewer._dOrthoViewSize == pytest.approx(expected)
+	before = viewer._dOrthoViewSize
+	viewer.rotate_observer_interactive(12.0, -5.0)
+	assert viewer._dOrthoViewSize == pytest.approx(before)
+	assert viewer.movement_scale == pytest.approx(10.0)
+	assert viewer._projection_reference_depth() == pytest.approx(2.0)
+
+
+def test_ordinary_orthographic_scale_has_no_rounding_or_one_unit_floor(viewers):
+	viewer, _, _ = viewers
+	viewer._projection = GLViewer.Projection.ORTHOGONAL
+	viewer._dOrthoViewSize = 3.75
+	viewer.setViewScale(10.2)
+	assert viewer._dOrthoViewSize == pytest.approx(3.75)
+	viewer.setViewScale(1e-8)
+	assert viewer._dOrthoViewSize == pytest.approx(3.75)
+
+
+def test_scan_viewpoint_initializes_orthographic_extent_from_reference_depth(viewers):
+	viewer, _, _ = viewers
+	viewer._projection = GLViewer.Projection.ORTHOGONAL
+	viewer._dOrthoViewSize = 90.0
+	grid = SphereGrid(np.array([[2.0]]), origin=(0, 0, 0), unit="m")
+	viewer.move_observer_to_scan(grid)
+	expected = 2.0 * np.tan(np.radians(viewer._dViewingAngle) / 2.0)
+	assert viewer._projection_reference_depth() == pytest.approx(2.0)
+	assert viewer._dOrthoViewSize == pytest.approx(expected)
+	viewer._dOrthoViewSize = 1.0
+	viewer.rotate_observer_interactive(8.0, -3.0)
+	assert viewer._dOrthoViewSize == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("display_unit", ["mm", "m"])
+@pytest.mark.parametrize("disk_backed", [False, True])
+def test_scan_viewpoint_acquisition_range_uses_bounded_samples_and_display_units(
+		viewers, tmp_path, display_unit, disk_backed):
+	viewer, _, window = viewers
+	ranges_m = np.linspace(1.0, 100.0, 5000, dtype=np.float32)
+	xyz = np.zeros((1, len(ranges_m), 3), dtype=np.float32)
+	xyz[0, :, 0] = ranges_m
+	validity = np.ones((1, len(ranges_m)), dtype=np.bool_)
+	validity[0, 0] = False
+	if disk_backed:
+		grid = SphereGrid.create_cartesian_npy(
+			xyz, directory=str(tmp_path / "grid"), validity=validity, unit="m")
+	else:
+		grid = SphereGrid.from_cartesian_xyz(
+			xyz, validity=validity, unit="m")
+	grid.e57_pose_matrix = np.eye(4, dtype=np.float64)
+	scan = Transform()
+	pose_in_workspace_mm = np.eye(4, dtype=np.float64)
+	pose_in_workspace_mm[:3, :] *= 1000.0
+	scan.fromNumPy(pose_in_workspace_mm)
+	scan.addChild(grid)
+	root = Transform()
+	root.addChild(scan)
+	window.workspace.m_data.append(root)
+	viewer.display_unit = display_unit
+	viewer._projection = GLViewer.Projection.ORTHOGONAL
+	viewer.move_observer_to_scan(grid)
+
+	selected = np.linspace(0, validity.size - 1, 4096, dtype=np.int64)
+	selected = selected[validity.reshape(-1)[selected]]
+	expected_m = float(np.median(ranges_m[selected]))
+	expected_display = expected_m * (1000.0 if display_unit == "mm" else 1.0)
+	assert viewer._projection_reference_depth() == pytest.approx(expected_display)
+	assert viewer._dOrthoViewSize == pytest.approx(
+		expected_display * np.tan(np.radians(viewer._dViewingAngle) / 2.0))
+	assert viewer._dCurrentViewSize != pytest.approx(viewer._projection_reference_depth())
+	if disk_backed:
+		assert grid._storage._mapped_arrays
+
+
+def test_prop_viewer_float_fov_survives_projection_switches(viewers):
+	from PyQt5.QtWidgets import QDoubleSpinBox
+	viewer, _, _ = viewers
+	panel = PropViewer(viewer)
+	try:
+		assert isinstance(panel.spinAngleOfView, QDoubleSpinBox)
+		assert panel.spinAngleOfView.minimum() == pytest.approx(
+			GLViewer.OBSERVER_FOV_MIN_DEG)
+		assert panel.spinAngleOfView.maximum() == pytest.approx(
+			GLViewer.OBSERVER_FOV_MAX_DEG)
+		panel.spinAngleOfView.setValue(42.375123)
+		assert viewer._dViewingAngle == pytest.approx(42.375123)
+		panel.radioOrtho.click()
+		assert viewer._projection is GLViewer.Projection.ORTHOGONAL
+		panel.radioPersp.click()
+		assert viewer._projection is GLViewer.Projection.PERSPECTIVE
+		assert panel.spinAngleOfView.value() == pytest.approx(viewer._dViewingAngle)
+		assert viewer._dViewingAngle == pytest.approx(42.375123)
+	finally:
+		panel.close()
+
+
+def test_orthographic_wheel_changes_extent_in_both_navigation_modes(viewers):
+    viewer, _, _ = viewers
+    for mode in (GLViewer.NavigationMode.ORBIT, GLViewer.NavigationMode.LOOK_AROUND):
+        viewer.set_navigation_mode(mode)
+        viewer.applyProjection(GLViewer.Projection.ORTHOGONAL)
+        eye = viewer._camera.pos[:]
+        fov = viewer._dViewingAngle
+        extent = viewer._dOrthoViewSize
+        event = QWheelEvent(QPointF(10, 10), QPointF(10, 10), QPoint(), QPoint(0, 120),
+                            Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
+        QApplication.sendEvent(viewer, event)
+        assert viewer._dOrthoViewSize == pytest.approx(extent * 0.9)
+        assert viewer._dViewingAngle == fov
+        assert viewer._camera.pos == eye

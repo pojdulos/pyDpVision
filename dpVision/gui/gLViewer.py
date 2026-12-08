@@ -16,6 +16,7 @@ import numpy as np
 
 from math import tan, pi
 from enum import Enum
+import weakref
 
 from .. import AP, Transform
 
@@ -76,6 +77,10 @@ class GLViewer(QOpenGLWidget):
 		self.transform = Transform()
 		
 		self.lastPos = None
+		self._mouse_gesture_owner = None
+		self._mouse_gesture_button = None
+		self._mouse_gesture_destroyed_callback = None
+		self._mouse_gesture_object_id = None
 		
 		self.m_drawAxes = True
 
@@ -475,6 +480,8 @@ class GLViewer(QOpenGLWidget):
 	def mouseMoveEvent(self, event):
 		# Zapisz pozycję kursora (dla rysowania kółka)
 		self.cursor_pos = event.pos()
+		if self._mouse_gesture_owner is not None and self.selection_mode:
+			self._cancel_mouse_gesture(event)
 		
 		if self.selection_mode and self.is_drawing_selection:
 			# Rysowanie ścieżki zaznaczenia
@@ -491,6 +498,17 @@ class GLViewer(QOpenGLWidget):
 		elif self.selection_mode:
 			# W trybie zaznaczania, ale nie rysujemy - odświeżamy dla kółka kursora
 			self.update()
+		elif self._mouse_gesture_owner is not None:
+			if self._get_mouse_gesture_owner() is None or not (event.buttons() & self._mouse_gesture_button):
+				self._cancel_mouse_gesture(event)
+			else:
+				owner = self._get_mouse_gesture_owner()
+				if owner is not None:
+					try:
+						owner.on_mouse_drag(self, event)
+					except RuntimeError:
+						self._cancel_mouse_gesture()
+			self.lastPos = event.pos()
 		elif self.lastPos is not None:
 			dx = float(event.pos().x()) - float(self.lastPos.x())
 			dy = float(event.pos().y()) - float(self.lastPos.y())
@@ -522,23 +540,111 @@ class GLViewer(QOpenGLWidget):
 
 	def mousePressEvent(self, event ):
 		if self.selection_mode and event.button() == Qt.MouseButton.LeftButton:
+			self._cancel_mouse_gesture(event)
 			self.is_drawing_selection = True
 			self.lastPos = None
 			self.drawSelectionPath(event.pos())
 			self.lastPos = event.pos()
 			self.update()
 		else:
-			AP.mouse_key_pressed = True
-			self.lastPos = event.pos()
+			if self._mouse_gesture_owner is not None:
+				self._cancel_mouse_gesture(event)
+			obj = self.mainWindow.workspace.m_currentObject
+			handled = obj is not None and bool(obj.on_mouse_press(self, event))
+			if handled:
+				self._claim_mouse_gesture(obj, event.button())
+			else:
+				AP.mouse_key_pressed = True
+				self.lastPos = event.pos()
+		# Existing press and move signals include consumed events. There is no
+		# release signal in the legacy interface.
 		self.mousePressedSignal.emit((self,event))
 
 	def mouseReleaseEvent(self, event ):
-		if self.selection_mode and event.button() == Qt.MouseButton.LeftButton:
+		if self._mouse_gesture_owner is not None:
+			if event.button() == self._mouse_gesture_button:
+				self._release_mouse_gesture(event)
+			else:
+				self._cancel_mouse_gesture(event)
+			AP.mouse_key_pressed = False
+		elif self.selection_mode and event.button() == Qt.MouseButton.LeftButton:
 			self.is_drawing_selection = False
 			self.lastPos = None
 		else:
 			AP.mouse_key_pressed = False
 		self.update()
+
+	def _get_mouse_gesture_owner(self):
+		"""Return the live owner of the current mouse gesture, if any."""
+		if self._mouse_gesture_owner is None:
+			return None
+		try:
+			return self._mouse_gesture_owner()
+		except RuntimeError:
+			return None
+
+	def _claim_mouse_gesture(self, obj, button):
+		"""Track a gesture owner without keeping a deleted scene object alive."""
+		viewer_ref = weakref.ref(self)
+		obj_id = id(obj)
+		def clear_on_destroy(*_):
+			viewer = viewer_ref()
+			if viewer is not None and viewer._mouse_gesture_object_id == obj_id:
+				viewer._clear_mouse_gesture()
+		try:
+			obj.destroyed.connect(clear_on_destroy)
+		except (AttributeError, RuntimeError):
+			pass
+		self._mouse_gesture_owner = weakref.ref(obj)
+		self._mouse_gesture_button = button
+		self._mouse_gesture_destroyed_callback = clear_on_destroy
+		self._mouse_gesture_object_id = obj_id
+
+	def _clear_mouse_gesture(self):
+		owner = self._get_mouse_gesture_owner()
+		callback = self._mouse_gesture_destroyed_callback
+		if owner is not None and callback is not None:
+			try:
+				owner.destroyed.disconnect(callback)
+			except (AttributeError, RuntimeError, TypeError):
+				pass
+		self._mouse_gesture_owner = None
+		self._mouse_gesture_button = None
+		self._mouse_gesture_destroyed_callback = None
+		self._mouse_gesture_object_id = None
+
+	def _release_mouse_gesture(self, event):
+		owner = self._get_mouse_gesture_owner()
+		self._clear_mouse_gesture()
+		if owner is not None:
+			try:
+				owner.on_mouse_release(self, event)
+			except RuntimeError:
+				pass
+
+	def _cancel_mouse_gesture(self, event=None):
+		"""Clear ownership and notify a live owner when a Qt event is available."""
+		if self._mouse_gesture_owner is None:
+			return
+		if event is None:
+			self._clear_mouse_gesture()
+		else:
+			self._release_mouse_gesture(event)
+
+	def event(self, event):
+		if event.type() in (
+			QEvent.UngrabMouse, QEvent.WindowDeactivate, QEvent.ApplicationDeactivate
+		):
+			self._cancel_mouse_gesture(event)
+		return super().event(event)
+
+	def focusOutEvent(self, event):
+		self._cancel_mouse_gesture(event)
+		super().focusOutEvent(event)
+
+	def closeEvent(self, event):
+		self._cancel_mouse_gesture(event)
+		super().closeEvent(event)
 
 	def wheelEvent(self, event):
 		if self.selection_mode:

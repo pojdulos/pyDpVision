@@ -306,6 +306,40 @@ class BaseObject(QObject):
 	def on_mouse_move(self, x, y):
 		pass
 
+	def on_mouse_press(self, viewer, event):
+		"""Handle a mouse press offered by the active GLViewer.
+
+		Return True to own this button gesture. The viewer sends its matching
+		release to this object even if the active scene object later changes.
+		Selection-area left-button input has priority over this handler.
+		"""
+		return False
+
+	def on_mouse_drag(self, viewer, event):
+		"""Handle movement after this object claims a mouse press.
+
+		``viewer`` is the originating :class:`GLViewer`; ``event.pos()`` gives
+		coordinates local to that viewer and ``event.globalPos()`` gives Qt's
+		global screen coordinates. The initial press is delivered only to
+		:meth:`on_mouse_press`; subsequent move events are delivered here while
+		the claimed button remains pressed. A matching release is delivered to
+		:meth:`on_mouse_release`; cancellation also uses that handler with a
+		cancellation event instead of a drag event. The original press owner
+		continues receiving drags if the active scene object changes. Return
+		values are ignored; object-specific coordinate constraints, picking,
+		and geometry changes belong to the object implementation.
+		"""
+		return False
+
+	def on_mouse_release(self, viewer, event):
+		"""Handle release or cancellation of a gesture claimed on press.
+
+		Cancellation events include mouse ungrab, deactivation, closure, or an
+		unexpected button/interaction state change. The event may therefore be a
+		Qt event other than ``QMouseEvent``.
+		"""
+		return False
+
 	def children(self):
 		return []
 	

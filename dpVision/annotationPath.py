@@ -7,16 +7,27 @@ Created on Sat Nov 25 13:15:53 2023
 
 from .annotation import Annotation
 import OpenGL.GL as gl
-import math
+import numpy as np
 
 class AnnotationPath(Annotation):
-	def __init__(self, points=[], parent=None):
+	def __init__(self, points=None, parent=None, closed=False):
 		Annotation.__init__(self, parent)
 		self.m_width = 1.0
-		self.m_points = points
+		self.closed = bool(closed)
+		self.m_points = []
+		if points is not None:
+			array = np.asarray(points, dtype=np.float64)
+			if array.size == 0:
+				array = np.empty((0, 3), dtype=np.float64)
+			if array.ndim != 2 or array.shape[1] != 3 or not np.all(np.isfinite(array)):
+				raise ValueError("points must be finite coordinates with shape (N, 3)")
+			self.m_points = array.tolist()
 
 	def addPoint(self, point):
-		self.m_points.append(point)
+		array = np.asarray(point, dtype=np.float64)
+		if array.shape != (3,) or not np.all(np.isfinite(array)):
+			raise ValueError("point must be a finite coordinate with shape (3,)")
+		self.m_points.append(array.tolist())
 
 	def renderSelf(self):
 		gl.glPushMatrix()
@@ -36,7 +47,7 @@ class AnnotationPath(Annotation):
 
 		gl.glLineWidth(self.m_width)
 
-		gl.glBegin(gl.GL_LINE_STRIP)
+		gl.glBegin(gl.GL_LINE_LOOP if self.closed else gl.GL_LINE_STRIP)
 
 		for point in self.m_points:
 			gl.glVertex3fv(point)

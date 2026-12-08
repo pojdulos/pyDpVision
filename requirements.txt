@@ -6,6 +6,7 @@ kiwisolver>=1.4.8
 matplotlib>=3.10.1
 numpy>=2.2.4
 opencv-python>=4.11.0.86
+open3d==0.20.0
 packaging>=24.2
 pandas
 pillow>=11.1.0

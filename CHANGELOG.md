@@ -2,6 +2,13 @@
 
 Public version numbering continues from the original 1.0.0 baseline.
 
+## [1.15.0] - Add object interaction, spatial queries and integrated Python console
+
+- Declare Open3D 0.20.0 for prepared mesh spatial queries.
+- Add object-level mouse gesture handling and drag ownership.
+- Introduce mesh topology inspection, cleanup, spatial queries, mesh-plane intersection and contour extraction.
+- Add an integrated persistent Python console and path annotations.
+
 ## [1.6.1] - Polygon meshes and extended mesh I/O
 
 - Introduce centralized application version metadata and update the About dialog for pyDpVision.

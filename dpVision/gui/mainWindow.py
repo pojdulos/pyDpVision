@@ -12,6 +12,7 @@ from .dockWidgetWorkspace import DockWidgetWorkspace
 from .dockWidgetProperties import DockWidgetProperties
 from .dockWidgetPluginList import DockWidgetPluginList
 from .dockWidgetPluginPanel import DockWidgetPluginPanel
+from .dockWidgetPythonConsole import DockWidgetPythonConsole
 from .mdiChild import MdiChild
 from .gLViewer import GLViewer
 from .graphViewer import GraphViewer
@@ -56,6 +57,17 @@ class MainWindow(QMainWindow):
 		 	Qt.DockWidgetArea.LeftDockWidgetArea, self.dock["panel"])
 
 		self.tabifyDockWidget(self.dock["panel"],self.dock["properties"])
+
+		self.dock["pythonConsole"] = DockWidgetPythonConsole(self)
+		self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.dock["pythonConsole"])
+		self.dock["pythonConsole"].hide()
+		self.actionPythonConsole = self.dock["pythonConsole"].toggleViewAction()
+		self.actionPythonConsole.setText("Python Console")
+		self.actionPythonConsole.setToolTip(
+			"Open a trusted Python console that executes code inside pyDpVision."
+		)
+		self.menuWindows.addSeparator()
+		self.menuWindows.addAction(self.actionPythonConsole)
 
 		leftDocks = [self.dock["workspace"], self.dock["properties"]]
 		#rightDocks = [self.dock["plugins"], self.dock["panel"]]

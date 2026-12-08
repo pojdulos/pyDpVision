@@ -2,6 +2,11 @@
 
 Public version numbering continues from the original 1.0.0 baseline.
 
+## [1.24.0] - Introduce advanced mesh processing and intersection operations
+
+- Add height-field projection, plane clipping, planar hole filling and local mesh patching.
+- Add boundary bridging, mesh concatenation, submesh extraction and mesh-to-mesh intersection with explicit transforms and provenance.
+
 ## [1.15.0] - Add object interaction, spatial queries and integrated Python console
 
 - Declare Open3D 0.20.0 for prepared mesh spatial queries.

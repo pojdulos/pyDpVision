@@ -24,6 +24,7 @@ pyqtgraph
 python-dateutil>=2.9.0.post0
 scikit-image
 scikit-learn
+shapely>=2.1
 scipy
 SimpleITK>=2.4.1
 sip

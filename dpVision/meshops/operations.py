@@ -1,6 +1,7 @@
 """Detached, topology-changing cleanup operations for Mesh objects."""
 
 from dataclasses import dataclass
+from numbers import Integral
 
 import numpy as np
 from PyQt5.QtGui import QImage
@@ -8,6 +9,7 @@ from PyQt5.QtGui import QImage
 from dpVision.mesh import Mesh
 
 from .diagnostics import analyze_mesh
+from .topology import analyze_topology
 
 
 @dataclass(frozen=True)
@@ -75,8 +77,26 @@ _MATERIAL_ATTRIBUTES = frozenset((
 	"dTexImage", "dTexture",
 ))
 
+_OUTPUT_GEOMETRY_ATTRIBUTES = frozenset((
+	"_faces", "_polygon_indices", "_polygon_offsets", "_triangle_to_polygon",
+	"_source_quad_count", "_source_triangle_count", "_vertices", "m_vcolors",
+	"m_vnormals", "m_fcolors", "m_fnormals", "m_tcoords", "m_tindices",
+	"_cached_bb", "_cached_local_bb", "_cached_midpoint", "_dirty",
+	"_edge_coordinate_key", "_edge_indices", "_edge_topology_key",
+	"_edge_topology_revision", "_edge_vertex_uploaded", "_edge_index_uploaded",
+	"_estimated_spacing", "_gpu_attributes", "_gpu_uploaded", "_render_layout",
+	"_render_layout_key", "_render_layout_refs", "_texture_uploaded",
+))
+
 
 def _validate_input_mesh(mesh):
+	vertices, polygons = _validate_input_geometry(mesh)
+	_validate_attributes(mesh)
+	return vertices, polygons
+
+
+def _validate_input_geometry(mesh):
+	"""Validate base Mesh identity, vertex storage and source connectivity only."""
 	_validate_mesh_type(mesh)
 	vertices = np.asarray(mesh.m_vertices)
 	if vertices.ndim != 2 or vertices.shape[1:] != (3,):
@@ -99,7 +119,6 @@ def _validate_input_mesh(mesh):
 		faces = np.asarray(mesh.m_faces)
 		if faces.ndim != 2 or faces.shape[1:] != (3,) or len(faces) != len(polygons):
 			raise ValueError("legacy triangle connectivity must have shape (N, 3)")
-	_validate_attributes(mesh)
 	return vertices, tuple(polygons)
 
 
@@ -162,16 +181,37 @@ def _triangle_polygon_ids(mesh, polygon_count):
 	return np.arange(polygon_count, dtype=np.int64)
 
 
+def _copy_mesh_shell(mesh):
+	"""Copy standard object state without duplicating full geometry arrays."""
+	output = Mesh()
+	memo = {}
+	has_gpu_state = any(mesh._is_runtime_attribute(name) for name in mesh.__dict__)
+	for name, value in mesh.__dict__.items():
+		if name in ("_parent", "m_data", "m_animationTimer") or name in _OUTPUT_GEOMETRY_ATTRIBUTES:
+			continue
+		if mesh._is_runtime_attribute(name):
+			setattr(output, name, {} if name in ("uniform_locs", "wboit_uniform_locs") else None)
+		elif name == "initialized" and has_gpu_state:
+			setattr(output, name, False)
+		else:
+			setattr(output, name, mesh._copy_attribute(name, value, memo))
+	output.m_data = []
+	output._parent = None
+	mesh._reset_nested_runtime_state(output)
+	mesh._after_deep_copy(output)
+	return output
+
+
 def _make_output(mesh, vertices, polygons, vertex_keep, retained_polygon_ids,
 				 vertex_old_to_new, polygon_old_to_new, operation):
-	"""Deep-copy object settings, then rebuild only its mesh geometry and attributes."""
+	"""Copy object settings into a detached shell, then attach result geometry."""
 	vertices = np.array(vertices, copy=True)
 	retained_polygon_ids = tuple(int(i) for i in retained_polygon_ids)
 	triangle_polygon_ids = _triangle_polygon_ids(mesh, len(polygon_old_to_new))
 	retained_triangles = np.flatnonzero(np.isin(triangle_polygon_ids, retained_polygon_ids))
 	vertex_keep = np.asarray(vertex_keep, dtype=np.int64)
 
-	output = mesh.deep_copy()
+	output = _copy_mesh_shell(mesh)
 	if output.hasPolygonTopology():
 		output.discardPolygonTopology()
 	output.m_vertices = vertices
@@ -264,6 +304,83 @@ def remove_unused_vertices(mesh):
 				"their vertex-versus-UV indexing is ambiguous")
 	return _make_output(mesh, coordinates, remapped, vertex_keep, range(len(polygons)),
 		vertex_old_to_new, polygon_old_to_new, "remove_unused_vertices")
+
+
+def _make_retained_polygon_result(mesh, vertices, polygons, retained_polygon_ids,
+								  *, compact_vertices, operation):
+	"""Build one mapped output from validated geometry and normalized polygon IDs."""
+	retained = tuple(retained_polygon_ids)
+	polygon_old_to_new = [-1] * len(polygons)
+	for new_id, old_id in enumerate(retained):
+		polygon_old_to_new[old_id] = new_id
+	if compact_vertices:
+		used = np.zeros(len(vertices), dtype=bool)
+		for polygon_id in retained:
+			used[polygons[polygon_id]] = True
+		vertex_keep = np.flatnonzero(used)
+	else:
+		vertex_keep = np.arange(len(vertices), dtype=np.int64)
+	vertex_old_to_new = np.full(len(vertices), -1, dtype=np.int64)
+	vertex_old_to_new[vertex_keep] = np.arange(len(vertex_keep), dtype=np.int64)
+	if (compact_vertices and np.asarray(mesh.m_tcoords).size
+			and not np.asarray(mesh.m_tindices).size
+			and len(vertex_keep) != len(vertices)
+			and len(mesh.m_tcoords) == len(vertices)):
+		raise ValueError(
+			"cannot compact vertices while populated m_tcoords have no m_tindices; "
+			"their vertex-versus-UV indexing is ambiguous")
+	dtype = np.uint32 if mesh.hasPolygonTopology() else np.asarray(mesh.m_faces).dtype
+	remapped = tuple(vertex_old_to_new[polygons[i]].astype(dtype, copy=True) for i in retained)
+	return _make_output(mesh, vertices[vertex_keep], remapped, vertex_keep, retained,
+		vertex_old_to_new, tuple(polygon_old_to_new), operation)
+
+
+def extract_submesh(mesh, polygon_ids, *, compact_vertices=True):
+	"""Extract selected source polygons into a detached mesh.
+
+	IDs refer to authoritative source polygons (not derived rendering triangles).
+	Selections are normalized to source order. With ``compact_vertices=False``,
+	the complete source vertex array and IDs are retained.
+	"""
+	if not isinstance(compact_vertices, (bool, np.bool_)):
+		raise TypeError("compact_vertices must be a boolean")
+	vertices, polygons = _validate_input_mesh(mesh)
+	try:
+		selection = iter(polygon_ids)
+	except TypeError as exc:
+		raise TypeError("polygon_ids must be an iterable of source polygon IDs") from exc
+	selected = set()
+	for polygon_id in selection:
+		if isinstance(polygon_id, (bool, np.bool_)) or not isinstance(polygon_id, Integral):
+			raise TypeError("polygon IDs must be integers")
+		polygon_id = int(polygon_id)
+		if polygon_id < 0 or polygon_id >= len(polygons):
+			raise ValueError(f"polygon ID {polygon_id} is out of range")
+		selected.add(polygon_id)
+	retained = tuple(i for i in range(len(polygons)) if i in selected)
+	return _make_retained_polygon_result(mesh, vertices, polygons, retained,
+		compact_vertices=compact_vertices, operation="extract_submesh")
+
+
+def split_connected_components(mesh, *, compact_vertices=True):
+	"""Return edge-connected polygon components as detached meshes.
+
+	Components sharing only a vertex remain separate; their shared source vertex
+	may occur independently in multiple compact outputs. Isolated vertices are
+	not components. Disabling compaction retains the full vertex array in every
+	output and can multiply memory use by the number of components.
+	"""
+	if not isinstance(compact_vertices, (bool, np.bool_)):
+		raise TypeError("compact_vertices must be a boolean")
+	vertices, polygons = _validate_input_mesh(mesh)
+	if not polygons:
+		return ()
+	topology = analyze_topology(mesh)
+	results = []
+	for component in topology.components:
+		results.append(_make_retained_polygon_result(mesh, vertices, polygons, component,
+			compact_vertices=compact_vertices, operation="split_connected_components"))
+	return tuple(results)
 
 
 def remove_degenerate_polygons(mesh, relative_area_tolerance=1e-12):

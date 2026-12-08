@@ -1,6 +1,16 @@
 import os
 import sys
 import multiprocessing
+
+# TODO: Temporary workaround for PyQt5/Open3D DLL initialization
+# conflict on Windows. Remove after resolving the conflict.
+if sys.platform == "win32":
+    try:
+        import open3d
+    except ImportError as exc:
+        import warnings
+        warnings.warn(f"Open3D early initialization failed: {exc}")
+
 from PyQt5.QtCore import QSettings
 
 from dpVision import AP, MainApplication

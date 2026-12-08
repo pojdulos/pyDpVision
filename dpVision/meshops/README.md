@@ -1,10 +1,34 @@
 # `dpVision.meshops`
 
 `meshops` provides source-polygon topology analysis, geometric degeneracy
-diagnostics, and small cleanup operations for host `Mesh` objects. Analysis is
-read-only. Cleanup returns a new detached mesh and never modifies or attaches
+diagnostics, extraction and cleanup operations for host `Mesh` objects. Analysis is
+read-only. Geometry operations return new detached meshes and never modify or attach
 the input or output to scene management. The algorithms do not depend on a
 viewer, OpenGL context or properties panel.
+
+## Architectural scope: host versus plugins
+
+`dpVision.meshops` is the home for reusable, application-independent mesh
+algorithms that can support different experiments and plugins. Examples of
+potential host capabilities include mesh clipping and splitting, mesh joining,
+boundary matching/bridging, hole filling/capping, spatial queries, and mesh
+validation. Listing an operation here does not mean it is already implemented;
+the Public API section below describes actual available functionality.
+
+Plugin-specific workflows remain in their plugins. A plugin chooses the input
+geometry, parameters, operation order, and application-specific acceptance
+criteria, while invoking generic host operations as needed. In particular,
+SplintMaker's dental preparation and splint construction workflow should
+remain in its plugin rather than becoming host functionality.
+
+Where appropriate, reusable geometry operations can separate proposal or
+computation, validation, and mutation so automatic, scripted, and interactive
+callers can share the same geometry behavior. This is a design guideline, not a
+required interface for every operation.
+
+Implement generic operations incrementally in response to demonstrated needs,
+with explicit geometry and error contracts, rather than anticipating every
+possible variant or reproducing historical C++ implementations verbatim.
 
 ## Mesh representations
 
@@ -22,7 +46,261 @@ order unless an ordered boundary path is specified.
 
 ## Public API
 
-The package exports five functions and six data classes.
+The package exports topology analysis, cleanup and extraction, spatial query, intersection,
+projection, local patching and boundary bridging operations, together with
+their result data classes.
+
+### Mesh concatenation
+
+`concatenate_meshes(meshes, *, transforms=None, attribute_policy="strict")`
+combines two or more base `Mesh` objects in input order and returns a detached
+`MeshConcatenationResult`.
+It copies each vertex row and authoritative source polygon without welding
+coincident points, deleting duplicate faces, bridging gaps, or changing source
+meshes. Triangles, quads, mixed topology, disconnected parts, isolated vertices
+and empty source meshes are retained. Legacy triangle meshes are represented as
+authoritative triangle polygons in the result.
+
+`vertex_old_to_new` and `polygon_old_to_new` contain one immutable tuple per
+source mesh; each tuple maps its original IDs to global output IDs. The
+`vertex_provenance` and `polygon_provenance` tuples are in output order and
+contain `(source_ordinal, source_element_id)`. These maps can remap explicit
+boundary chains for later `propose_boundary_bridge()` calls. `report` records
+per-source and output counts, the chosen policy, preserved and discarded
+attribute categories, affected source IDs, reasons, material/texture decisions
+and warnings.
+
+Without `transforms`, vertex coordinates and normals are copied in their local
+numeric frames. If supplied, `transforms` must contain one proper rigid 4x4
+matrix per mesh; each maps source-local coordinates into the common output
+frame. Parent/scene transforms are never inspected. Scaling, shear, reflection,
+and malformed matrices are rejected. Transformed normals are rotated and
+normalized, with zero normals retained as zero. Output coordinates are stored
+using Mesh's float32 representation.
+
+The `attribute_policy` controls how non-geometric state is handled:
+
+- `"strict"` (default) preserves the earlier contract. Compatible vertex
+  colors/normals, derived-triangle face colors/normals, UV tables and triangle
+  UV indices are copied. Partial coverage on geometry-bearing sources, dtype
+  disagreement, malformed or unindexed UV data, and incompatible material or
+  texture state raise `ValueError`. Empty meshes contribute no rows and do not
+  count as missing coverage. Face attribute rows follow `Mesh.getTriangles()`;
+  quads contribute two derived-triangle rows. Material dictionaries and the
+  active material must match, including CPU image content. Context-owned GPU
+  textures are not copied; CPU images remain available for lazy upload.
+- `"compatible"` evaluates each supported category independently. A complete,
+  valid category is preserved while incomplete, malformed or incompatible
+  categories are omitted and explained in `report.discarded_attributes`,
+  `report.affected_sources` and `report.discard_reasons`. Color and normal
+  categories can therefore have different outcomes. Texture UV arrays and
+  indices are kept only when every polygon-bearing source has a valid,
+  compatible layout. A material mismatch uses the standard default material
+  and disables texture rendering; valid UV data can still be retained when its
+  layout is compatible. GPU-only texture resources are reported as lost.
+- `"geometry_only"` validates and combines geometry while discarding all source
+  attributes, materials, textures and rendering configuration. The output uses
+  fresh `Mesh` defaults. The report identifies populated discarded categories
+  and affected sources.
+
+All policies reject unknown custom dynamic Mesh attributes and invalid
+geometry/connectivity. Only `compatible` and `geometry_only` bypass validation
+of source attributes that they can discard; no source is modified.
+Backward compatibility: omitting `attribute_policy` selects `"strict"`, which
+retains the original signature, validation failures and preservation behavior.
+The two additional policies are opt-in.
+
+```python
+from dpVision.meshops import concatenate_meshes
+
+result = concatenate_meshes((mesh_a, mesh_b), attribute_policy="compatible")
+chain_a_out = tuple(result.vertex_old_to_new[0][i] for i in chain_a)
+chain_b_out = tuple(result.vertex_old_to_new[1][i] for i in chain_b)
+print(result.report.discarded_attributes, result.report.discard_reasons)
+```
+
+The output does not imply connectedness or manifoldness. Concatenation performs
+no geometric intersection checks and cannot establish that later bridging is
+valid; validate a proposed bridge explicitly before applying it.
+
+### Submesh extraction and connected components
+
+`extract_submesh(mesh, polygon_ids, *, compact_vertices=True)` returns a
+`MeshOperationResult` containing a detached copy of the selected source
+polygons. IDs refer to `Mesh.getPolygons()` order: in polygon mode these are
+authoritative source polygon IDs, while a quad's two derived rendering
+triangles are not separate selectable polygons. For legacy meshes each
+triangle face is one source polygon. Duplicate IDs are ignored and output
+polygons always follow source order. Negative, out-of-range, Boolean and
+non-integer IDs are rejected. Triangle/quad types, winding, connectivity and
+vertex order are retained without welding, repair, clipping or triangulation.
+
+With compaction enabled, only referenced source vertices are retained in their
+original order. Set `compact_vertices=False` to retain the complete source
+vertex array and IDs. Forward maps contain `-1` for removed elements; reverse
+maps refer directly to source IDs. Empty and full selections are valid. The
+operation preserves supported vertex attributes, derived-triangle face
+attributes, UV representations, material state, CPU images and applicable
+rendering settings using the cleanup copy contract. Ambiguous or unsupported
+populated state is rejected. GPU texture handles are not copied; CPU images
+are copied for lazy upload.
+
+`split_connected_components(mesh, *, compact_vertices=True)` returns a
+deterministic tuple of `MeshOperationResult` objects, ordered by the
+lowest source polygon ID in each component. Components come from
+`analyze_topology()` and therefore use shared source edges: polygons touching
+only at a vertex stay separate. Geometrically coincident vertices with
+different IDs do not connect. Isolated vertices are omitted, and polygon-free
+meshes return an empty tuple. Each output maps directly to the input mesh. A
+source vertex shared by separate edge-connected components appears in each
+compact output as an independent vertex row. With compaction disabled, every
+component retains the full vertex array, which can multiply memory use by the
+number of components.
+
+These operations select or separate existing source polygons; extraction is
+not geometric clipping, and component separation is not geometric
+segmentation. Neither operation repairs topology or establishes manifoldness.
+They preserve the existing strict supported-attribute contract and do not
+recompute stored normals. These APIs are additive and do not change existing
+cleanup signatures or behavior.
+
+```python
+from dpVision.meshops import extract_submesh, split_connected_components
+
+region = extract_submesh(mesh, [2, 0])  # output remains in source polygon order
+parts = split_connected_components(mesh)
+for part in parts:
+    print(part.polygon_new_to_old, part.vertex_new_to_old)
+```
+
+### Local boundary triangle patches
+
+`propose_boundary_patch(mesh, *, vertices=None, edges=None, triangles=None,
+description=None)` creates an immutable proposal without changing the source.
+Supply one three-ID `vertices` tuple or `triangles` triples for explicit
+connectivity. Alternatively, supply two consecutive **oriented** boundary
+edges `(a,b), (b,c)` to propose the corner-closing triangle `(b,a,c)`, whose
+winding opposes both source boundary edges. No candidate search or new vertex
+generation is performed. Selection errors are retained as proposal
+diagnostics. The proposal records referenced IDs, consumed boundary edges, a
+description, and a signature of the source geometry, polygon topology and
+supported attributes.
+
+`validate_boundary_patch(mesh, proposal)` returns `PatchValidation` with
+`valid`, `status`, structured `diagnostics`, and geometric `quality` values.
+Statuses distinguish `valid`, `invalid`, and `unsupported`; a valid candidate
+with poor measured quality remains valid and is distinguishable through its
+reported minimum angle, area and aspect ratio rather than an arbitrary global
+threshold. Diagnostics include invalid selection/boundary, stale proposal,
+invalid winding, non-manifold edge, duplicate face, degenerate triangle,
+invalid vertex link, source-surface intersection and unsupported attributes.
+The bounded intersection check compares each proposed triangle with source
+derived triangles and with the other proposed triangles. A shared source vertex
+permits contact only at that point; a shared edge permits contact only along
+that edge. Coplanar triangles sharing an edge are rejected when they occupy the
+same side and overlap. Other coplanar overlaps and ordinary noncoplanar
+crossings are also checked. Near-coplanar and extreme-scale cases remain
+limited by floating-point tolerances, so this is not a general collision
+certificate.
+Quality reports new edge lengths, triangle areas, minimum angle and edge-length
+aspect ratio; these measurements do not reject an otherwise valid patch.
+
+Set `allow_component_merge=True` on the proposal only when connecting distinct
+source components is intended; otherwise validation reports
+`UNINTENDED_COMPONENT_MERGE`.
+
+`apply_boundary_patch(mesh, proposal, validation=None)` rechecks the source
+signature and validation, then returns `MeshPatchResult` containing a detached
+patch Mesh and detached combined Mesh. Both preserve the source vertex array
+and IDs; the patch stores only proposed faces and the combined mesh appends
+triangles while retaining authoritative source polygon connectivity. Vertex
+colors and normals retain their vertex-indexed values. Populated face colors,
+face normals, texture coordinates or texture indices are unsupported because
+new-face mapping and UV seam policy are undefined. Unknown custom Mesh state is
+rejected by the shared meshops input validation. The source remains unchanged.
+
+```python
+from dpVision.meshops import (
+    apply_boundary_patch, propose_boundary_patch, validate_boundary_patch,
+)
+
+proposal = propose_boundary_patch(mesh, vertices=(0, 1, 2))
+validation = validate_boundary_patch(mesh, proposal)
+if validation.valid:
+    result = apply_boundary_patch(mesh, proposal, validation)
+```
+
+This intentionally small API supports explicit local triangles and a two-edge
+corner. It does not implement an advancing front, large-hole reconstruction,
+surface fitting, or remeshing. Callers choose the selected elements and may
+preview `proposal.triangles` before applying the validated result.
+
+Run `dev/mesh_patching_demo.py` from the repository root to write a nonplanar
+corner case and two sequential public-API operations under
+`experiment-results/mesh-patching-0.19.0/`. Each valid step includes source,
+patch and combined OBJ files plus `diagnostics.json`.
+
+### Local boundary bridging
+
+`propose_boundary_bridge(mesh, chain_a, chain_b, *, anchors=None,
+options=None, allow_component_merge=False)` proposes a triangle strip between
+two explicitly selected open boundary chains. Each chain is an ordered sequence
+of at least two distinct existing vertex IDs. Every consecutive pair must be a
+source boundary edge; chains must be vertex-disjoint, simple and open. The
+proposal uses only existing vertices, leaves the source unchanged, and is
+compatible with `validate_boundary_patch()` and `apply_boundary_patch()`.
+
+The source face winding determines chain direction. The proposal normalizes
+either supplied chain ordering so the strip uses the opposite direction along
+each attached source boundary edge. This also fixes endpoint correspondence for
+an oriented strip; no automatic endpoint search or source-face reversal occurs.
+There is no supported anchor syntax in this initial version. `anchors` and
+`options` must be `None`; ambiguous or inconsistent source winding is rejected
+with proposal diagnostics. Open chains only are supported. Connecting separate
+source components requires `allow_component_merge=True` and is checked again by
+the common validator.
+
+The strip is a monotone path through the `(len(chain_a), len(chain_b))` advance
+grid. Each path step adds one triangle, so a complete strip has
+`len(chain_a) + len(chain_b) - 2` triangles. Dynamic programming minimizes the
+sum of per-triangle scores. For side lengths `l_i` and doubled area `area2`, the
+score is the mean side length multiplied by
+`sum(l_i**2) / (2*sqrt(3)*area2)`. The shape factor is 1 for an equilateral
+triangle and grows as the triangle becomes less well shaped. Ties retain the
+first predecessor visited in deterministic A-advance-then-B-advance order.
+Degenerate steps are excluded. The globally lowest-cost path is not retried if
+common validation rejects it for intersections or topology.
+
+Validation retains the patch validator's edge/vertex link, winding,
+component-merge and bounded triangle intersection checks. The numerical
+intersection limitations described above apply. Quality additionally reports
+`bridge_triangle_count`, unique `cross_chain_connections` as `(vertex pair,
+length)` records, and total `bridge_area`. Poor quality is measured, not
+rejected by a universal threshold. Coordinates and distances use the mesh's
+coordinate units; this version has no configurable distance cutoff.
+
+The dynamic program takes `O(m*n)` states for chain vertex counts `m` and `n`,
+with constant transition work per state; validation additionally compares
+proposed triangles against source derived triangles and each other. The
+operation does not close the rest of an opening, add Steiner vertices,
+resample, repair notches, prove global manifoldness, or reconstruct a surface.
+
+```python
+from dpVision.meshops import (
+    apply_boundary_patch, propose_boundary_bridge, validate_boundary_patch,
+)
+
+proposal = propose_boundary_bridge(mesh, ordered_edge_chain_a,
+    ordered_edge_chain_b)
+validation = validate_boundary_patch(mesh, proposal)
+if validation.valid:
+    result = apply_boundary_patch(mesh, proposal, validation)
+    print(dict(validation.quality)["cross_chain_connections"])
+```
+
+Run `.venv/Scripts/python.exe dev/mesh_boundary_bridging_demo.py` from the
+repository root to write source, bridge and combined OBJ files plus diagnostics
+under `experiment-results/mesh-bridging-0.20.0/`.
 
 ### Functions
 
@@ -85,6 +363,68 @@ polygon leaves vertices unused. Run `remove_unused_vertices()` separately to
 compact them. It does not repair self-intersections, winding, holes or
 triangulation.
 
+#### `fill_planar_hole(mesh, domain, *, tolerance=None) -> PlanarHoleFillResult`
+
+Fills one explicitly selected planar domain in an exact base `Mesh`. Construct
+`domain` as `PlanarFillingDomain(outer, holes=())`, where each loop is an
+ordered sequence of source vertex IDs and omits the repeated closing ID. The
+outer loop must be counter-clockwise and each hole loop clockwise in the
+inferred 2D frame. Hole association is explicit; disconnected loops are never
+grouped by proximity. Every selected edge must be an actual source boundary
+edge incident to one polygon, every loop vertex must have boundary degree two,
+and source edge winding must oppose the patch boundary winding.
+
+The operation fits a plane to selected boundary vertices, retains their source
+3D coordinates, and validates planarity against `tolerance`. The default is
+`1e-9 * max(boundary bounding-box diagonal, 1)` in mesh coordinate units. An
+explicit tolerance is finite, positive and absolute. Contours that intersect,
+touch, have invalid nesting, or have degenerate area/clearance are rejected.
+Malformed or invalid topology raises `ValueError` (wrong Python types raise
+`TypeError`). Valid requests outside the implementation, including
+nonplanarity and unsupported populated face/texture attributes, raise
+`UnsupportedFillingError`, a `NotImplementedError` subclass.
+
+The selected backend is Shapely 2.1 or newer's
+`constrained_delaunay_triangles()`, which requires GEOS 3.10 or newer. It
+supports polygon holes and documents preservation of polygon boundary edges.
+The host dependency is `shapely>=2.1`; Shapely is BSD 3-Clause licensed and GEOS
+is LGPL 2.1. The evaluated alternatives were `triangle` (LGPL-3.0 Python
+wrapper around Shewchuk Triangle, whose upstream license restricts commercial
+redistribution), `meshpy` (MIT wrapper with Triangle and TetGen backends
+carrying their own restrictive and AGPL terms), and `mapbox_earcut` (ISC, but
+without a documented constrained-Delaunay guarantee or correctness guarantee
+for arbitrary input). SciPy was installed but does not expose an equivalent
+constrained polygon triangulation API. This polygon backend adds no Steiner
+vertices.
+Unexpected output coordinates that do not map to input source IDs are rejected.
+
+The result's `patch` and `combined` meshes retain the original vertex array and
+source IDs. `patch` contains only the generated triangles; `combined` preserves
+source polygons and appends those triangles. No coordinate welding, internal
+vertices, smoothing or curvature reconstruction is performed. Vertex-indexed
+colors and normals retain their source values. Populated face colors/normals and
+texture coordinates/indices are rejected rather than dropped. The operation
+does not mutate the source mesh. It checks boundary constraints, triangle area
+coverage, float32 nondegeneracy, affected vertex links, and bounded intersections
+against non-adjacent source triangles. It does not claim global manifoldness or
+global watertightness of unrelated source geometry.
+
+```python
+from dpVision.meshops import PlanarFillingDomain, fill_planar_hole
+
+domain = PlanarFillingDomain(outer=(12, 18, 25, 31))
+result = fill_planar_hole(mesh, domain)
+print(result.triangles, result.backend)
+```
+
+This version does not infer loop relationships, support branched/open chains,
+fill arbitrary nonplanar openings, add interior vertices, repair ambiguous
+topology, or guarantee intersection absence against every distant source
+component. Narrow passages at or below the numerical clearance tolerance are
+unsupported. Reproduce the synthetic cases with `dev/mesh_hole_filling_demo.py`;
+the ignored result directory contains separate source, patch and combined OBJ
+files and machine-readable diagnostics.
+
 Both operations require an exact pyDpVision `Mesh` with three-dimensional
 coordinates and valid triangle/quad connectivity. Invalid legacy indices,
 misaligned populated attributes, custom instance attributes, unknown
@@ -95,7 +435,7 @@ parent-transform matrices; coordinates remain in the input mesh's local frame.
 
 ### Data classes
 
-All six data classes are frozen. Their sequence-valued fields are tuples.
+Result data classes are frozen. Their sequence-valued fields are tuples.
 
 #### `MeshTopology`
 
@@ -170,6 +510,27 @@ as `trace_boundary_edges()` for its boundary edges.
 `polygon_count_after`, `removed_vertex_count` and `removed_polygon_count` are
 integer counts. `warnings` is a tuple of strings. Mapping tuples contain
 immutable Python integers and do not alias mesh arrays.
+
+#### `PlanarFillingDomain`
+
+| Field | Contents |
+| --- | --- |
+| `outer` | Ordered source vertex IDs forming the CCW outer boundary. |
+| `holes` | Explicitly associated clockwise source vertex ID loops. |
+
+#### `PlanarHoleFillResult`
+
+| Field | Contents |
+| --- | --- |
+| `patch` | Detached triangle Mesh over original source vertices and IDs. |
+| `combined` | Detached source Mesh with patch triangles appended. |
+| `boundary_edges` | Canonical source boundary edges consumed by the patch. |
+| `triangles` | Generated triangle connectivity in source vertex IDs. |
+| `planarity_error`, `tolerance` | Maximum boundary plane residual and accepted tolerance, in source units. |
+| `backend` | Shapely/GEOS constrained-Delaunay backend description. |
+
+`UnsupportedFillingError` distinguishes valid geometry outside the implemented
+contract from invalid input, which raises `ValueError`.
 
 ### Cleanup attribute behavior
 
@@ -387,3 +748,244 @@ paths = contours_to_annotation_paths(result)
 
 Extreme finite coordinates can overflow float64 intermediate differences; the
 operation does not rescale arbitrary dynamic ranges.
+
+## Mesh-to-mesh intersection
+
+`intersect_meshes(mesh_a, mesh_b, *, transform_a=None, transform_b=None,
+tolerance=None)` returns `MeshMeshIntersectionResult`. It operates read-only on
+the host's derived triangles, so legacy triangles and authoritative triangle,
+quad and mixed meshes are supported. `triangle_id_a/b` address those derived
+arrays; `polygon_id_a/b` address authoritative polygons (legacy triangle IDs
+are also their polygon IDs). Quad IDs follow the fixed fan mapping. Contact
+`kind` is `point`, `segment`, `coplanar_point`, `coplanar_edge`,
+`coplanar_area`, or `degenerate`. Coplanar overlap records identify their pair
+and area but deliberately create no transverse graph segment.
+
+The result fields are: `contacts` (all detected triangle-pair records),
+`points` (the point table for every detected contact),
+`segments` (unique transverse segment records), `graph` (the
+`IntersectionGraph` for transverse segments), `contours` (maximal graph paths),
+`point_contacts` (point-table IDs for isolated point contacts, including
+coplanar point contact), `coplanar_contacts` (indices into `contacts` for all
+coplanar classifications), `ambiguous_pairs` (derived triangle ID pairs),
+`ambiguous_endpoint_associations` (feature-key collisions with coordinates
+farther apart than tolerance), `unresolved_graph_configurations` (raw partial
+collinear segment overlaps that need subdivision reconciliation),
+`contours_complete` (true when no currently detected graph-assembly problem
+was found; this is not a certificate that all geometric intersections or
+contours are complete),
+`degenerate_triangle_ids_a/b` (skipped derived IDs), `tolerance`,
+`angular_tolerance`, and `statistics`.
+
+Each `MeshTriangleContact` has derived `triangle_id_a/b`, source
+`polygon_id_a/b`, `kind`, `point_ids` into `points`, `segment_ids` into the
+result's `segments` tuple, pair-local `endpoint_barycentrics` in `point_ids`
+order, and `area` (nonzero only for positive-area coplanar overlap). Each
+`MeshIntersectionSegment` has `vertex_ids` into `points`, all contributing
+`triangle_pairs` and `polygon_pairs`, a `canonical_barycentric_pair`, and
+`pair_barycentrics` containing endpoint barycentrics for every contributing
+triangle pair. `barycentric_a/b` are endpoint values for the named canonical
+pair. Barycentric tuples follow each derived triangle's vertex order and
+reconstruct coordinates in the common frame after applying its explicit
+transform. Segment vertex IDs refer to `points`; graph edge IDs refer to
+`graph.vertices`. The graph contains only endpoints of transverse segments;
+isolated and coplanar contacts remain in `points` and `contacts`.
+`MeshIntersectionStatistics` reports the A and B triangle counts,
+their product (`theoretical_pair_count`), broad-phase and tested candidate
+counts, contact-record count, and broad, narrow, graph-assembly and total
+seconds. The graph's
+edge provenance is a tuple of contributing triangle-pair tuples aligned with
+the sorted graph edges.
+
+All coordinates and barycentrics are float64 in the common calculation frame.
+Each optional affine transform maps that mesh's local coordinates into this
+frame; scene parent transforms are never inspected. Default distance tolerance
+is `1e-12 * max(mesh A diagonal, mesh B diagonal, 1)`; an explicit tolerance is
+absolute and nonnegative. Parallelism uses a separate fixed sine threshold of
+`1e-12`. These are floating point predicates, not exact or certified geometry
+tests. Barycentrics use oriented areas in the dominant 2D projection rather
+than a cancellation-prone Gram determinant. A nondegenerate triangle whose
+barycentrics cannot be represented raises `FloatingPointError` with the
+derived triangle pair; nonfinite barycentrics are never returned. Coplanar
+clipping uses exact projected half-plane boundaries in local coordinates.
+Tolerance does not expand clip edges or snap constructed vertices. Triangle
+inclusion uses physical edge distances, including for thin triangles.
+Tolerance-band contacts whose coordinates do not lie on both exact triangle
+surfaces within coordinate-scaled roundoff are listed in `ambiguous_pairs`.
+Degenerate derived triangle IDs are returned and those triangles are excluded
+from contact detection. Near-parallel separated pairs within the ambiguity
+band are also listed in `ambiguous_pairs`.
+
+Candidate generation uses SciPy `cKDTree` over conservative triangle
+circumspheres, then filters candidates with tolerance-expanded AABBs. SciPy is
+already a project dependency. It reports input counts, theoretical pairs,
+broad-phase candidates, tested candidates, contacts and elapsed times. Dense
+overlap can still require quadratic narrow-phase work. `points` and graph vertices are the
+same immutable float64 array. Graph edges describe only transverse segments;
+`segments` retain every contributing triangle pair and source polygon pair,
+plus pair-specific endpoint barycentrics. Contact point IDs also include
+point-only and coplanar contacts. Endpoint keys use the source vertex,
+edge or derived-triangle feature on both meshes; coordinate proximity alone
+does not join contours. A reused feature key with coordinates discrepant by
+more than tolerance is retained as a separate unresolved endpoint and listed
+in `ambiguous_endpoint_associations`. Raw partially overlapping collinear
+segments sharing a source polygon pair are listed in
+`unresolved_graph_configurations`; they are not split or reconciled. This
+diagnostic currently examines only segment pairs that share source
+polygon-pair provenance; other overlapping graph configurations may go
+undetected. `contours_complete` is false when either graph diagnostic is
+nonempty, and true means only that no such currently detected graph-assembly
+problem was found. It does not certify complete geometric intersection
+detection, contour completeness, or absence of other unresolved geometry.
+Branch vertices remain explicit and maximal contours stop at them. Closed
+contour point lists omit a repeated endpoint.
+
+This API is additive; `intersect_mesh_plane()` and its result types retain their
+existing signature and behavior. No mesh mutation, splitting, Boolean
+operation, coplanar region union, snapping or topology repair is performed.
+
+```python
+from dpVision.meshops import intersect_meshes
+
+result = intersect_meshes(mesh_a, mesh_b, transform_b=world_from_b)
+for contact in result.contacts:
+    print(contact.kind, contact.triangle_id_a, contact.polygon_id_b)
+for contour in result.contours:
+    print(contour.closed, contour.points)
+print(result.statistics)
+```
+
+## Mesh-plane clipping
+
+`clip_mesh_by_plane(mesh, origin, normal, *, keep="both", tolerance=None,
+transform=None)` returns `MeshPlaneClipResult` containing detached `negative`
+and `positive` meshes. It clips the mesh's derived triangles and creates actual
+intersection vertices and triangle fragments. Source quads and mixed meshes use
+the same fixed fan as `Mesh`; output is triangulated. The result also provides
+`negative_source_polygons` and `positive_source_polygons`, one source polygon ID
+per output triangle, plus per-side `*_ambiguous_triangles` IDs referring to
+input derived triangles whose classification is near the tolerance boundary.
+Per-side `*_degenerate_triangles` identifies source derived triangles whose
+clipped contact produced only a point/line or a zero-area fragment; such
+fragments are omitted. Degenerate input triangles and output triangles that
+collapse during float32 storage raise `ValueError`.
+
+Signed distance is `dot(point - origin, normalized_normal)`: negative retains
+distance `<= 0`, positive retains distance `>= 0`. A nonzero normal is
+normalized. The default absolute distance tolerance is `1e-12 * max(mesh
+diagonal, 1)` in the clipping frame. Signed distances with absolute value at
+most the tolerance are classified as zero, but source vertex coordinates are
+not projected onto the plane. These vertices belong to both sides. Thus a
+triangle with a vertex inside the tolerance band and neighbors on opposite
+sides is partitioned at that shared on-band vertex; its outputs meet there
+without a gap. Any geometric deviation of such a boundary from the exact plane
+is bounded by the tolerance. Wholly on-plane derived triangles are retained
+in both outputs. A contact that leaves only a line or point emits no
+zero-area face. `keep` accepts `"negative"`, `"positive"`, or `"both"`; the
+unrequested side is an empty detached mesh. Fully retained geometry is copied
+as triangles. No cut cap is generated, so clipped closed surfaces have an open
+boundary.
+
+Original vertices and intersections are indexed by source vertex IDs and
+undirected source edge IDs. Thus adjacent derived triangles share an edge
+intersection, including when the edge is a quad fan diagonal. Distinct source
+vertices with equal coordinates are never welded. Fragment winding follows the
+input derived-triangle winding. Coordinates and intersection parameters are
+computed in float64; the host `Mesh` stores output coordinates as float32, so
+small features can collapse at storage precision. Explicit `transform` is a
+finite invertible affine local-to-clipping-frame matrix; output vertex
+coordinates are in that frame, and parent scene transforms are not composed.
+
+Vertex colors and normals with the host vertex-indexed layout are retained;
+values on generated edge vertices are linearly interpolated (integer color
+channels are cast to their original dtype). Face colors and normals are copied
+from the source derived triangle for each fragment. With an explicit
+`transform`, populated vertex and face normals use the inverse transpose of its
+linear component and are normalized; zero normals remain zero. Output faces
+retain the source-derived vertex order. For a transform with negative
+determinant, the normal map is multiplied by `-1` so transformed normals align
+with the geometric normals implied by that retained winding. This convention
+preserves index winding and its oriented face normals; it differs from treating
+the inverse-transpose result alone as an unoriented outward normal. When
+`transform=None`, normal arrays retain their existing copy/interpolation values
+without normalization. Populated texture coordinates/indices are rejected
+because clipping can create UV seams that a
+shared geometric vertex cannot represent safely. Invalid indices, repeated
+triangle vertices, zero-area derived triangles, malformed known attributes,
+custom dynamic Mesh state, and unsupported texture layouts fail explicitly.
+The source mesh is not mutated. Output provenance refers to source polygons,
+not derived triangle IDs; the ambiguity tuples refer to derived triangle IDs.
+
+```python
+from dpVision.meshops import clip_mesh_by_plane
+
+result = clip_mesh_by_plane(mesh, origin=[0, 0, 0], normal=[0, 0, 1], keep="both")
+print(result.negative.triangleCount(), result.positive.triangleCount())
+print(result.negative_source_polygons)
+```
+
+Run `.venv/Scripts/python.exe dev/mesh_clipping_demo.py` on Windows to create
+source and uncapped clipped OBJ meshes under
+`experiment-results/mesh-clipping-0.17.0/` for direct application inspection.
+
+## Mesh projection to a height field
+
+`project_meshes_to_height_field(meshes, *, origin, spacing, shape,
+transforms=None, batch_size=65536, margin=None, include_source_ids=True)`
+returns a `HeightFieldProjection`. It builds one
+`MeshSpatialIndex` snapshot for each input and uses its batched ray casting;
+Open3D remains optional and is required only when the operation is called.
+Each transform is an explicit affine map from that mesh's local coordinates to
+the projection frame. Parent scene transforms are not composed automatically.
+
+The grid's `origin` is the lower-left sample `(x, y)` in projection-frame
+coordinates. `spacing` is a positive scalar or `(dx, dy)` pair in the source
+geometry's coordinate units. `shape=(rows, columns)` determines the sample
+count; X varies by column and Y by row. Rays always use local direction
+`(0, 0, -1)`. Position and orient the projection frame with the explicit mesh
+transform; the core API does not inspect scene hierarchy. Ray origins use each
+transformed mesh's verified maximum Z plus `margin`, or a default margin of 1%
+of its Z extent (with a floating-point scale floor). Therefore, rays return the
+highest intersection for each XY sample when their coverage includes all
+relevant geometry. Valid result point X/Y coordinates are exactly the
+corresponding float64 grid sample coordinates; the numerical ray parameter
+affects only Z. Multiple meshes are combined by maximum returned Z; ties retain
+the earlier input mesh. This matches the reference
+CSiateczka1 `zrobWycisk2` highest-Z update for downward rays, while replacing its
+mutable vertex-pointer map with explicit numerical arrays and using
+`MeshSpatialIndex` for intersection queries.
+
+`HeightFieldProjection` contains float64 `origin`, `spacing`, `heights`, and
+`points`; boolean `mask`; `mesh_ids`; fixed local direction `(0, 0, -1)`; and
+`shape`.
+Misses are `False` in `mask`, NaN in `heights` and `points`, and -1 in IDs.
+Optional `triangle_ids` and `source_polygon_ids` are `None` when provenance is
+disabled. Arrays are read-only. `x_coordinates` and `y_coordinates` expose the
+sample coordinates. `to_mesh(quads=True)` converts valid samples into a
+detached host Mesh, retaining vertices in row-major sample order and adding
+only quads whose four corners are valid. `quads=False` emits a fixed diagonal
+pair of triangles per complete cell. No cell bridges a missing sample, and no
+closure, thickening, smoothing, or gap filling is performed. Mesh storage
+currently converts coordinates to the host Mesh's float32 vertex array even
+though raw projection results are float64. A cell is omitted if that conversion
+collapses either triangle in its fixed diagonal split to zero area.
+
+Open3D's ray scene stores float32 geometry and ray values. Its bounding-center
+translation mitigates large coordinate offsets, but cannot preserve arbitrary
+detail when the coordinate range or feature scale exceeds float32 precision.
+The returned hit points and heights are float64 representations of backend
+results, not higher precision intersections. Construction and query errors,
+including degenerate triangles and float32-collapsed geometry, are propagated
+with the spatial-index diagnostics. Source meshes are not mutated; each index
+is a query-time snapshot. Temporary ray inputs are bounded by `batch_size`,
+while the returned grid arrays scale with `rows * columns`.
+
+Run `.venv/Scripts/python.exe dev/mesh_heightfield_demo.py` on Windows (or
+`python dev/mesh_heightfield_demo.py` in the project environment). It writes an
+OBJ inspection scene to `experiment-results/mesh-heightfield-0.16.0/`, showing
+a non-planar source, a projection with uncovered border samples, two sources,
+their upper-envelope projection, and a positioned projection frame. The frame
+transform is composed explicitly as
+`mesh_to_grid = inverse(grid_to_world) @ mesh_to_world`; source and projected
+copies are written in world coordinates for inspection. Open the OBJ in
+pyDpVision to inspect it.

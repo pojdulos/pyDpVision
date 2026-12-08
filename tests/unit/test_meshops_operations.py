@@ -4,7 +4,10 @@ import pytest
 from dpVision.mesh import Mesh
 from dpVision.object import Object
 from dpVision.transform import Transform
-from dpVision.meshops import remove_degenerate_polygons, remove_unused_vertices
+from dpVision.meshops import (
+	extract_submesh, remove_degenerate_polygons, remove_unused_vertices,
+	split_connected_components,
+)
 
 
 def _legacy(vertices, faces):
@@ -21,6 +24,158 @@ def _polygons(vertices, polygons):
 
 def _rows(mesh):
 	return tuple(tuple(int(value) for value in polygon) for polygon in mesh.getPolygons())
+
+
+def test_extract_submesh_preserves_selected_source_order_maps_and_attributes():
+	mesh = _polygons(
+		[[0, 0, 0], [1, 0, 0], [0, 1, 0], [3, 0, 0], [4, 0, 0], [4, 1, 0],
+		 [3, 1, 0], [9, 9, 9]],
+		[[0, 1, 2], [3, 4, 5, 6], [1, 3, 6]])
+	mesh.m_vcolors = np.arange(32, dtype=np.uint8).reshape(8, 4)
+	mesh.m_vnormals = np.arange(24, dtype=np.float32).reshape(8, 3)
+	mesh.m_fcolors = np.arange(16, dtype=np.uint8).reshape(4, 4)
+	mesh.m_fnormals = np.arange(12, dtype=np.float32).reshape(4, 3)
+	mesh.m_tcoords = np.arange(20, dtype=np.float32).reshape(10, 2)
+	mesh.m_tindices = np.asarray([[0, 1, 2], [3, 4, 5], [6, 7, 8], [1, 2, 3]], dtype=np.uint32)
+	before_vertices, before_polygons = mesh.m_vertices.copy(), _rows(mesh)
+	result = extract_submesh(mesh, [2, 1, 2])
+	assert result.report.operation == "extract_submesh"
+	assert result.polygon_new_to_old == (1, 2)
+	assert result.polygon_old_to_new == (-1, 0, 1)
+	assert result.vertex_new_to_old == (1, 3, 4, 5, 6)
+	assert result.vertex_old_to_new == (-1, 0, -1, 1, 2, 3, 4, -1)
+	assert _rows(result.mesh) == ((1, 2, 3, 4), (0, 1, 4))
+	assert np.array_equal(result.mesh.m_fcolors, mesh.m_fcolors[[1, 2, 3]])
+	assert np.array_equal(result.mesh.m_fnormals, mesh.m_fnormals[[1, 2, 3]])
+	assert np.array_equal(result.mesh.m_tindices, mesh.m_tindices[[1, 2, 3]])
+	assert np.array_equal(result.mesh.m_vcolors, mesh.m_vcolors[[1, 3, 4, 5, 6]])
+	assert result.mesh.parent is None and result.mesh.m_data == []
+	assert np.array_equal(mesh.m_vertices, before_vertices) and _rows(mesh) == before_polygons
+	assert not np.shares_memory(result.mesh.m_vertices, mesh.m_vertices)
+	assert not np.shares_memory(result.mesh.m_fcolors, mesh.m_fcolors)
+
+
+def test_extract_submesh_legacy_empty_full_noncompact_and_uv_forms():
+	mesh = _legacy([[0, 0, 0], [1, 0, 0], [0, 1, 0], [8, 8, 8]], [[0, 1, 2]])
+	mesh.m_tcoords = np.arange(8, dtype=np.float32).reshape(4, 2)
+	mesh.m_tindices = mesh.m_faces.copy()
+	full = extract_submesh(mesh, [0, 0])
+	assert _rows(full.mesh) == ((0, 1, 2),)
+	assert full.vertex_old_to_new == (0, 1, 2, -1)
+	assert np.array_equal(full.mesh.m_tcoords, mesh.m_tcoords[:3])
+	assert np.array_equal(full.mesh.m_tindices, full.mesh.m_faces)
+	empty = extract_submesh(mesh, [])
+	assert empty.polygon_old_to_new == (-1,) and empty.polygon_new_to_old == ()
+	assert empty.mesh.m_vertices.shape == (0, 3) and empty.mesh.m_faces.shape == (0, 3)
+	all_vertices = extract_submesh(mesh, [0], compact_vertices=False)
+	assert all_vertices.mesh.m_vertices.shape == (4, 3)
+	assert all_vertices.vertex_old_to_new == (0, 1, 2, 3)
+	assert all_vertices.mesh.m_tcoords.shape == (4, 2)
+	assert np.array_equal(all_vertices.mesh.m_tindices, mesh.m_tindices)
+	mesh.m_tcoords = np.arange(12, dtype=np.float32).reshape(6, 2)
+	mesh.m_tindices = np.asarray([[3, 4, 5]], dtype=np.uint32)
+	independent = extract_submesh(mesh, [0])
+	assert np.array_equal(independent.mesh.m_tcoords, mesh.m_tcoords)
+	assert np.array_equal(independent.mesh.m_tindices, mesh.m_tindices)
+
+
+def test_extract_submesh_disconnected_selection_maps_original_ids():
+	mesh = _polygons(
+		[[0, 0, 0], [1, 0, 0], [0, 1, 0], [3, 0, 0], [4, 0, 0], [3, 1, 0], [9, 9, 9]],
+		[[0, 1, 2], [3, 4, 5]])
+	result = extract_submesh(mesh, [1, 0])
+	assert result.polygon_new_to_old == (0, 1)
+	assert result.vertex_new_to_old == (0, 1, 2, 3, 4, 5)
+	assert result.polygon_old_to_new == (0, 1)
+	assert result.vertex_old_to_new == (0, 1, 2, 3, 4, 5, -1)
+	assert _rows(result.mesh) == ((0, 1, 2), (3, 4, 5))
+
+
+@pytest.mark.parametrize("ids, exception", [
+	([ -1 ], ValueError), ([1], ValueError), ([1.0], TypeError), ([True], TypeError),
+	(3, TypeError),
+])
+def test_extract_submesh_rejects_invalid_polygon_ids(ids, exception):
+	mesh = _legacy([[0, 0, 0], [1, 0, 0], [0, 1, 0]], [[0, 1, 2]])
+	with pytest.raises(exception):
+		extract_submesh(mesh, ids)
+
+
+def test_extract_submesh_rejects_ambiguous_and_unsupported_attributes_and_copies_materials():
+	from PyQt5.QtGui import QColor, QImage
+	mesh = _legacy([[0, 0, 0], [1, 0, 0], [0, 1, 0], [8, 8, 8]], [[0, 1, 2]])
+	mesh.m_tcoords = np.zeros((4, 2), dtype=np.float32)
+	with pytest.raises(ValueError, match="indexing is ambiguous"):
+		extract_submesh(mesh, [0])
+	mesh.m_tcoords = np.empty((0, 2), dtype=np.float32)
+	mesh.m_fcolors = np.zeros((2, 4), dtype=np.uint8)
+	with pytest.raises(ValueError, match="m_fcolors"):
+		extract_submesh(mesh, [0])
+	mesh.m_fcolors = np.empty((0, 4), dtype=np.uint8)
+	image = QImage(2, 2, QImage.Format_RGBA8888)
+	image.fill(QColor(12, 34, 56, 78))
+	mesh.materials[""].dTexImage = image
+	mesh.materials[""].dTexture = object()
+	result = extract_submesh(mesh, [0])
+	assert result.report.warnings
+	assert result.mesh.materials[""].dTexImage is not image
+	assert result.mesh.materials[""].dTexImage.pixelColor(0, 0) == image.pixelColor(0, 0)
+	mesh.materials[""].dTexImage = None
+	with pytest.raises(ValueError, match="GPU texture without a copyable CPU image"):
+		extract_submesh(mesh, [0])
+
+
+def test_split_connected_components_keeps_edge_components_and_mappings_deterministic():
+	mesh = _polygons(
+		[[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0],
+		 [3, 0, 0], [4, 0, 0], [3, 1, 0], [0, 0, 0], [9, 9, 9]],
+		[[0, 1, 2], [1, 3, 2], [4, 5, 6], [7, 6, 5]])
+	first = split_connected_components(mesh)
+	second = split_connected_components(mesh)
+	assert len(first) == 2 and len(second) == 2
+	assert all(result.report.operation == "split_connected_components" for result in first)
+	assert [result.polygon_new_to_old for result in first] == [(0, 1), (2, 3)]
+	assert [result.polygon_old_to_new for result in first] == [(0, 1, -1, -1), (-1, -1, 0, 1)]
+	assert [result.vertex_new_to_old for result in first] == [(0, 1, 2, 3), (4, 5, 6, 7)]
+	assert [tuple(_rows(result.mesh)) for result in first] == [((0, 1, 2), (1, 3, 2)), ((0, 1, 2), (3, 2, 1))]
+	assert [r.polygon_new_to_old for r in first] == [r.polygon_new_to_old for r in second]
+	assert len(split_connected_components(mesh, compact_vertices=False)[0].mesh.m_vertices) == 9
+	assert split_connected_components(_legacy([[0, 0, 0]], [])) == ()
+
+
+def test_split_components_vertex_touch_coincident_ids_and_isolated_vertices():
+	mesh = _polygons(
+		[[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 0], [2, 0, 0], [1, 0, 0],
+		 [0, -1, 0], [8, 8, 8]],
+		[[0, 1, 2], [0, 4, 6], [3, 4, 5]])
+	components = split_connected_components(mesh)
+	assert len(components) == 3
+	assert components[0].vertex_new_to_old == (0, 1, 2)
+	assert components[1].vertex_new_to_old == (0, 4, 6)
+	assert components[2].vertex_new_to_old == (3, 4, 5)
+	assert np.array_equal(mesh.m_vertices[0], mesh.m_vertices[3])
+	assert all(7 not in result.vertex_new_to_old for result in components)
+
+
+def test_concatenate_then_split_recovers_triangle_and_quad_provenance():
+	from dpVision.meshops import concatenate_meshes
+	triangle = Mesh.createFromPolygons([[0, 0, 0], [1, 0, 0], [0, 1, 0]], [[0, 1, 2]])
+	quad = Mesh.createFromPolygons([[3, 0, 0], [4, 0, 0], [4, 1, 0], [3, 1, 0]], [[0, 1, 2, 3]])
+	joined = concatenate_meshes((triangle, quad))
+	components = split_connected_components(joined.mesh)
+	assert len(components) == 2
+	for component in components:
+		old_poly = component.polygon_new_to_old[0]
+		if old_poly == 0:
+			assert _rows(component.mesh) == ((0, 1, 2),)
+			assert np.array_equal(component.mesh.m_vertices, triangle.m_vertices)
+			assert component.vertex_new_to_old == (0, 1, 2)
+			assert joined.polygon_provenance[old_poly] == (0, 0)
+		else:
+			assert _rows(component.mesh) == ((0, 1, 2, 3),)
+			assert np.array_equal(component.mesh.m_vertices, quad.m_vertices)
+			assert component.vertex_new_to_old == (3, 4, 5, 6)
+			assert joined.polygon_provenance[old_poly] == (1, 0)
 
 
 def test_remove_unused_legacy_vertices_maps_attributes_and_preserves_topology():

@@ -269,6 +269,20 @@ class Volumetric(Object):
 		return tuple((int(getattr(self, 'm_min' + axis)), int(getattr(self, 'm_max' + axis)))
 			for axis in ('Column', 'Row', 'Slice'))
 
+	def as_numpy(self):
+		"""Return a zero-copy, read-only view of ndarray or memmap voxel storage.
+
+		The returned view keeps its backing array alive for its own lifetime and
+		preserves the source dtype, layout and mapping. No copy or dtype conversion
+		is performed. Legacy list-backed volumes raise ``TypeError`` rather than
+		being silently materialized. Existing ``m_volume`` access is unchanged.
+		"""
+		if not isinstance(self.m_volume, np.ndarray):
+			raise TypeError("Volumetric.as_numpy() requires ndarray voxel storage")
+		view = self.m_volume.view()
+		view.setflags(write=False)
+		return view
+
 	def set_voi_bounds(self, bounds):
 		"""Set inclusive X/Y/Z bounds atomically; reject empty or out-of-grid VOIs."""
 		values = np.asarray(bounds)
@@ -645,7 +659,10 @@ class Volumetric(Object):
 		#volume = np.array(trójwymiarowa_lista)  # zamień 'trójwymiarowa_lista' na swoją listę
 		
 		sigma = 3  # Parametr sigma kontroluje stopień rozmycia
-		self.m_volume = gaussian_filter(self.m_volume, sigma=sigma)
+		if isinstance(self.m_volume, np.ndarray) and self.m_volume.dtype.kind in 'iu':
+			self.m_volume = gaussian_filter(self.m_volume, sigma=sigma, output=np.float64)
+		else:
+			self.m_volume = gaussian_filter(self.m_volume, sigma=sigma)
 		self.mark_dicom_pixel_data_modified()
 
 	def aply_window(self, x, c, w, ymin=0.0, ymax=1.0):
@@ -653,7 +670,9 @@ class Volumetric(Object):
 			c - window center, w - window width
 			ymin, ymax - destination data intensity range
 		'''
-		y = np.zeros_like(x)
+		input_array = np.asarray(x)
+		output_dtype = np.float64 if input_array.dtype.kind in 'iu' else None
+		y = np.zeros_like(x, dtype=output_dtype)
 		y[x <= (c - 0.5 - (w - 1) / 2)] = ymin
 		y[x > (c - 0.5 + (w - 1) / 2)] = ymax
 		y[(x > (c - 0.5 - (w - 1) / 2)) & (x <= (c - 0.5 + (w - 1) / 2))] = \
@@ -3613,6 +3632,7 @@ class Volumetric(Object):
 		return volum
 	
 	def drawBox(self, origin=[0,0,0], size=[10,10,10], color=1000.):
+		self._promote_integer_volume_for_draw_color(color)
 		layers, rows, cols = self.shape
 		for z in tqdm(range(size[0]), desc=f"drawing volumetric box: origin = {origin}, size = {size}..."):
 			for y in range(size[1]):
@@ -3623,6 +3643,7 @@ class Volumetric(Object):
 		self.mark_dicom_pixel_data_modified()
 
 	def drawSphere(self, origin=[0,0,0], radius=1, color=1000.):
+		self._promote_integer_volume_for_draw_color(color)
 		origin_z, origin_y, origin_x = origin
 		z_min = max(0, origin_z - radius)
 		z_max = min(self.shape[0], origin_z + radius + 1)
@@ -3667,6 +3688,7 @@ class Volumetric(Object):
 	# 	self.adjustMinMax()
 
 	def drawCylinder(self, origin=[0,0,0], radius=1, height=1, axis='z', color=1000.):
+		self._promote_integer_volume_for_draw_color(color)
 		origin_z, origin_y, origin_x = origin
 		#radius = float(radius)
 		height = int(height)
@@ -3694,6 +3716,38 @@ class Volumetric(Object):
 		# self.m_volume.flush()
 		self.adjustMinMaxColor(color)
 		self.mark_dicom_pixel_data_modified()
+
+	def _promote_integer_volume_for_draw_color(self, color):
+		"""Keep built-in drawing values lossless in compact integer volumes."""
+		if not isinstance(self.m_volume, np.ndarray) or self.m_volume.dtype.kind not in 'iu':
+			return
+		try:
+			if isinstance(color, (int, np.integer)):
+				value = int(color)
+				is_integer = True
+			elif isinstance(color, (float, np.floating)):
+				value = float(color)
+				is_integer = np.isfinite(value) and value.is_integer()
+			else:
+				return
+			limits = np.iinfo(self.m_volume.dtype)
+			if is_integer and limits.min < 0:
+				if -(2 ** (limits.bits - 1)) <= value < 2 ** (limits.bits - 1):
+					return
+			elif is_integer and 0 <= value < 2 ** limits.bits:
+				return
+		except (OverflowError, TypeError, ValueError):
+			pass
+		# DICOM's established decoded values are float64 expressions. Promote only
+		# when this requested edit cannot be stored exactly by the current integer
+		# dtype, preserving compact storage for ordinary in-range edits.
+		promoted = self.m_volume.astype(np.float64)
+		with np.errstate(over='ignore', invalid='ignore'):
+			restored = promoted.astype(self.m_volume.dtype)
+		if not np.array_equal(restored, self.m_volume):
+			raise OverflowError(
+				"Cannot promote this integer volume for drawing without losing voxel values.")
+		self.m_volume = promoted
 
 	def set_pixel_size(self, image_x=1.0, image_y=1.0, slice_thickness=1.0):
 		"""Update spacing metadata for procedurally created or edited volumes."""

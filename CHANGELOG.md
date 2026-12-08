@@ -2,6 +2,12 @@
 
 Public version numbering continues from the original 1.0.0 baseline.
 
+## [1.82.0] - Optimize lossless volumetric storage and DICOM import
+
+- Preserve compact lossless DICOM storage and reduce import memory without changing the existing Volumetric API.
+- Protect scalar writes, Gaussian filtering and windowing against losing fractional values with compact integer backing.
+- Retain the ndarray dtype contract for direct caller mutation; full-volume temporaries and localized-write promotion remain areas for improvement.
+
 ## [1.80.0] - Improve volumetric rendering and introduce surface splats
 
 - Add opt-in performance diagnostics and improve volumetric depth sorting, rendering correctness, and adaptive resource handling.

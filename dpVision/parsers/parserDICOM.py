@@ -144,6 +144,108 @@ class ParserDICOM(Parser):
 		with ParserDICOM._relaxed_pydicom_validation():
 			x = m * dcm.pixel_array + b
 		return x
+
+	@staticmethod
+	def _select_lossless_volume_dtype(dicom_files):
+		"""Choose the narrowest dtype that exactly stores the legacy rescaled pixels.
+
+		Only one converted slice is live at a time. Integer output is selected when
+		all float64 legacy results are finite integers in range; otherwise float32
+		is selected only after every finite value round-trips exactly. Non-finite
+		values and any unproven case retain float64.
+		"""
+		minimum = np.inf
+		maximum = -np.inf
+		all_integral = True
+		all_exact_float32 = True
+		all_finite = True
+		minimum_integer_bytes = 1
+		integer_rescale = True
+		for dcm in dicom_files:
+			with ParserDICOM._relaxed_pydicom_validation():
+				raw = dcm.pixel_array
+			bits_allocated = int(getattr(dcm, 'BitsAllocated', 8) or 8)
+			minimum_integer_bytes = max(minimum_integer_bytes, (bits_allocated + 7) // 8)
+			slope = float(getattr(dcm, 'RescaleSlope', 1.0))
+			intercept = float(getattr(dcm, 'RescaleIntercept', 0.0))
+			if (raw.dtype.kind not in 'iu' or raw.dtype.itemsize > 4
+					or not np.isfinite(slope) or not np.isfinite(intercept)
+					or not slope.is_integer() or not intercept.is_integer()):
+				integer_rescale = False
+				break
+			if raw.size:
+				raw_min, raw_max = int(np.min(raw)), int(np.max(raw))
+				converted_ends = (slope * raw_min + intercept, slope * raw_max + intercept)
+				if not all(np.isfinite(converted_ends)):
+					integer_rescale = False
+					break
+				if any(value == 0 and np.signbit(value) for value in converted_ends):
+					integer_rescale = False
+					break
+				minimum = min(minimum, *converted_ends)
+				maximum = max(maximum, *converted_ends)
+		if integer_rescale and dicom_files:
+			# Keep all converted values exactly representable in float64 while
+			# casting to an integer storage type; larger ranges remain float64.
+			if max(abs(minimum), abs(maximum)) <= 2**53:
+				integer_dtypes = (np.int8, np.uint8, np.int16, np.uint16,
+					np.int32, np.uint32, np.int64, np.uint64)
+				for dtype in integer_dtypes:
+					if np.dtype(dtype).itemsize < minimum_integer_bytes:
+						continue
+					limits = np.iinfo(dtype)
+					if minimum >= limits.min and maximum <= limits.max:
+						return np.dtype(dtype)
+
+		minimum = np.inf
+		maximum = -np.inf
+		all_integral = True
+		all_exact_float32 = True
+		all_finite = True
+		minimum_integer_bytes = 1
+		for dcm in dicom_files:
+			bits_allocated = int(getattr(dcm, 'BitsAllocated', 8) or 8)
+			minimum_integer_bytes = max(minimum_integer_bytes, (bits_allocated + 7) // 8)
+			values = ParserDICOM.convert_to_HU(dcm)
+			finite = np.isfinite(values)
+			if not np.all(finite):
+				all_finite = False
+				all_integral = False
+				all_exact_float32 = False
+				continue
+			if values.size:
+				minimum = min(minimum, float(np.min(values)))
+				maximum = max(maximum, float(np.max(values)))
+			all_integral &= bool(np.all(values == np.trunc(values)))
+			all_integral &= not bool(np.any((values == 0) & np.signbit(values)))
+			with np.errstate(over='ignore', invalid='ignore'):
+				as_float32 = values.astype(np.float32)
+			all_exact_float32 &= bool(np.array_equal(values, as_float32.astype(np.float64)))
+
+		if not dicom_files or not all_finite:
+			return np.dtype(np.float64)
+		if all_integral:
+			integer_dtypes = (np.int8, np.uint8, np.int16, np.uint16,
+				np.int32, np.uint32, np.int64, np.uint64)
+			for dtype in integer_dtypes:
+				# Retain at least the source pixel word size so existing voxel edits
+				# do not unexpectedly narrow merely because this image uses a small range.
+				if np.dtype(dtype).itemsize < minimum_integer_bytes:
+					continue
+				limits = np.iinfo(dtype)
+				# Float64 rounds int64.max and uint64.max up to their exclusive
+				# upper bounds. Use powers of two so those rounded comparisons can
+				# never approve an overflowing destination assignment.
+				if limits.min < 0:
+					in_range = (minimum >= -(2 ** (limits.bits - 1))
+						and maximum < 2 ** (limits.bits - 1))
+				else:
+					in_range = minimum >= 0 and maximum < 2 ** limits.bits
+				if in_range:
+					return np.dtype(dtype)
+		if all_exact_float32:
+			return np.dtype(np.float32)
+		return np.dtype(np.float64)
 	
 	@staticmethod	
 	def read_dir(current_dir, current_ext, series_uid=None):
@@ -187,7 +289,23 @@ class ParserDICOM(Parser):
 		volum.set_original_dicom_series(dicom_files, dicom_paths, preserve_original_tags=True)
 		volum._dicom_generated_headers = False
 		Parser.set_source_reference(volum, {"kind": "dicom_series", "files": dicom_paths})
-		volum.m_volume = np.stack([ParserDICOM.convert_to_HU(file) for file in dicom_files])
+		if not dicom_files:
+			raise ValueError("No readable DICOM slices found in the selected series")
+		volume_dtype = ParserDICOM._select_lossless_volume_dtype(dicom_files)
+		first_slice = ParserDICOM.convert_to_HU(dicom_files[0])
+		if first_slice.ndim != 2:
+			raise ValueError("DICOM slices must decode to two-dimensional pixel arrays")
+		volum.m_volume = np.empty(
+			(len(dicom_files),) + first_slice.shape, dtype=volume_dtype
+		)
+		volum.m_volume[0] = first_slice
+		del first_slice
+		for idx, file in enumerate(dicom_files[1:], start=1):
+			converted_slice = ParserDICOM.convert_to_HU(file)
+			if converted_slice.shape != volum.m_volume.shape[1:]:
+				raise ValueError("DICOM slices in a series must have matching dimensions")
+			volum.m_volume[idx] = converted_slice
+			del converted_slice
 		
 		volum.shape = volum.m_volume.shape
 

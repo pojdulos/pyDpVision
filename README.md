@@ -1,47 +1,20 @@
 # pyDpVision
 
-`pyDpVision` is an early Python reimplementation of the original [`dpVision`](https://github.com/pojdulos/dpVision) project.
+pyDpVision is a Python-based research application for interactive scientific and medical 3D visualization and geometric data processing. It continues the original C++ [`dpVision`](https://github.com/pojdulos/dpVision) project and uses Qt, OpenGL and NumPy.
 
-This repository should be treated as an experimental development environment, not as a stable application. The long-term goal is to explore a Python-based version of the platform, but the project is still at a very early stage and a large part of the intended functionality is incomplete, untested, broken, or simply not implemented yet.
+## Features
 
-At the moment, the codebase is best understood as a sandbox for architecture experiments, rendering experiments, parser work, and feature prototyping around scientific and medical 3D data.
+- Triangle and polygon meshes, point clouds, organized scans, volumetric images and annotations in a transformable scene hierarchy.
+- Mesh topology inspection, spatial queries, intersections, clipping, patching, subdivision and repair operations.
+- DICOM, NRRD, NIfTI, OBJ, PLY, STL and E57 workflows, with support varying by format and data representation.
+- Interactive single-view and multiview visualization, orthographic and perspective cameras, scan viewpoints, splat rendering and weighted blended order-independent transparency.
+- Volume preview, volume-of-interest selection and copying, surface extraction and compact lossless volumetric storage where supported.
+- Organized Cartesian E57 import with in-memory and temporary disk-backed representations.
+- Workspace persistence, external asset change detection, integrated Python console and plugin support.
 
-## Project Status
+## Getting started
 
-- very early stage of development
-- many features do not work yet
-- APIs, behavior, file formats, and internal structure may change without notice
-- the repository may contain partially working prototypes, abandoned ideas, and research code
-
-If you are browsing this repository, the safest assumption is that everything here is work in progress.
-
-## Intended Scope
-
-The project is meant to evolve into a Python desktop environment for 3D scientific visualization, with a focus on data such as:
-
-- point clouds
-- triangle meshes
-- volumetric medical data such as CT and MRI
-- experimental research workflows and visualization tools
-
-The current codebase already contains the beginnings of a Qt/OpenGL application, scene objects, parsers, and sample data, but it should not be considered production-ready.
-
-Some parts of the repository are intended to cover workflows around:
-
-- scene hierarchies and transformable objects
-- OpenGL-based interactive visualization
-- parsers for meshes, point clouds, images, and volumetric data
-- experimental plugin-style extensions
-
-## Plugins
-
-The application includes an experimental plugin mechanism and scans the `plugins/` directory for plugin entry points.
-
-This repository currently contains a very simple example plugin in `plugins/myPlugin01/`. It should be treated as a minimal integration example rather than a finished feature. Its main value is to show the current plugin entry structure and how a plugin can attach itself to the application menu and lifecycle.
-
-## Running It
-
-If you still want to inspect or try the current state locally:
+Use Python 3 and a graphics driver compatible with the application's OpenGL requirements. On Windows:
 
 ```powershell
 python -m venv .venv
@@ -50,72 +23,38 @@ pip install -r requirements.txt
 python main.py
 ```
 
-There is also a simple setup script:
+Alternatively, run `setup.bat` followed by `run.bat`.
 
-```powershell
-setup.bat
-```
+## Plugins
 
-To install the optional dependencies declared by a locally available plugin,
-pass its name to the setup script. For example, with the separate `virtRTG`
-repository cloned into `plugins/virtRTG`:
+The host discovers plugin entry points under `plugins/`. The included `plugins/myPlugin01/` is a minimal integration example. Additional plugins are maintained separately. Optional VirtRTG dependencies can be installed with `setup.bat virtRTG` after obtaining that plugin and placing it in `plugins/virtRTG/`.
 
-```powershell
-setup.bat virtRTG
-```
+## Documentation
 
-Start the application from the prepared environment with:
+- [Integrated Python Console](docs/python-console.md)
+- [DPVM geometry format](docs/DPVM_FORMAT.md)
+- [Organized scan geometry](docs/organized_scan_geometry.md)
+- [Organized E57 import/export](docs/e57_organized_geometry.md)
+- [Cartesian E57 GUI workflow](docs/e57_cartesian_gui.md)
+- [Changelog](CHANGELOG.md)
 
-```powershell
-run.bat
-```
-
-## Selecting and copying a volume of interest
-
-The Volumetric properties panel includes a VOI box with inclusive, zero-based
-ranges for X (columns), Y (rows), and Z (slices). Use **Full volume** to reset
-the ranges, or **Select VOI in 2D...** to select a rectangle on a slice preview.
-Each rectangle updates the two visible axes and keeps the third range unchanged.
-Use another plane to set the remaining range. Disable **Select VOI** to return
-to crosshair navigation.
-
-Yellow outlines show the VOI in XY, YZ, and ZX. A dashed outline means the
-current slice lies outside the VOI. The preview keeps the full image visible
-for orientation. Oblique views do not support VOI selection.
-
-**Copy VOI** creates an independent volume beside the source in the workspace.
-The copy preserves voxel values and spatial geometry; display windowing and
-color filters do not change the copied data. Select the new `_VOI` object and
-use the usual save action to export it. DICOM export creates a derived series.
-
-## Repository Layout
+## Repository layout
 
 ```text
-main.py             application entry point
-dpVision/           main package
-sample_data/        sample assets and input data
-plugins/            plugin area and experimental extensions
+main.py            application entry point
+dpVision/          application package and resources
+plugins/           sample plugin and extension namespace
+sample_data/       demonstration assets
+docs/              user and format documentation
+tests/             unit and regression tests
 ```
 
-## Warning
+Run the host tests from the prepared environment with `python -m pytest`. Native GUI and OpenGL behavior also requires testing on a suitable desktop. The current development baseline includes a known Python Console minimum-width test failure; not all GPU/driver combinations have been verified.
 
-This repository is provided strictly as-is.
+## Status and limitations
 
-- no guarantee of correctness
-- no guarantee of completeness
-- no guarantee of stability
-- no guarantee of backward compatibility
-- no guarantee of fitness for any particular purpose
-- no guarantee of continued maintenance, support, or updates
-
-Do not rely on it for production, clinical, diagnostic, safety-critical, or decision-critical use.
-
-This codebase is a research and development prototype. It may contain serious bugs, invalid assumptions, incomplete implementations, and misleading results.
-
-By using this repository, you accept that you do so entirely at your own risk.
-
-To the maximum extent permitted by applicable law, the authors and contributors disclaim any warranties, express or implied, and shall not be liable for any claim, damage, loss, data loss, malfunction, or any direct, indirect, incidental, consequential, or other liability arising from the use of this code, the generated data, or any conclusions derived from it.
+pyDpVision is research software under active development. APIs, file formats and behavior may evolve. Some workflows are experimental; see the format and workflow documentation for limitations. It has not been validated for clinical diagnosis, treatment planning, safety-critical or other decision-critical use. Verify results independently before relying on them for research conclusions.
 
 ## License
 
-See [LICENSE](./LICENSE).
+[Apache License 2.0](LICENSE).

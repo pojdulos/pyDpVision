@@ -1,4 +1,5 @@
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pydicom
@@ -56,6 +57,26 @@ def _write_source_series(base_dir: Path) -> list[Path]:
 		ds.save_as(str(file_path), enforce_file_format=True)
 		paths.append(file_path)
 
+	return paths
+
+
+def _rewrite_pixel_series(paths, slices, *, signed, slope, intercept,
+		bits_allocated=16):
+	"""Rewrite test slices with controlled decoded scalar and rescale values."""
+	dtype = np.dtype(('int' if signed else 'uint') + str(bits_allocated))
+	for path, pixels, slice_slope, slice_intercept in zip(
+			paths, slices, slope, intercept):
+		pixels = np.asarray(pixels, dtype=dtype)
+		dataset = pydicom.dcmread(str(path), force=True)
+		dataset.Rows, dataset.Columns = pixels.shape
+		dataset.BitsAllocated = bits_allocated
+		dataset.BitsStored = bits_allocated
+		dataset.HighBit = bits_allocated - 1
+		dataset.PixelRepresentation = int(signed)
+		dataset.RescaleSlope = float(slice_slope)
+		dataset.RescaleIntercept = float(slice_intercept)
+		dataset.PixelData = pixels.tobytes()
+		dataset.save_as(str(path), enforce_file_format=True)
 	return paths
 
 
@@ -281,7 +302,7 @@ def test_loaded_dicom_volume_registers_stable_external_baseline(tmp_path):
 	assert volume is not None
 	assert volume.content_fingerprint().status is FingerprintStatus.SUPPORTED
 	assert volume.saved_content_state(kind="external") is SavedContentState.CLEAN
-	assert volume.m_volume.dtype == np.float64
+	assert volume.m_volume.dtype == np.int16
 
 	full_before = volume.content_fingerprint().digest
 	external_before = volume.external_content_fingerprint().digest
@@ -294,6 +315,198 @@ def test_loaded_dicom_volume_registers_stable_external_baseline(tmp_path):
 	assert record_loaded_external_baseline(volume)
 	volume._dicom_original_datasets[0].PatientID = "UPDATED-ID"
 	assert volume.saved_content_state(kind="external") is SavedContentState.MODIFIED
+
+
+@pytest.mark.parametrize(
+	("pixels", "signed", "slope", "intercept", "bits", "expected_dtype"),
+	[
+		([[[-30000, -1], [0, 32000]], [[-20, -10], [10, 20]]], True,
+		 [1.0, 1.0], [-10.0, -10.0], 16, np.int16),
+		([[[0, 255], [32768, 65535]], [[1, 2], [3, 4]]], False,
+		 [1.0, 1.0], [0.0, 0.0], 16, np.uint16),
+		([[[0, 100], [200, 300]], [[1, 2], [3, 4]]], False,
+		 [4.0, 2.0], [-100000.0, 0.0], 16, np.int32),
+		([[[-3, -1], [1, 3]], [[2, 4], [6, 8]]], True,
+		 [0.5, 0.25], [0.25, 0.5], 16, np.float32),
+		([[[1, 2], [3, 4]], [[5, 6], [7, 8]]], False,
+		 [0.1, 0.2], [0.0, 0.0], 16, np.float64),
+		([[[16777216, 16777217], [16777218, 16777219]],
+		  [[16777220, 16777221], [16777222, 16777223]]], False,
+		  [1.0, 1.0], [0.0, 0.0], 32, np.int32),
+	],
+)
+def test_dicom_import_selects_only_exact_lossless_storage(
+		tmp_path, pixels, signed, slope, intercept, bits, expected_dtype):
+	"""Import retains legacy rescale values while selecting proven compact storage."""
+	paths = _write_source_series(tmp_path / "source")
+	_rewrite_pixel_series(paths, pixels, signed=signed, slope=slope,
+		intercept=intercept, bits_allocated=bits)
+	reference = [ParserDICOM.convert_to_HU(pydicom.dcmread(str(path), force=True))
+		for path in paths]
+
+	volume = ParserDICOM.load(str(paths[0]))
+
+	assert volume.m_volume.dtype == np.dtype(expected_dtype)
+	assert volume.m_volume.nbytes == np.prod(volume.m_volume.shape) * np.dtype(expected_dtype).itemsize
+	assert volume.m_volume.shape == (2, 2, 2)
+	for index, expected in enumerate(reference):
+		assert np.array_equal(volume.m_volume[index].astype(np.float64), expected)
+	assert volume.shape == volume.m_volume.shape
+	assert volume.get_voi_bounds() == ((0, 1), (0, 1), (0, 1))
+	assert volume.m_min == float(np.min(np.stack(reference)))
+	assert volume.m_max == float(np.max(np.stack(reference)))
+	assert np.array_equal(volume.get_slice_array(1), reference[1].astype(np.float32))
+	for index in ([0, 0, 0], [1, 1, 1]):
+		world = volume.voxel_to_world(index)
+		np.testing.assert_allclose(volume.world_to_voxel(world), index, atol=1e-5)
+	volume.set_voi_bounds(((1, 1), (0, 1), (0, 1)))
+	assert volume.extract_voi().m_volume.shape == (2, 2, 1)
+
+
+def test_dicom_import_preserves_float64_when_float32_rounding_is_detected(tmp_path):
+	"""A single non-representable rescaled value keeps the complete series float64."""
+	paths = _write_source_series(tmp_path / "source")
+	_rewrite_pixel_series(paths,
+		[[[1, 2], [3, 4]], [[5, 6], [7, 8]]], signed=False,
+		slope=[0.1, 0.2], intercept=[0.0, 0.0])
+	volume = ParserDICOM.load(str(paths[0]))
+
+	assert volume.m_volume.dtype == np.float64
+	assert volume.m_volume[0, 0, 0] == 0.1
+	assert volume.m_volume[1, 0, 0] == 1.0
+
+
+@pytest.mark.parametrize("value, expected_dtype", [
+	(-32768, np.int16),
+	(32767, np.int16),
+	(-32769, np.int32),
+	(32768, np.uint16),
+	(65535, np.uint16),
+	(65536, np.int32),
+	(-(2 ** 63), np.int64),
+	(-(2 ** 63) - 2048, np.float64),
+	(2 ** 63, np.uint64),
+	(2 ** 64 - 2048, np.uint64),
+	(2 ** 64, np.float32),
+	(2 ** 53, np.int64),
+	(2 ** 53 + 2, np.int64),
+])
+def test_dicom_dtype_selection_is_safe_at_float64_integer_boundaries(value, expected_dtype):
+	"""Selected integer storage must contain each float64 legacy scalar without overflow."""
+	dataset = SimpleNamespace(
+		pixel_array=np.asarray([[0]], dtype=np.int16),
+		BitsAllocated=16,
+		RescaleSlope=1.0,
+		RescaleIntercept=float(value),
+	)
+	selected = ParserDICOM._select_lossless_volume_dtype([dataset])
+	legacy = ParserDICOM.convert_to_HU(dataset)
+	assert selected == np.dtype(expected_dtype)
+	assigned = np.empty(legacy.shape, dtype=selected)
+	assigned[:] = legacy
+	assert np.array_equal(assigned.astype(np.float64), legacy)
+
+
+@pytest.mark.parametrize("slope, intercept", [
+	(-2.0, 3.0),
+	(0.0, 0.0),
+	(2 ** 40, -(2 ** 41)),
+	(2 ** 53 + 1, -(2 ** 53 + 1)),
+])
+def test_dicom_dtype_selection_handles_integer_rescale_coefficients(slope, intercept):
+	dataset = SimpleNamespace(
+		pixel_array=np.asarray([[-2, 0, 2]], dtype=np.int16),
+		BitsAllocated=16,
+		RescaleSlope=float(slope),
+		RescaleIntercept=float(intercept),
+	)
+	selected = ParserDICOM._select_lossless_volume_dtype([dataset])
+	legacy = ParserDICOM.convert_to_HU(dataset)
+	assigned = np.empty(legacy.shape, dtype=selected)
+	assigned[:] = legacy
+	assert np.array_equal(assigned.astype(np.float64), legacy)
+
+
+def test_dicom_dtype_selection_keeps_nonfinite_values_float64_and_signed_zero():
+	nonfinite = SimpleNamespace(
+		pixel_array=np.asarray([[1]], dtype=np.int16), BitsAllocated=16,
+		RescaleSlope=float("inf"), RescaleIntercept=0.0)
+	assert ParserDICOM._select_lossless_volume_dtype([nonfinite]) == np.dtype(np.float64)
+
+	signed_zero = SimpleNamespace(
+		pixel_array=np.asarray([[1]], dtype=np.int16), BitsAllocated=16,
+		RescaleSlope=-0.0, RescaleIntercept=-0.0)
+	legacy = ParserDICOM.convert_to_HU(signed_zero)
+	selected = ParserDICOM._select_lossless_volume_dtype([signed_zero])
+	assert selected == np.dtype(np.float32)
+	assigned = np.asarray(legacy, dtype=selected)
+	assert np.array_equal(assigned.astype(np.float64), legacy)
+	assert np.array_equal(np.signbit(assigned), np.signbit(legacy))
+
+
+@pytest.mark.parametrize("draw", ["drawBox", "drawSphere", "drawCylinder"])
+@pytest.mark.parametrize("color", [42.5, 40000.0])
+def test_builtin_draw_operations_promote_only_for_unrepresentable_integer_colors(draw, color):
+	"""Built-in drawing preserves fractional and wide values after compact import."""
+	volume = Volumetric()
+	volume.m_volume = np.zeros((3, 5, 5), dtype=np.int16)
+	volume.shape = volume.m_volume.shape
+	volume.m_min = volume.m_max = 0
+	volume.m_minDisplWin = volume.m_maxDisplWin = 0
+	if draw == "drawBox":
+		getattr(volume, draw)(origin=[1, 2, 2], size=[1, 1, 1], color=color)
+	elif draw == "drawSphere":
+		getattr(volume, draw)(origin=[1, 2, 2], radius=0, color=color)
+	else:
+		getattr(volume, draw)(origin=[1, 2, 2], radius=0, height=0,
+			axis="z", color=color)
+	assert volume.m_volume.dtype == np.dtype(np.float64)
+	assert volume.m_volume[1, 2, 2] == color
+
+
+def test_builtin_draw_keeps_compact_integer_storage_for_representable_color():
+	volume = Volumetric()
+	volume.m_volume = np.zeros((1, 1, 1), dtype=np.int16)
+	volume.shape = volume.m_volume.shape
+	volume.m_min = volume.m_max = 0
+	volume.m_minDisplWin = volume.m_maxDisplWin = 0
+	volume.drawBox(origin=[0, 0, 0], size=[1, 1, 1], color=2000)
+	assert volume.m_volume.dtype == np.dtype(np.int16)
+	assert volume.m_volume[0, 0, 0] == 2000
+
+
+def test_builtin_draw_rejects_promotion_that_would_lose_existing_uint64_voxels():
+	volume = Volumetric()
+	volume.m_volume = np.asarray([[[2 ** 64 - 1]]], dtype=np.uint64)
+	volume.shape = volume.m_volume.shape
+	with pytest.raises(OverflowError, match="without losing voxel values"):
+		volume._promote_integer_volume_for_draw_color(0.5)
+	assert volume.m_volume.dtype == np.dtype(np.uint64)
+	assert volume.m_volume[0, 0, 0] == 2 ** 64 - 1
+
+
+def test_builtin_gaussian_filter_retains_fractional_results_for_integer_storage():
+	from scipy.ndimage import gaussian_filter
+
+	volume = Volumetric()
+	volume.m_volume = np.zeros((7, 7, 7), dtype=np.int16)
+	volume.m_volume[3, 3, 3] = 100
+	volume.shape = volume.m_volume.shape
+	expected = gaussian_filter(volume.m_volume.astype(np.float64), sigma=3)
+	volume.test_gauss()
+	assert volume.m_volume.dtype == np.dtype(np.float64)
+	assert np.array_equal(volume.m_volume, expected)
+	assert np.any((volume.m_volume > 0) & (volume.m_volume < 1))
+
+
+def test_aply_window_preserves_fractional_results_for_compact_integer_input():
+	volume = Volumetric()
+	values = np.asarray([[[0, 1, 2]]], dtype=np.int16)
+	windowed = volume.aply_window(values, c=1.5, w=4)
+	assert windowed.dtype == np.dtype(np.float64)
+	assert windowed[0, 0, 0] == pytest.approx(1 / 6)
+	assert windowed[0, 0, 1] == pytest.approx(0.5)
+	assert windowed[0, 0, 2] == pytest.approx(5 / 6)
 
 
 def test_volumetric_projection_ignores_regenerated_dicom_fields_only(tmp_path):

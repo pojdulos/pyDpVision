@@ -95,3 +95,29 @@ def test_import_rejects_non_3d_image(tmp_path):
 	sitk.WriteImage(sitk.GetImageFromArray(np.zeros((2, 3), dtype=np.int16)), str(path))
 	with pytest.raises(ValueError, match="Expected a 3D"):
 		ParserNRRD.load(str(path))
+
+
+@pytest.mark.parametrize("dtype", [np.uint16, np.int32, np.float32, np.float64])
+@pytest.mark.parametrize("extension", [".nrrd", ".nii.gz"])
+def test_sitk_import_preserves_native_scalar_dtype_and_values(tmp_path, dtype, extension):
+	"""NRRD and NIfTI import keep native values, including fine float detail."""
+	if np.issubdtype(dtype, np.floating):
+		extra_values = ([np.nan, np.inf, -np.inf, 5.0] if extension == ".nrrd"
+			else [9.0, 10.0, 5.0, 6.0])
+		data = np.array([
+			0.125, 1.0e9, 1.0e9 + 0.125, -3.75, 2.5, 7.0, -0.0, 11.25,
+			*extra_values,
+		], dtype=dtype).reshape(2, 2, 3)
+	elif dtype == np.uint16:
+		data = np.array([0, 1, 65535, 32768, 32767, 40000, 7, 9],
+			dtype=dtype).reshape(2, 2, 2)
+	else:
+		data = np.array([0, 1, 65535, 32768, 2147483647, -2147483648, 7, 9],
+			dtype=dtype).reshape(2, 2, 2)
+	path = tmp_path / ("native-dtype" + extension)
+	sitk.WriteImage(sitk.GetImageFromArray(data), str(path))
+
+	volume = ParserNRRD.load(str(path))
+
+	assert volume.m_volume.dtype == data.dtype
+	assert np.array_equal(volume.m_volume, data, equal_nan=True)

@@ -63,7 +63,7 @@ class Parser(QObject):
 			ext = parser.loadExts(ext)
 		return ext
 
-	@staticmethod	
+	@staticmethod
 	def check_by_content(path):
 		return False
 
@@ -84,33 +84,74 @@ class Parser(QObject):
 			return parser_cls(path)
 		return SyncParserAdapter(path, parser_cls)
 
-	@staticmethod	
+	@staticmethod
 	def load(path):
-		for p in tuple(Parser.parsers):
-			if p.canLoadExt(path=path) or p.check_by_content(path=path):
-				obj = p.load(path)
+		for parser_cls in tuple(Parser.parsers):
+			if parser_cls.canLoadExt(path=path) or parser_cls.check_by_content(path=path):
+				obj = parser_cls.load(path)
 				if obj is not None:
 					obj.label = os.path.basename(path)
 					if Parser.get_source_reference(obj) is None:
 						Parser.mark_loaded_from_path(obj, path)
+					if parser_cls.__name__ != "ParserATMDL":
+						from .externalPersistence import record_loaded_external_baseline
+						record_loaded_external_baseline(obj)
 				return obj
-
 		print(f"File format is not supported yet: {path}")
 		return None
+
+	@staticmethod
+	def load_document(path, *, strict=False):
+		"""Load explicit document roots without the legacy import wrapper."""
+		parser_cls = Parser.get_parser_class(path)
+		if parser_cls is None or not hasattr(parser_cls, "load_document"):
+			return None
+		roots = parser_cls.load_document(path, strict=strict)
+		if roots is not None:
+			Parser.mark_loaded_from_path(roots, path)
+		return roots
 	
-	@staticmethod	
+	@staticmethod
 	def save(obj, path, **save_options):
 		"""Save through the selected parser, forwarding explicit format options."""
-		fname, fext = os.path.splitext(path)
+		succeeded, _accepted = Parser.save_with_result(obj, path, **save_options)
+		return succeeded
+
+	@staticmethod
+	def save_with_result(obj, path, **save_options):
+		"""Save and report whether this write established stable content evidence."""
+		_, fext = os.path.splitext(path)
 		fext = fext.lower()
 		Parser.clear_save_warnings(obj)
-		for p in Parser.parsers:
-			if p.canSaveExt(fext):
-				result = p.save(obj, path, **save_options) if save_options else p.save(obj, path)
-				if result and not p.manages_saved_source_reference():
-					Parser.mark_saved_to_path(obj, path)
-				return result
-		return False
+		for parser_cls in Parser.parsers:
+			if not parser_cls.canSaveExt(fext):
+				continue
+			from .externalPersistence import (
+				capture_save_bookkeeping, complete_parser_save,
+				parser_output_paths, restore_save_bookkeeping,
+			)
+			state = capture_save_bookkeeping(obj)
+			targets = parser_output_paths(parser_cls, obj, path) or ()
+			try:
+				before = None
+				if not isinstance(obj, (list, tuple)) and hasattr(obj, "content_fingerprint"):
+					before = obj.content_fingerprint()
+				result = parser_cls.save(obj, path, **save_options) if save_options else parser_cls.save(obj, path)
+				return complete_parser_save(obj, parser_cls, path, before, state, result)
+			except Exception:
+				restore_save_bookkeeping(state, targets)
+				raise
+		return False, False
+
+	@classmethod
+	def get_output_paths(cls, obj, path):
+		"""Return every file a save operation may write, or ``None`` if unknown."""
+		return (os.path.abspath(os.fspath(path)),)
+
+	@classmethod
+	def get_representation_paths(cls, obj, path):
+		"""Return files whose presence and stats support a saved representation."""
+		return cls.get_output_paths(obj, path)
 
 	@staticmethod
 	def _normalize_path(path):
@@ -238,6 +279,16 @@ class Parser(QObject):
 	def mark_saved_to_path(obj, path):
 		"""Record one latest saved location for an object subtree."""
 		return Parser.set_source_reference(obj, {"kind": "file", "path": path})
+
+	@staticmethod
+	def mark_saved_object_to_path(obj, path):
+		"""Record a saved location on one object without changing child references."""
+		normalized = Parser._normalize_source_reference({"kind": "file", "path": path})
+		if obj is None or normalized is None:
+			return False
+		obj.source_reference = normalized
+		obj.source_path = normalized["path"]
+		return True
 
 	@staticmethod
 	def clear_save_warnings(obj):

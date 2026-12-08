@@ -11,6 +11,8 @@ from OpenGL.GL import *
 import numpy as np
 
 class AnnotationTriangle(Annotation):
+	_FINGERPRINT_EXCLUSIONS = frozenset({"_mesh_cache", "_is_initialized"})
+
 	def __init__(self, parent=None,
 			  		pA=[0.0,0.0,0.0],
 					pB=[0.0,0.0,0.0],

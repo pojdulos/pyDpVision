@@ -26,6 +26,12 @@ class RenderMode(IntEnum):
 
 
 class PointCloud(Object):
+	_FINGERPRINT_EXCLUSIONS = frozenset({
+		"v_vbo", "c_vbo", "n_vbo", "shader_program", "splat_shader",
+		"wboit_splat_shader", "vertex_vbo", "color_vbo",
+		"_estimated_spacing", "_cached_local_bb",
+	})
+
 	def __init__(self, parent=None):
 		super(PointCloud, self).__init__(parent)
 		self.m_vertices = np.empty((0, 3), dtype=np.float32)

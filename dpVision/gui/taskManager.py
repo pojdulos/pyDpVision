@@ -5,6 +5,7 @@ from .. import Parser
 from .progressIndicator import ProgressIndicator
 
 import os
+import threading
 
 
 class TaskPanel(QWidget):
@@ -99,6 +100,9 @@ class ParserLoadTaskRunner(BaseTaskRunner):
 	def _on_finished(self, result):
 		if result is not None and Parser.get_source_reference(result) is None:
 			Parser.mark_loaded_from_path(result, self.file_path)
+		if result is not None and not self.file_path.lower().endswith((".atmdl", ".dpw")):
+			from ..externalPersistence import record_loaded_external_baseline
+			record_loaded_external_baseline(result)
 		self.finished.emit(result)
 
 	def _on_failed(self):
@@ -112,17 +116,35 @@ class _ParserSaveWorker(QObject):
 	progressChanged = pyqtSignal(int)
 	statusChanged = pyqtSignal(str)
 
-	def __init__(self, parser_cls, obj, path, save_kwargs=None):
+	def __init__(self, parser_cls, obj, path, save_kwargs=None, approved_output_paths=None):
 		super().__init__()
 		self._parser_cls = parser_cls
 		self._obj = obj
 		self._path = path
 		self._save_kwargs = dict(save_kwargs or {})
+		self._approved_output_paths = (None if approved_output_paths is None
+			else tuple(approved_output_paths))
 
 	def run(self):
+		from ..externalPersistence import (
+			capture_save_bookkeeping, complete_parser_save,
+			parser_output_paths, restore_save_bookkeeping, same_output_paths,
+		)
+		state = capture_save_bookkeeping(self._obj)
+		targets = ()
 		try:
+			targets = parser_output_paths(self._parser_cls, self._obj, self._path) or ()
+			before = self._obj.content_fingerprint()
 			self.statusChanged.emit(f"Zapisywanie {self._parser_cls.descr}")
-			if hasattr(self._parser_cls, "supports_save_progress") and self._parser_cls.supports_save_progress():
+			supports_progress = (hasattr(self._parser_cls, "supports_save_progress")
+				and self._parser_cls.supports_save_progress())
+			current_targets = parser_output_paths(self._parser_cls, self._obj, self._path) or ()
+			if (self._approved_output_paths is not None
+					and not same_output_paths(self._approved_output_paths, current_targets)):
+				self.failed.emit("Save destinations changed after approval; no files were written.")
+				return
+			targets = current_targets
+			if supports_progress:
 				self.progressStarted.emit(0, 100, 0, f"Zapisywanie {self._parser_cls.descr}")
 				result = self._parser_cls.save(
 					self._obj,
@@ -133,18 +155,20 @@ class _ParserSaveWorker(QObject):
 				)
 			else:
 				result = self._parser_cls.save(self._obj, self._path, **self._save_kwargs)
-			if result:
-				if not self._parser_cls.manages_saved_source_reference():
-					Parser.mark_saved_to_path(self._obj, self._path)
-				self.finished.emit(self._path)
-			else:
+			succeeded, accepted = complete_parser_save(
+				self._obj, self._parser_cls, self._path, before, state, result)
+			if not succeeded:
 				self.failed.emit(f"Nie udalo sie zapisac pliku: {self._path}")
+				return
+			self.finished.emit((self._path, accepted))
 		except Exception as exc:
+			restore_save_bookkeeping(state, targets)
 			self.failed.emit(exc)
 
 
 class ParserSaveTaskRunner(BaseTaskRunner):
-	def __init__(self, obj, path, parser_cls=None, parent=None, save_kwargs=None):
+	def __init__(self, obj, path, parser_cls=None, parent=None, save_kwargs=None,
+			approved_output_paths=None):
 		parser_cls = parser_cls or Parser.get_save_parser_class(obj, path)
 		label = os.path.basename(path)
 		descr = parser_cls.descr if parser_cls is not None else "pliku"
@@ -153,6 +177,8 @@ class ParserSaveTaskRunner(BaseTaskRunner):
 		self.path = path
 		self.parser_cls = parser_cls
 		self.save_kwargs = dict(save_kwargs or {})
+		self.approved_output_paths = (tuple(approved_output_paths)
+			if approved_output_paths is not None else None)
 		self._progress_text = f"Zapisywanie {descr}"
 		self._thread = None
 		self._worker = None
@@ -164,7 +190,8 @@ class ParserSaveTaskRunner(BaseTaskRunner):
 		if not (hasattr(self.parser_cls, "supports_save_progress") and self.parser_cls.supports_save_progress()):
 			self.progressStarted.emit(0, 0, 0, self._progress_text)
 		self._thread = QThread()
-		self._worker = _ParserSaveWorker(self.parser_cls, self.obj, self.path, self.save_kwargs)
+		self._worker = _ParserSaveWorker(self.parser_cls, self.obj, self.path,
+			self.save_kwargs, self.approved_output_paths)
 		self._worker.moveToThread(self._thread)
 		self._worker.progressStarted.connect(self.progressStarted)
 		self._worker.progressChanged.connect(self.progressValueChanged)
@@ -274,6 +301,44 @@ class FunctionTaskRunner(BaseTaskRunner):
 		self.progressFinished.emit()
 		self.cleanup()
 		self.failed.emit(error)
+
+
+_WORKSPACE_LOAD_CANCELLED = object()
+
+
+def _load_workspace_document(file_path, cancel_event):
+	"""Load a strict document snapshot and discard it if cancellation was requested."""
+	from .. import Parser
+
+	if cancel_event.is_set():
+		return _WORKSPACE_LOAD_CANCELLED
+	roots = Parser.load_document(file_path, strict=True)
+	return _WORKSPACE_LOAD_CANCELLED if cancel_event.is_set() else roots
+
+
+class WorkspaceLoadTaskRunner(FunctionTaskRunner):
+	"""Background workspace load that can discard its result on cancellation."""
+
+	def __init__(self, file_path, parent=None):
+		self._cancel_event = threading.Event()
+		super().__init__(
+			_load_workspace_document,
+			file_path,
+			self._cancel_event,
+			label=os.path.basename(file_path),
+			kind="load",
+			progress_text=f"Loading workspace {os.path.basename(file_path)}",
+			parent=parent,
+		)
+
+	def supports_runtime_cancel(self):
+		return True
+
+	def cancel(self):
+		self._cancel_event.set()
+
+	def is_cancelled(self):
+		return self._cancel_event.is_set()
 
 
 class Task(QObject):

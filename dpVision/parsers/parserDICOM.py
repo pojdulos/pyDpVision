@@ -12,6 +12,15 @@ from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
 
 
 class ParserDICOM(Parser):
+	@classmethod
+	def get_output_paths(cls, obj, path):
+		volume = getattr(obj, "m_volume", None)
+		if volume is None or getattr(volume, "ndim", None) != 3:
+			return None
+		output_dir, file_base = cls._get_output_layout(path)
+		return tuple(cls._generate_output_paths(
+			output_dir, file_base, ".dcm", volume.shape[0]))
+
 	descr = 'DICOM files'
 	load_exts = ['.dcm']#,'.dcm.ptl']
 	save_exts = ['.dcm']

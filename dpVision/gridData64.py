@@ -13,6 +13,10 @@ from .colormaps import make_colormap
 
 
 class GridData64(Object):
+	_FINGERPRINT_EXCLUSIONS = frozenset({"shader_program", "palette_tex", "tex"})
+	# Its delegated state is represented by the included authoritative _surface.
+	_FINGERPRINT_ALLOW_GETATTR = True
+
 	"""
 	Siatka danych wysokościowych z renderingiem OpenGL.
 

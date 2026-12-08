@@ -19,7 +19,23 @@ def Face(a,b,c):
 
 
 class Mesh(PointCloud):
+	_FINGERPRINT_EXCLUSIONS = frozenset({
+		"_triangle_to_polygon", "_source_triangle_count", "_source_quad_count",
+		"t_vbo", "ebo", "vao", "texture", "uniform_locs", "wboit_shader",
+		"wboit_uniform_locs", "_edge_program", "_edge_uniforms", "_edge_vbo",
+		"_edge_ebo", "_edge_vao", "_edge_indices", "_edge_topology_key",
+		"_edge_coordinate_key", "_edge_vertex_uploaded", "_edge_index_uploaded",
+		"_edge_topology_revision", "_gpu_data_revision", "_gpu_uploaded",
+		"_gpu_attributes", "_context_vaos", "_edge_context_vaos",
+		"_mock_context_resources", "_share_group", "_share_group_is_mock_context",
+		"_texture_uploaded", "_render_layout_key", "_render_layout",
+		"_render_layout_refs", "_pending_texture_release", "_frame_count",
+		"vBuf", "iBuf", "cBuf", "nBuf", "tBuf",
+	})
+
 	class Material:
+		_FINGERPRINT_EXCLUSIONS = frozenset({"dTexture"})
+
 		def __init__(self):
 			self.ambient = [0.2, 0.2, 0.2]
 			self.diffuse = [0.6, 0.6, 0.6]

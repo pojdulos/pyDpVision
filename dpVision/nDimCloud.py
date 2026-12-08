@@ -53,6 +53,10 @@ import ctypes
 
 
 class NDimCloud(Object):
+	_FINGERPRINT_EXCLUSIONS = frozenset({
+		"shader_program", "v_vbo", "c_vbo", "n_vbo", "buf_changed",
+	})
+
 	def __init__(self, headers=None, dims=None, parent=None):
 		super( NDimCloud, self ).__init__( parent )
 		
@@ -508,4 +512,3 @@ class NDimCloud(Object):
 
 		AP.updateProperties()
 		AP.updateAllViews()
-

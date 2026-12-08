@@ -46,6 +46,15 @@ class SliceMetadata():
 		return self.__str__()
 	
 class Volumetric(Object):
+	_FINGERPRINT_EXCLUSIONS = frozenset({
+		# Object.m_data stores children; voxel content is m_volume.
+		"m_data", "v_vbo", "shader_program", "splat_hq_shader", "splat_shader",
+		"wboit_splat_shader", "splat_vbo", "splat_hq_vbo",
+		"m_dicom_files",
+		"_dicom_metadata_modified", "_dicom_geometry_modified",
+		"_dicom_pixel_data_modified",
+	})
+
 	voiChanged = pyqtSignal()
 
 	def get_voi_bounds(self):

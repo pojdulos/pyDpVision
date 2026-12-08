@@ -9,6 +9,12 @@ from .annotationPoint import AnnotationPoint
 from .annotationSphere import AnnotationSphere
 from .annotationTriangle import AnnotationTriangle
 from .baseObject import BaseObject
+from .fingerprint import (
+	FINGERPRINT_ENCODING_VERSION, FingerprintResult, FingerprintStatus,
+	SavedContentKind, SavedContentState, content_fingerprint,
+	fingerprint_value, projected_fingerprint, clear_saved_content,
+	record_saved_content, saved_content_state,
+)
 from .colormaps import make_colormap, COLORMAPS
 from .conversion import mesh_to_grid25D, grid_to_mesh
 from .dHJoint import DHJoint
@@ -65,6 +71,10 @@ __all__ = [
 			"Annotation", #"AnnotationEdge",
 			"AnnotationElipsoide", "AnnotationPath", "AnnotationPlane", "AnnotationPoint", "AnnotationSphere", "AnnotationTriangle",
 		    "BaseObject",
+		    "FINGERPRINT_ENCODING_VERSION", "FingerprintResult", "FingerprintStatus",
+		    "SavedContentKind", "SavedContentState", "content_fingerprint",
+		    "fingerprint_value", "projected_fingerprint",
+		    "clear_saved_content", "record_saved_content", "saved_content_state",
 			"mesh_to_grid25D", "grid_to_mesh",
 			"DHJoint", "DHModel", "DHLink",
 			"Globals", "AP",

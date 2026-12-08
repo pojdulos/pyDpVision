@@ -9,6 +9,10 @@ from .baseObject import BaseObject
 
 
 class Object(BaseObject):
+	_FINGERPRINT_EXCLUSIONS = frozenset({
+		"m_data", "_dirty", "_cached_bb", "_cached_midpoint",
+	})
+
 	def __init__(self, parent=None):
 		super(Object, self).__init__(parent)
 		self.m_data = []

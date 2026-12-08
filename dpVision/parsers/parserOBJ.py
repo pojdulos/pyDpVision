@@ -374,50 +374,30 @@ class ParserOBJ(ThreadedParser):
 		return value or fallback
 
 	@staticmethod
-	def _copy_texture_if_needed(src_path, dst_dir, used_names):
-		if not src_path:
-			return None
-		src_path = os.path.normpath(src_path)
-		if not os.path.isfile(src_path):
-			return None
-
-		base_name = os.path.basename(src_path)
-		name, ext = os.path.splitext(base_name)
-		candidate = base_name
-		counter = 1
-		while candidate.lower() in used_names:
-			candidate = f"{name}_{counter}{ext}"
-			counter += 1
-
-		dst_path = os.path.join(dst_dir, candidate)
-		if os.path.normcase(os.path.abspath(src_path)) != os.path.normcase(os.path.abspath(dst_path)):
-			shutil.copy2(src_path, dst_path)
-		used_names.add(candidate.lower())
-		return candidate
-
-	@staticmethod
-	def _save_texture_image_if_needed(image, dst_dir, used_names, base_name='texture.png'):
-		if image is None or image.isNull():
-			return None
-
+	def _texture_export_plan(material, export_name, used_texture_names):
+		texture_image = getattr(material, 'dTexImage', None)
+		texture_path = getattr(material, 'dTexFileName', '')
+		image_is_valid = texture_image is not None and not texture_image.isNull()
+		if image_is_valid:
+			base_name = os.path.basename(texture_path) if texture_path else f"{export_name}.png"
+		elif texture_path and os.path.isfile(os.path.normpath(texture_path)):
+			base_name = os.path.basename(os.path.normpath(texture_path))
+		else:
+			return None, None, False
 		base_name = os.path.basename(base_name) or 'texture.png'
 		name, ext = os.path.splitext(base_name)
 		if not ext:
 			ext = '.png'
 		candidate = f"{name}{ext}"
 		counter = 1
-		while candidate.lower() in used_names:
+		while candidate.lower() in used_texture_names:
 			candidate = f"{name}_{counter}{ext}"
 			counter += 1
-
-		dst_path = os.path.join(dst_dir, candidate)
-		if not image.save(dst_path):
-			return None
-		used_names.add(candidate.lower())
-		return candidate
+		used_texture_names.add(candidate.lower())
+		return candidate, texture_path, image_is_valid
 
 	@staticmethod
-	def _collect_material_export(node, obj_dir, used_texture_names):
+	def _material_export_plan(node, used_texture_names):
 		if not isinstance(node, Mesh):
 			return None
 
@@ -430,24 +410,120 @@ class ParserOBJ(ThreadedParser):
 			f"{getattr(node, 'label', 'mesh')}_{material_name or 'material'}",
 			"material"
 		)
-		texture_name = None
-		texture_image = getattr(material, 'dTexImage', None)
-		texture_path = getattr(material, 'dTexFileName', '')
-		if texture_image is not None and not texture_image.isNull():
-			base_name = os.path.basename(texture_path) if texture_path else f"{export_name}.png"
-			texture_name = ParserOBJ._save_texture_image_if_needed(texture_image, obj_dir, used_texture_names, base_name)
-		elif texture_path:
-			texture_name = ParserOBJ._copy_texture_if_needed(texture_path, obj_dir, used_texture_names)
-
 		return {
+			'node': node,
 			'name': export_name,
 			'ambient': list(material.ambient),
 			'diffuse': list(material.diffuse),
 			'specular': list(material.specular),
 			'alpha': float(material.alpha),
 			'shininess': float(material.shinines),
-			'texture': texture_name,
+			'texture': None,
+			'texture_path': getattr(material, 'dTexFileName', ''),
+			'texture_image': getattr(material, 'dTexImage', None),
+			'texture_name': ParserOBJ._texture_export_plan(
+				material, export_name, used_texture_names)[0],
+			'texture_generated': bool(
+				getattr(material, 'dTexImage', None) is not None
+				and not material.dTexImage.isNull()),
 		}
+
+	@classmethod
+	def _material_export_plans(cls, nodes):
+		used_texture_names = set()
+		materials = []
+		for node in nodes:
+			plan = cls._material_export_plan(node, used_texture_names)
+			if plan is None:
+				continue
+			base_name = plan['name']
+			unique_name = base_name
+			counter = 1
+			existing_names = {material['name'] for material in materials}
+			while unique_name in existing_names:
+				unique_name = f"{base_name}_{counter}"
+				counter += 1
+			plan['name'] = unique_name
+			materials.append(plan)
+		return materials
+
+	@classmethod
+	def get_output_paths(cls, obj, path):
+		nodes = list(cls._iter_exportable_nodes(obj))
+		if not nodes:
+			return None
+		obj_path = os.path.abspath(os.fspath(path))
+		obj_dir = os.path.dirname(obj_path)
+		obj_base_name = os.path.splitext(os.path.basename(obj_path))[0]
+		mtl_path = os.path.join(obj_dir, obj_base_name + '.mtl')
+		materials = cls._material_export_plans(nodes)
+		outputs = [obj_path]
+		if materials:
+			outputs.append(mtl_path)
+		for material in materials:
+			texture_name = material['texture_name']
+			if not texture_name:
+				continue
+			texture_path = os.path.join(obj_dir, texture_name)
+			source_path = material['texture_path']
+			is_in_place_copy = (not material['texture_generated'] and source_path
+				and os.path.normcase(os.path.abspath(os.path.normpath(source_path)))
+				== os.path.normcase(os.path.abspath(texture_path)))
+			if not is_in_place_copy:
+				outputs.append(texture_path)
+		if len({os.path.normcase(os.path.abspath(target)) for target in outputs}) != len(outputs):
+			return None
+		return tuple(outputs)
+
+	@classmethod
+	def get_representation_paths(cls, obj, path):
+		return cls._inspect_representation_paths(obj, path)[0]
+
+	@classmethod
+	def is_representation_complete(cls, obj, path):
+		"""Report whether the OBJ loader's referenced dependencies are readable."""
+		return cls._inspect_representation_paths(obj, path)[1]
+
+	@classmethod
+	def _inspect_representation_paths(cls, obj, path):
+		from PyQt5.QtGui import QImage
+
+		obj_path = os.path.abspath(os.fspath(path))
+		paths = [obj_path]
+		textures = []
+		if not os.path.isfile(obj_path):
+			return tuple(paths), False
+		try:
+			with open(obj_path, 'r', encoding='utf-8', errors='replace') as source:
+				mtl_files = []
+				for line in source:
+					directive = shlex.split(line.partition('#')[0])
+					if directive and directive[0] == 'mtllib':
+						mtl_files.extend(directive[1:])
+		except (OSError, ValueError, TypeError):
+			return tuple(paths), False
+		complete = True
+		for mtl_file in mtl_files:
+			mtl_path = os.path.abspath(os.path.join(os.path.dirname(obj_path), mtl_file))
+			paths.append(mtl_path)
+			try:
+				with open(mtl_path, 'r', encoding='utf-8', errors='replace') as mtl:
+					for line in mtl:
+						split = line.partition('#')[0].split()
+						if split and split[0] == 'map_Kd':
+							texture = ' '.join(split[1:])
+							texture_path = os.path.abspath(os.path.join(os.path.dirname(mtl_path), texture))
+							paths.append(texture_path)
+							textures.append(texture_path)
+			except (OSError, ValueError, TypeError):
+				complete = False
+		for dependency in paths[1:]:
+			if not os.path.isfile(dependency):
+				complete = False
+		for texture in textures:
+			if QImage(texture).isNull():
+				complete = False
+		return tuple(dict.fromkeys(paths)), complete
 
 	@staticmethod
 	def _write_mtl_file(mtl_path, materials):
@@ -586,27 +662,33 @@ class ParserOBJ(ThreadedParser):
 			obj_base_name = os.path.splitext(os.path.basename(path))[0]
 			mtl_name = obj_base_name + '.mtl'
 			mtl_path = os.path.join(obj_dir, mtl_name)
-			used_texture_names = set()
-			materials = []
+			materials = ParserOBJ._material_export_plans(nodes)
 			node_material_names = {}
 
 			total_nodes = max(len(nodes), 1)
 			for node_idx, node in enumerate(nodes, start=1):
-				material_export = ParserOBJ._collect_material_export(node, obj_dir, used_texture_names)
-				if material_export is None:
-					if progress_cb:
-						progress_cb(5 + int(node_idx / total_nodes * 15))
-					continue
-				base_name = material_export['name']
-				unique_name = base_name
-				counter = 1
-				existing_names = {m['name'] for m in materials}
-				while unique_name in existing_names:
-					unique_name = f"{base_name}_{counter}"
-					counter += 1
-				material_export['name'] = unique_name
-				materials.append(material_export)
-				node_material_names[id(node)] = unique_name
+				material_export = None
+				if isinstance(node, Mesh):
+					material_export = next((item for item in materials if item['node'] is node), None)
+				if material_export is not None:
+					texture_name = material_export['texture_name']
+					texture_path = material_export['texture_path']
+					texture_image = material_export['texture_image']
+					if texture_name:
+						destination = os.path.join(obj_dir, texture_name)
+						if material_export['texture_generated']:
+							if not texture_image.save(destination):
+								raise OSError(f"Failed to write required OBJ texture: {destination}")
+							material_export['texture'] = texture_name
+						else:
+							source = os.path.normpath(texture_path)
+							if (os.path.normcase(os.path.abspath(source))
+										== os.path.normcase(os.path.abspath(destination))):
+								material_export['texture'] = texture_name
+							else:
+								shutil.copy2(source, destination)
+								material_export['texture'] = texture_name
+					node_material_names[id(node)] = material_export['name']
 				if progress_cb:
 					progress_cb(5 + int(node_idx / total_nodes * 15))
 

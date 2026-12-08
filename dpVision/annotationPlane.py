@@ -35,6 +35,8 @@ class Vector3d(np.ndarray):
 		return Vector3d(*((self.view(np.ndarray)) * scalar))
 
 class AnnotationPlane(Annotation):
+	_FINGERPRINT_EXCLUSIONS = frozenset({"_vbo", "_corners", "_is_initialized"})
+
 	def __init__(self, parent=None, pC=(0.0,0.0,0.0), pN=(0.0,0.0,1.0), size=(10,10),
                     color=[0,255,255,128],
                     selcolor=[255,0,0,128]):

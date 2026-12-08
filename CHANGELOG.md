@@ -2,6 +2,12 @@
 
 Public version numbering continues from the original 1.0.0 baseline.
 
+## [1.60.0] - Introduce robust workspace persistence and object change detection
+
+- Improve ATMDL/DPW saving, legacy compatibility and parsing context.
+- Add Open Workspace and systematic object change detection.
+- Provide interactive saving of new and modified external scene data.
+
 ## [1.53.0] - Improve scene interaction, rendering and geometric picking
 
 - Add sibling reordering and improve the integrated Python console and its layout.

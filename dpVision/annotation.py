@@ -13,6 +13,8 @@ from .shaders import create_program
 import numpy as np
 
 class Annotation(BaseObject):
+	_FINGERPRINT_EXCLUSIONS = frozenset({"_wboit_shader"})
+
 	TRANSPARENT_OUTLINE_ENABLED = True
 
 	def __init__(self, parent=None, color=[0,255,255,128], selcolor=[255,0,0,128]):

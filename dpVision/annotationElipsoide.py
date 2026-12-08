@@ -13,6 +13,8 @@ import OpenGL.GL as gl
 
 
 class AnnotationElipsoide(Annotation):
+    _FINGERPRINT_EXCLUSIONS = frozenset({"_mesh_cache", "_is_initialized", "_axes"})
+
     """Renderuje elipsoide zorientowana trzema wektorami kierunkowymi osi lokalnych."""
 
     def __init__(

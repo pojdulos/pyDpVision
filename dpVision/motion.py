@@ -9,6 +9,8 @@ from .object import Object
 from .k3RigidToScrew import *
 
 class Motion(Object):
+	_FINGERPRINT_EXCLUSIONS = frozenset({"m_animationTimer"})
+
 	class FrameVal:
 		def __init__(self, miliseconds=0, transformation=Transform()):
 			self.msec = miliseconds
@@ -107,4 +109,3 @@ class Motion(Object):
 	def getGlobalTransformation(self):
 		return self.currentFrame().transform.matrix if self._parent is None \
 			else self.currentFrame().transform.matrix * self._parent.getGlobalTransformation()
-

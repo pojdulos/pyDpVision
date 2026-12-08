@@ -17,6 +17,13 @@ import copy
 
 
 class BaseObject(QObject):
+	__slots__ = ("_saved_content_baselines",)
+	# Selection, hierarchy, parser bookkeeping, and saved fingerprints are not
+	# this node's own scientific or scene content.
+	_FINGERPRINT_EXCLUSIONS = frozenset({
+		"_parent", "_modified", "_checked", "_animationTimer",
+		"_saved_content_baselines", "source_reference", "source_path",
+	})
 	# OpenGL handles and shader programs belong to a rendering context, not to
 	# the logical state copied by deep_copy().
 	_COPY_RUNTIME_ATTRIBUTES = {
@@ -39,6 +46,7 @@ class BaseObject(QObject):
 		self.description = ""
 		self.checked = False
 		self.modified = True
+		self._saved_content_baselines = {}
 		self.locked = False
 
 		self.m_showSelf = True
@@ -175,6 +183,8 @@ class BaseObject(QObject):
 					f"Could not deep-copy {type(self).__name__}.{name} "
 					f"({type(value).__name__}): {error}"
 				) from error
+		clone._saved_content_baselines = copy.deepcopy(
+			self._saved_content_baselines, memo)
 		if hasattr(self, "m_data"):
 			clone.m_data = []
 		clone._parent = None
@@ -185,6 +195,43 @@ class BaseObject(QObject):
 	def __deepcopy__(self, memo):
 		"""Integrate scene objects with Python's recursive deepcopy protocol."""
 		return self.deep_copy(memo)
+
+	def content_fingerprint(self):
+		"""Return a deterministic fingerprint of this node's own content.
+
+		The scene parent and children are omitted. Unsupported values are
+		reported explicitly; this method never marks the object clean.
+		"""
+		from .fingerprint import content_fingerprint
+		return content_fingerprint(self)
+
+	def projected_content_fingerprint(self, fields, *, object_type):
+		"""Fingerprint an explicit payload projection for this exact concrete type.
+
+		A projection is a content view only; it does not establish export fidelity.
+		"""
+		from .fingerprint import projected_fingerprint
+		return projected_fingerprint(
+			self, object_type=object_type, fields=fields)
+
+	def record_saved_content_fingerprint(self, result, *, kind="scene", paths=None):
+		"""Record a caller-verified saved representation baseline.
+
+		Only complete object fingerprints can be recorded. Parser saves do not
+		call this automatically. External baselines capture file-stat evidence.
+		"""
+		from .fingerprint import record_saved_content
+		return record_saved_content(self, result, kind=kind, paths=paths)
+
+	def saved_content_state(self, *, kind="scene"):
+		"""Return CLEAN, MODIFIED, NEW, or UNKNOWN for one representation kind."""
+		from .fingerprint import saved_content_state
+		return saved_content_state(self, kind=kind)
+
+	def clear_saved_content_fingerprint(self, *, kind=None):
+		"""Forget a saved baseline without changing parser source references."""
+		from .fingerprint import clear_saved_content
+		return clear_saved_content(self, kind=kind)
 
 	def deep_copy_subtree(self):
 		"""Return a detached deep copy including all scene descendants."""

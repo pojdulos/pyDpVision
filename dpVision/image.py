@@ -9,6 +9,11 @@ from .object import Object
 class Image(Object, QImage):
     """Represent one 2D raster image rendered in the 3D scene as a textured quad."""
 
+    _FINGERPRINT_EXCLUSIONS = frozenset({
+        "texture_id", "imageRGBA", "width", "height", "ratio", "w2", "h2",
+        "image_data",
+    })
+
     def __init__(self, parent=None, path=None, image=None):
         """Create one image object and defer OpenGL texture allocation until rendering time."""
         Object.__init__(self, parent)

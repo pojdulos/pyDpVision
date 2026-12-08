@@ -22,6 +22,9 @@ CANONICAL_UNIT = 'um'
 
 
 class Surface:
+    # These cached coordinate vectors are derived from the stored grid geometry.
+    _FINGERPRINT_EXCLUSIONS = frozenset({"xi", "yi"})
+
     """
     Unified 2D surface data model.
 
@@ -267,4 +270,3 @@ class Surface:
             self.vmin,
             self.vmax,
         )
-

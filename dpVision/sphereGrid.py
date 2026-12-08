@@ -39,6 +39,11 @@ class DisplayMode(IntEnum):
 
 
 class SphereGrid(Object):
+    _FINGERPRINT_EXCLUSIONS = frozenset({
+        "shader_program", "palette_tex", "tex", "fast_shader", "splat_shader",
+        "wboit_splat_shader", "_fast_vbo", "_fast_vbo_count",
+    })
+
     """
     Sferyczna siatka danych (range image).
 

@@ -13,6 +13,8 @@ import numpy as np
 import OpenGL.GL as gl
 
 class AnnotationSphere(Annotation, Sphere):
+    _FINGERPRINT_EXCLUSIONS = frozenset({"_mesh_cache", "_is_initialized"})
+
     def __init__(self, parent=None,
                     position=[0.0, 0.0, 0.0],
                     radius=1.0,

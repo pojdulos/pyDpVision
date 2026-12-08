@@ -6,7 +6,7 @@ from PyQt5.QtCore import Qt, QObject, QFileInfo, pyqtSlot
 from PyQt5 import uic
 
 from .. import AP, Workspace, Parser, Transform, Mesh
-from ..parsers.parserATMDL import WriterATMDL
+from ..parsers.parserATMDL import WriterATMDL, _default_shell_resolver
 
 from .dockWidgetWorkspace import DockWidgetWorkspace
 from .dockWidgetProperties import DockWidgetProperties
@@ -16,12 +16,65 @@ from .dockWidgetPythonConsole import DockWidgetPythonConsole
 from .mdiChild import MdiChild
 from .gLViewer import GLViewer
 from .graphViewer import GraphViewer
-from .taskManager import TaskManager, ParserLoadTaskRunner, ParserSaveTaskRunner
+from .taskManager import (
+	TaskManager, ParserLoadTaskRunner, ParserSaveTaskRunner,
+	WorkspaceLoadTaskRunner, _WORKSPACE_LOAD_CANCELLED,
+)
 import os
 import re
 
 
 MAX_NUMBER_OF_RECENT_FILES = 10
+
+
+def _default_shell_path(obj, context):
+	"""Format and validate an object source path using ATMDL's shared resolver."""
+	return _default_shell_resolver(obj, context)
+
+
+class _WorkspaceLoadDialog(QDialog):
+	"""Application-modal interaction lock with a task-framework cancel action."""
+
+	def __init__(self, parent):
+		super().__init__(parent)
+		self.setWindowTitle("Open Workspace")
+		self.setWindowModality(Qt.ApplicationModal)
+		self.setWindowFlag(Qt.WindowCloseButtonHint, False)
+		self._status = QLabel("Loading workspace...", self)
+		self._cancel_button = QPushButton("Cancel", self)
+		layout = QVBoxLayout(self)
+		layout.addWidget(self._status)
+		layout.addWidget(self._cancel_button)
+		self._task = None
+		self._finished = False
+		self._cancel_button.clicked.connect(self._cancel)
+
+	def bind_task(self, task):
+		self._task = task
+
+	def _cancel(self):
+		if self._task is None:
+			return
+		self._cancel_button.setEnabled(False)
+		self._status.setText("Cancelling workspace load...")
+		self._task.cancel()
+
+	def reject(self):
+		"""Keep the interaction lock open while routing Escape to task cancellation."""
+		self._cancel()
+
+	def finish(self):
+		"""Release the application-modal interaction lock after task completion."""
+		self._finished = True
+		self.done(QDialog.Accepted)
+
+	def closeEvent(self, event):
+		if not self._finished:
+			self._cancel()
+			event.ignore()
+			return
+		super().closeEvent(event)
+
 
 class MainWindow(QMainWindow):
 	def __init__(self):
@@ -33,6 +86,8 @@ class MainWindow(QMainWindow):
 		self.actionNewGraphView.triggered.connect(self.createGraphViewer)
 		self.action_File_SaveAs.triggered.connect(self.fileSave)
 		self.actionSaveWorkspace.triggered.connect(self.saveWorkspace)
+		self.actionOpenWorkspace.triggered.connect(self.openWorkspace)
+		self._workspace_load_pending = False
 
 		self.workspace = Workspace()
 		
@@ -104,15 +159,53 @@ class MainWindow(QMainWindow):
 	# 	uic.loadUi(ui_path, self)
 
 	def closeEvent(self, event):
-		reply = QMessageBox.question(self, 'Exit confirmation...',
-									  "Are you sure you want to quit?",
-									  QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+		if getattr(self, "_close_decision_pending", False):
+			event.accept()
+			return
+		if getattr(self, "_workspace_load_pending", False) or getattr(self, "_save_operation_active", lambda: False)():
+			event.ignore()
+			return
+		pending = self._external_objects_needing_save()
+		if not pending:
+			event.accept()
+			return
+		reply = QMessageBox.question(
+			self, "Unsaved external data",
+			f"{len(pending)} external object(s) are new, modified, or unverified. Save them before exiting?",
+			QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
+			QMessageBox.Save,
+		)
+		if reply == QMessageBox.Cancel:
+			event.ignore()
+			return
+		if reply == QMessageBox.Save:
+			from ..externalPersistence import ExternalPathProtection
+			protection = ExternalPathProtection(getattr(getattr(self, "workspace", None), "m_data", ()))
+			self._exit_save_active = True
+			try:
+				for obj in pending:
+					if not self._save_external_interactively(obj, path_protection=protection):
+						event.ignore()
+						return
+			finally:
+				self._exit_save_active = False
+		elif reply != QMessageBox.Discard:
+			event.ignore()
+			return
+		self._close_decision_pending = True
+		event.accept()
 
-		if reply == QMessageBox.Yes:
-			event.accept()  # Użytkownik potwierdza zamknięcie
-		else:
-			event.ignore()  # Użytkownik anuluje zamknięcie
-		# pass
+	def _save_operation_active(self):
+		manager = getattr(self, "taskManager", None)
+		return bool(
+			getattr(self, "_workspace_save_active", False)
+			or getattr(self, "_save_ui_active", False)
+			or getattr(self, "_exit_save_active", False)
+			or (manager is not None and (
+				getattr(manager, "_active_by_kind", {}).get("save")
+				or any(getattr(task, "kind", None) == "save" for task in getattr(manager, "_queue", ()))
+			))
+		)
 
 	def buttonClicked(self):
 		QMessageBox.information(self, 'Komunikat', 'Kliknięto przycisk!')
@@ -463,7 +556,104 @@ class MainWindow(QMainWindow):
 		self.currentGLViewer().update()
 
 	def openWorkspace(self):
-		pass
+		"""Replace the current scene after a complete ATMDL/DPW load succeeds."""
+		file_name, _ = QFileDialog.getOpenFileName(
+			self,
+			"Open Workspace",
+			AP.settings.value("recentFile", ""),
+			"ATMDL/DPW scene (*.atmdl *.dpw)",
+		)
+		if not file_name:
+			return False
+		return self.load_workspace(file_name)
+
+	def load_workspace(self, file_name, *, confirm=True):
+		"""Load a workspace off-thread and replace the scene only on success."""
+		if getattr(self, "_workspace_load_pending", False):
+			self.statusBar.showMessage("A workspace load is already pending.", 5000)
+			return False
+		if os.path.splitext(file_name)[1].lower() not in {".atmdl", ".dpw"}:
+			QMessageBox.warning(self, "Open Workspace", "Workspace files must use .atmdl or .dpw.")
+			return False
+		if not os.path.isfile(file_name):
+			QMessageBox.warning(self, "Open Workspace", f"File not found: {file_name}")
+			return False
+		if self.workspace.m_data and confirm:
+			reply = QMessageBox.question(
+				self,
+				"Replace Workspace",
+				"The current workspace is not empty. Replace it?",
+				QMessageBox.Yes | QMessageBox.No,
+				QMessageBox.No,
+			)
+			if reply != QMessageBox.Yes:
+				return False
+
+		runner = WorkspaceLoadTaskRunner(file_name, parent=self.taskManager)
+		self._workspace_load_pending = True
+		load_dialog = _WorkspaceLoadDialog(self)
+		load_dialog.show()
+		load_finished = False
+
+		def finish_workspace_load():
+			nonlocal load_finished
+			if load_finished:
+				return
+			load_finished = True
+			self._workspace_load_pending = False
+			load_dialog.bind_task(None)
+			load_dialog.finish()
+			load_dialog.deleteLater()
+			runner.deleteLater()
+
+		def replace_workspace(roots):
+			if runner.is_cancelled() or roots is _WORKSPACE_LOAD_CANCELLED:
+				finish_workspace_load()
+				return
+			if roots is None:
+				show_error("The document could not be loaded.")
+				return
+			from ..baseObject import BaseObject
+			if not isinstance(roots, list) or any(not isinstance(root, BaseObject) for root in roots):
+				show_error("The document did not produce a valid root-object list.")
+				return
+			# This is the final GUI-thread cancellation gate before scene mutation.
+			if runner.is_cancelled():
+				finish_workspace_load()
+				return
+			finish_workspace_load()
+			self.workspace.m_data = roots
+			self.workspace.m_checked = []
+			self.workspace.m_currentObject = None
+			self.dock["workspace"].rebuildTree()
+			self.dock["properties"].selectionChanged(None)
+			self.update_recent_files(file_name)
+			AP.updateAllViews()
+
+		def show_error(error):
+			was_cancelled = runner.is_cancelled()
+			finish_workspace_load()
+			if was_cancelled:
+				return
+			message = str(error).strip() or "The document could not be loaded."
+			QMessageBox.warning(self, "Open Workspace", message)
+
+		def handle_cancelled():
+			finish_workspace_load()
+
+		task = self.taskManager.start_runner(
+			runner,
+			on_success=replace_workspace,
+			on_error=show_error,
+			on_cancelled=handle_cancelled,
+			kind="load",
+			label=os.path.basename(file_name),
+		)
+		if task is not None and self._workspace_load_pending:
+			load_dialog.bind_task(task)
+		elif task is None:
+			finish_workspace_load()
+		return task is not None
 
 	@pyqtSlot()
 	def modelClose(self):
@@ -550,114 +740,285 @@ class MainWindow(QMainWindow):
 			self.action_select_Vertex.setChecked(False)
 
 	def saveWorkspace(self):
+		if getattr(self, "_save_operation_active", lambda: False)():
+			return False
+		self._workspace_save_active = True
+		try:
+			return MainWindow._save_workspace_impl(self)
+		finally:
+			self._workspace_save_active = False
+
+	def _save_workspace_impl(self):
 		roots = [obj for obj in self.workspace.m_data if obj is not None]
 		if not roots:
 			QMessageBox.information(self, "Save Workspace", "Workspace jest pusty.")
-			return
-
+			return False
 		file_name, _ = QFileDialog.getSaveFileName(
-			self, "Save Workspace", "workspace.atmdl", "ATMDL scene (*.atmdl)"
-		)
+			self, "Save Workspace", "workspace.atmdl", "ATMDL/DPW scene (*.atmdl *.dpw)")
 		if not file_name:
-			return
-
-		if os.path.splitext(file_name)[1].lower() != '.atmdl':
+			return False
+		if os.path.splitext(file_name)[1].lower() not in {'.atmdl', '.dpw'}:
 			file_name += '.atmdl'
-
+		from ..externalPersistence import ExternalPathProtection, _representation_paths, canonical_path
+		protection = ExternalPathProtection(roots)
+		document_paths = (file_name,)
+		if not protection.can_write_scene_document(document_paths):
+			QMessageBox.warning(self, "Save Workspace", "The scene document destination is required by another object's external representation.")
+			return False
+		if os.path.exists(file_name):
+			if QMessageBox.question(self, "Overwrite workspace", f"Replace existing workspace?\n{file_name}", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+				return False
 		use_rel = QMessageBox.question(
-			self,
-			"Save Workspace",
-			"Użyć ścieżek względnych do zewnętrznych plików?",
-			QMessageBox.Yes | QMessageBox.No,
-			QMessageBox.Yes,
-		) == QMessageBox.Yes
-
-		ok = WriterATMDL.save(roots, file_name, use_relative_paths=use_rel)
+			self, "Save Workspace", "Use relative paths to external files?",
+			QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) == QMessageBox.Yes
+		resolved = {}
+		protection.reserved_writes[canonical_path(file_name)] = -1
+		def resolve_shell(obj, context):
+			if id(obj) in resolved:
+				return _default_shell_path(obj, {
+					"base_dir": os.path.dirname(os.path.abspath(file_name)),
+					"use_relative_paths": use_rel,
+				})
+			from ..fingerprint import SavedContentState
+			state = obj.saved_content_state(kind="external")
+			ref = Parser.get_source_reference(obj)
+			if state is SavedContentState.CLEAN and ref is not None:
+				path = ref["path"] if ref["kind"] == "file" else ref["files"][0]
+			else:
+				if not self._save_external_interactively(
+						obj, state=state, path_protection=protection):
+					return None
+				ref = Parser.get_source_reference(obj)
+				if ref is None:
+					return None
+				path = ref["path"] if ref["kind"] == "file" else ref["files"][0]
+			ref_paths = _representation_paths(obj)
+			if not ref_paths:
+				return None
+			resolved[id(obj)] = path
+			return _default_shell_path(obj, {
+				"base_dir": os.path.dirname(os.path.abspath(file_name)),
+				"use_relative_paths": use_rel,
+			})
+		def preflight(node):
+			if WriterATMDL.requires_external_representation(node) and resolve_shell(node, {"path": file_name}) is None:
+				return False
+			return all(preflight(child) for child in node.children())
+		if not all(preflight(root) for root in roots):
+			return False
+		protection.refresh_owners(roots)
+		if not protection.can_write_scene_document(document_paths, reservation=-1):
+			QMessageBox.warning(self, "Save Workspace", "The scene document destination became protected by an external representation.")
+			return False
+		ok = WriterATMDL.save(roots, file_name, use_relative_paths=use_rel,
+			shell_path_resolver=resolve_shell)
 		if ok:
 			self.statusBar.showMessage(f"Workspace saved: {file_name}", 5000)
 		else:
-			QMessageBox.warning(self, "Save Workspace", "Nie udało się zapisać workspace.")
+			warnings = Parser.consume_save_warnings(roots)
+			message = "Failed to save workspace."
+			if warnings:
+				message += "\n\n" + "\n\n".join(warnings)
+			QMessageBox.warning(self, "Save Workspace", message)
+		return ok
 
-	def fileSave(self):
-		selected = self.dock["workspace"].getSelectedObjects()
-		obj = selected[0] if len(selected) == 1 else self.workspace.m_currentObject
+	def _external_objects_needing_save(self):
+		from ..fingerprint import SavedContentState
+		objects = []
+		def visit(node):
+			if WriterATMDL.requires_external_representation(node) and node.saved_content_state(kind="external") is not SavedContentState.CLEAN:
+				objects.append(node)
+			for child in node.children():
+				visit(child)
+		for root in self.workspace.m_data:
+			if root is not None:
+				visit(root)
+		return objects
 
-		if obj is None:
-			QMessageBox.warning(self, "Save as...", "Nie wybrano obiektu do zapisania.")
-			return
-
-		save_parsers = Parser.getSaveParsers(obj)
-		if not len(save_parsers):
-			QMessageBox.warning(
-				self,
-				"Save as...",
-				f"Brak dostępnych formatów zapisu dla obiektu typu {obj.__class__.__name__}."
-			)
-			return
-
-		save_filters = Parser.getSaveExts(obj)
-		default_ext = save_parsers[0].save_exts[0]
-		default_name = getattr(obj, "label", "export")
-		if os.path.splitext(default_name)[1] == '':
-			default_name = default_name + default_ext
-
-		file_name, selected_filter = QFileDialog.getSaveFileName(
-			self,
-			"Save File",
-			default_name,
-			save_filters
-		)
-		if file_name == '':
-			return
-
-		file_root, file_ext = os.path.splitext(file_name)
-		if file_ext == '':
-			filter_text = selected_filter if selected_filter else save_filters.split(';;')[0]
-			filter_match = re.search(r'\*(\.[A-Za-z0-9]+)', filter_text)
-			file_ext = filter_match.group(1) if filter_match else default_ext
-			file_name = file_root + file_ext
-
-		runner = ParserSaveTaskRunner(obj, file_name, parent=self.taskManager)
-		if runner.parser_cls is None:
-			QMessageBox.warning(self, "Save as...", "Nie udało się dobrać parsera zapisu dla wybranego formatu.")
-			return
-		if runner.parser_cls.__name__ == "ParserSTL":
+	def _confirm_save_options(self, obj, parser_cls):
+		"""Ask for format-specific lossy-export approval shared by save workflows."""
+		options = {}
+		if parser_cls is not None and parser_cls.__name__ == "ParserSTL":
 			def contains_polygon_mesh(node):
 				return (isinstance(node, Mesh) and node.hasPolygonTopology()) or any(
-					contains_polygon_mesh(child) for child in node.children()
-				)
+					contains_polygon_mesh(child) for child in node.children())
 			if contains_polygon_mesh(obj):
 				choice = QMessageBox.question(
-					self,
-					"Export STL triangles",
+					self, "Export STL triangles",
 					"STL stores triangles only. Export the derived triangles from polygon meshes? The source mesh will remain unchanged.",
-					QMessageBox.Yes | QMessageBox.Cancel,
-					QMessageBox.Cancel,
-				)
+					QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
 				if choice != QMessageBox.Yes:
-					return
-				runner.save_kwargs["allow_polygon_meshes"] = True
+					return None
+				options["allow_polygon_meshes"] = True
+		return options
 
-		def handle_success(saved_path):
-			self.statusBar.showMessage(f"Saved: {saved_path}", 5000)
-			save_warnings = Parser.consume_save_warnings(obj)
-			if save_warnings:
-				QMessageBox.warning(
-					self,
-					"Save warning",
-					"\n\n".join(save_warnings),
-				)
+	def _save_external_interactively(self, obj, state=None, forbidden_paths=None, protected_paths=None, path_protection=None):
+		try:
+			return MainWindow._save_external_interactively_impl(
+				self, obj, state=state, forbidden_paths=forbidden_paths,
+				protected_paths=protected_paths, path_protection=path_protection)
+		except Exception as exc:
+			QMessageBox.warning(self, "Save External Data", f"The external representation was not saved: {exc}")
+			return False
 
+	def _save_external_interactively_impl(self, obj, state=None, forbidden_paths=None, protected_paths=None, path_protection=None):
+		from ..fingerprint import SavedContentState
+		state = state or obj.saved_content_state(kind="external")
+		if state is SavedContentState.UNKNOWN:
+			choice = QMessageBox.question(
+				self, "Unverified external data",
+				"The existing representation cannot be verified. Save a new copy?",
+				QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Yes)
+			if choice == QMessageBox.Cancel:
+				return False
+		parsers = [parser for parser in Parser.getSaveParsers(obj)
+			if parser.__name__ != "ParserATMDL"]
+		if not parsers:
+			QMessageBox.warning(self, "Save external data", "No supported external save format is available for this object.")
+			return False
+		filters = ";;".join(
+			f"{parser.descr} ({' '.join('*' + ext for ext in parser.save_exts)})"
+			for parser in parsers)
+		default_ext = parsers[0].save_exts[0]
+		stem = re.sub(r'[<>:\\\\\|?*\"]', "_", getattr(obj, "label", "data") or "data")
+		if state is SavedContentState.MODIFIED:
+			stem += "-modified"
+		from ..externalPersistence import ExternalPathProtection, parser_output_paths, same_output_paths
+		path_protection = path_protection or ExternalPathProtection(getattr(getattr(self, "workspace", None), "m_data", ()))
+		while True:
+			file_name, selected_filter = QFileDialog.getSaveFileName(
+				self, "Save External Data", stem + default_ext, filters)
+			if not file_name:
+				return False
+			if not os.path.splitext(file_name)[1]:
+				match = re.search(r"\*(\.[A-Za-z0-9]+)", selected_filter or filters)
+				file_name += match.group(1) if match else default_ext
+			parser_cls = Parser.get_save_parser_class(obj, file_name)
+			output_paths = parser_output_paths(parser_cls, obj, file_name)
+			if output_paths is None:
+				QMessageBox.warning(self, "Save external data", "The writer's complete output paths cannot be protected safely.")
+				return False
+			if not path_protection.can_write(obj, output_paths):
+				QMessageBox.warning(self, "Shared external file", "Choose a destination that is not referenced or reserved by another scene object.")
+				continue
+			save_options = MainWindow._confirm_save_options(self, obj, parser_cls)
+			if save_options is None:
+				return False
+			existing = [path for path in output_paths if os.path.exists(path)]
+			if existing and QMessageBox.question(
+					self, "Overwrite file", "Replace existing output file(s)?\n" + "\n".join(existing),
+					QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+				continue
+			current_outputs = parser_output_paths(parser_cls, obj, file_name)
+			path_protection.refresh_owners(getattr(
+				getattr(self, "workspace", None), "m_data", ()))
+			if (not same_output_paths(output_paths, current_outputs)
+					or not path_protection.can_write(obj, current_outputs)):
+				QMessageBox.warning(self, "Save external data", "The output destinations changed or became protected after confirmation. Choose the destination again.")
+				continue
+			if not path_protection.reserve_write(obj, output_paths):
+				continue
+			break
+		from ..externalPersistence import save_external_object
+		ok, verified = save_external_object(obj, file_name, **save_options)
+		if not ok:
+			warnings = Parser.consume_save_warnings(obj)
+			message = "The external data could not be saved."
+			if warnings:
+				message += "\n\n" + "\n\n".join(warnings)
+			QMessageBox.warning(self, "Save External Data", message)
+			return False
+		save_warnings = Parser.consume_save_warnings(obj)
+		if save_warnings:
+			QMessageBox.warning(
+				self, "Save warning", "\n\n".join(save_warnings))
+		if not verified:
+			QMessageBox.warning(self, "Export not accepted", "The object changed during saving or its content could not be fingerprinted. Save again before using this representation.")
+			return False
+		return True
+
+	@pyqtSlot()
+	def fileSave(self):
+		if getattr(self, "_save_operation_active", lambda: False)():
+			return
+		self._save_ui_active = True
+		try:
+			return MainWindow._file_save_impl(self)
+		finally:
+			self._save_ui_active = False
+
+	def _file_save_impl(self):
+		selected = self.dock["workspace"].getSelectedObjects()
+		obj = selected[0] if len(selected) == 1 else self.workspace.m_currentObject
+		if obj is None:
+			QMessageBox.warning(self, "Save as...", "No object is selected.")
+			return
+		parsers = Parser.getSaveParsers(obj)
+		if not parsers:
+			QMessageBox.warning(self, "Save as...", f"No save formats are available for {type(obj).__name__}.")
+			return
+		filters = Parser.getSaveExts(obj)
+		default_ext = parsers[0].save_exts[0]
+		name = getattr(obj, "label", "export") or "export"
+		if not os.path.splitext(name)[1]:
+			name += default_ext
+		path, selected_filter = QFileDialog.getSaveFileName(self, "Save File", name, filters)
+		if not path:
+			return
+		if not os.path.splitext(path)[1]:
+			match = re.search(r"\*(\.[A-Za-z0-9]+)", selected_filter or filters)
+			path += match.group(1) if match else default_ext
+		from ..externalPersistence import ExternalPathProtection, parser_output_paths, same_output_paths, canonical_path
+		path_protection = ExternalPathProtection(getattr(self.workspace, "m_data", ()))
+		parser_cls = Parser.get_save_parser_class(obj, path)
+		if parser_cls is None:
+			QMessageBox.warning(self, "Save as...", "No writer matches the selected format.")
+			return
+		output_paths = parser_output_paths(parser_cls, obj, path)
+		scene_document = bool(getattr(parser_cls, "is_scene_document_parser", False))
+		if output_paths is None or (scene_document
+				and not path_protection.can_write_scene_document(output_paths, obj=obj)) or (
+				not scene_document and not path_protection.can_write(obj, output_paths)):
+			QMessageBox.warning(self, "Shared external file", "The complete output conflicts with another object or cannot be protected safely.")
+			return
+		existing_outputs = [target for target in output_paths if os.path.exists(target)]
+		if existing_outputs and QMessageBox.question(
+				self, "Overwrite file", "Replace existing output file(s)?\n" + "\n".join(existing_outputs),
+				QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+			return
+		if not scene_document and not path_protection.reserve_write(obj, output_paths):
+			return
+		save_options = MainWindow._confirm_save_options(self, obj, parser_cls)
+		if save_options is None:
+			return
+		current_outputs = parser_output_paths(parser_cls, obj, path)
+		path_protection.refresh_owners(getattr(self.workspace, "m_data", ()))
+		if (not same_output_paths(output_paths, current_outputs)
+				or (scene_document and not path_protection.can_write_scene_document(
+					current_outputs, obj=obj, reservation=id(obj)))
+				or (not scene_document and not path_protection.can_write(obj, current_outputs))):
+			QMessageBox.warning(self, "Save as...", "The output destinations changed or became protected after confirmation.")
+			return
+		path_protection.reserved_writes[canonical_path(path)] = id(obj)
+		runner = ParserSaveTaskRunner(obj, path, parent=self.taskManager)
+		runner.approved_output_paths = tuple(output_paths)
+		runner.save_kwargs.update(save_options)
+		def handle_success(result):
+			path, verified = result
+			self.statusBar.showMessage(f"Saved: {path}", 5000)
+			warnings = Parser.consume_save_warnings(obj)
+			if verified is False:
+				warnings.append("The save completed, but a stable supported content fingerprint was unavailable; the external state remains unverified.")
+			if warnings:
+				QMessageBox.warning(self, "Save warning", "\n\n".join(warnings))
 		def handle_error(_error):
-			QMessageBox.warning(self, "Save as...", "Nie udało się zapisać obiektu w wybranym formacie.")
-
-		self.taskManager.start_runner(
-			runner,
-			on_success=handle_success,
-			on_error=handle_error,
-			kind="save",
-			label=os.path.basename(file_name),
-		)
+			warnings = Parser.consume_save_warnings(obj)
+			message = "The object could not be saved in the selected format."
+			if warnings:
+				message += "\n\n" + "\n\n".join(warnings)
+			QMessageBox.warning(self, "Save as...", message)
+		self.taskManager.start_runner(runner, on_success=handle_success,
+			on_error=handle_error, kind="save", label=os.path.basename(path))
 
 	def pmEcol(self):
 		pass

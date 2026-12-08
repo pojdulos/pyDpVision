@@ -1,3 +1,3 @@
 """Public pyDpVision application version."""
 
-__version__ = "1.75.0"
+__version__ = "1.80.0"

@@ -19,6 +19,8 @@ from scipy.spatial.transform import Rotation
 from math import tan, pi
 from enum import Enum
 import weakref
+import logging
+import os
 
 from .. import AP, Transform
 from ..view_transform import (
@@ -29,6 +31,9 @@ from ..view_transform import (
 	orthographic_projection_matrix,
 	perspective_frustum_matrix,
 )
+from ..performance import metrics_enabled, record_frame
+
+_PERFORMANCE_LOGGER = logging.getLogger("dpVision.performance")
 
 
 def _framebuffer_pixels(width, height, dpr):
@@ -246,6 +251,31 @@ class GLViewer(QOpenGLWidget):
 	def initializeGL(self):
 		#QOpenGLWidget.initializeGL(self)
 		print("initializeGL")
+		if os.environ.get("DPVISION_SURFACE_DIAGNOSTICS") == "1":
+			context = self.context()
+			actual_format = context.format()
+			profile_names = {
+				QSurfaceFormat.NoProfile: "NoProfile",
+				QSurfaceFormat.CoreProfile: "CoreProfile",
+				QSurfaceFormat.CompatibilityProfile: "CompatibilityProfile",
+			}
+			# initializeGL runs with this context current. Capture negotiated Qt
+			# format and GL identity before the first legacy fixed-function call.
+			gl_context_flags = int(glGetIntegerv(GL_CONTEXT_FLAGS))
+			gl_profile_mask = int(glGetIntegerv(GL_CONTEXT_PROFILE_MASK))
+			def gl_text(value):
+				return value.decode("ascii", "replace") if value else None
+			logging.getLogger("dpVision.surface_diagnostics").warning(
+				"GLViewer context before legacy GL: valid=%s current=%s "
+				"qt_version=%s.%s qt_profile=%s qt_options=%s "
+				"gl_version=%s gl_vendor=%s gl_renderer=%s "
+				"gl_profile_mask=0x%x gl_context_flags=0x%x",
+				context.isValid(), QOpenGLContext.currentContext() is context,
+				actual_format.majorVersion(), actual_format.minorVersion(),
+				profile_names.get(actual_format.profile(), str(actual_format.profile())),
+				int(actual_format.options()), gl_text(glGetString(GL_VERSION)),
+				gl_text(glGetString(GL_VENDOR)), gl_text(glGetString(GL_RENDERER)),
+				gl_profile_mask, gl_context_flags)
 		self._register_mesh_context_cleanup()
 		self._register_wboit_context_cleanup()
 		
@@ -1155,15 +1185,76 @@ class GLViewer(QOpenGLWidget):
 		# }
 
 	def paintGL(self):
-		import time
-		t_paint_start = time.perf_counter()
+		if os.environ.get("DPVISION_SURFACE_DIAGNOSTICS") == "1":
+			self._surface_diag_paint_serial = getattr(self, "_surface_diag_paint_serial", 0) + 1
+		collect_metrics = metrics_enabled()
+		debug_log = logging.getLogger("dpVision.performance")
+		log_paints = debug_log.isEnabledFor(logging.DEBUG)
+		if collect_metrics or log_paints:
+			import time
+			t_paint_start = time.perf_counter()
+		if log_paints:
+			debug_log.debug("VOLUMETRIC_HQ %s", {
+				"event": "PAINT_START", "viewer_id": id(self),
+				"repaint_reason": "Qt paintGL callback; initiating update reason unavailable",
+			})
 		
 		painter = QPainter()
 		painter.begin(self)
 	
-		t_before_3d = time.perf_counter()
-		self.draw3Dcontent()	
-		t_after_3d = time.perf_counter()
+		self.draw3Dcontent()
+		if (os.environ.get("DPVISION_SURFACE_DIAGNOSTICS") == "1"
+				and not getattr(self, "_surface_diag_final_captured", False)
+				and getattr(self, "_surface_diag_draw_paint_serial", None)
+				== getattr(self, "_surface_diag_paint_serial", -1)):
+			context = QOpenGLContext.currentContext()
+			if context is not None and context.isValid():
+				viewport = tuple(int(value) for value in glGetIntegerv(GL_VIEWPORT))
+				pixel = getattr(self, "_surface_diag_probe_pixel", None)
+				if pixel is None:
+					pixel = (viewport[0] + viewport[2] // 2, viewport[1] + viewport[3] // 2)
+				color = None
+				neighborhood = None
+				if (viewport[0] <= pixel[0] < viewport[0] + viewport[2]
+						and viewport[1] <= pixel[1] < viewport[1] + viewport[3]):
+					draw_fb = int(glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING))
+					read_fb = int(glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING))
+					draw_buffer = int(glGetIntegerv(GL_DRAW_BUFFER))
+					read_buffer = int(glGetIntegerv(GL_READ_BUFFER))
+					try:
+						if read_fb != draw_fb:
+							glBindFramebuffer(GL_READ_FRAMEBUFFER, draw_fb)
+						glReadBuffer(draw_buffer)
+						color = np.frombuffer(glReadPixels(pixel[0], pixel[1], 1, 1,
+							GL_RGBA, GL_UNSIGNED_BYTE), dtype=np.uint8).tolist()
+						x0, y0 = max(viewport[0], pixel[0] - 4), max(viewport[1], pixel[1] - 4)
+						x1, y1 = min(viewport[0] + viewport[2], pixel[0] + 5), min(viewport[1] + viewport[3], pixel[1] + 5)
+						pixels = np.frombuffer(glReadPixels(x0, y0, x1 - x0, y1 - y0,
+							GL_RGBA, GL_UNSIGNED_BYTE), dtype=np.uint8).reshape(y1 - y0, x1 - x0, 4)
+						neighborhood = {"origin": [x0, y0], "size": [x1 - x0, y1 - y0],
+							"unique_rgba": np.unique(pixels.reshape(-1, 4), axis=0).tolist()[:16]}
+					finally:
+						if int(glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING)) != read_fb:
+							glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fb)
+						glReadBuffer(read_buffer)
+				_PERFORMANCE_LOGGER.warning("SURFACE_DIAGNOSTIC %s", {
+					"stage": "viewer_paint_after_scene_and_wboit_composition",
+					"viewer_id": id(self), "object_id": getattr(self, "_surface_diag_object_id", None),
+					"paint_serial": self._surface_diag_paint_serial,
+					"pixel": pixel, "rgba": color, "neighborhood": neighborhood,
+					"framebuffer": int(glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING)),
+					"viewport": viewport,
+					"draw_buffer": int(glGetIntegerv(GL_DRAW_BUFFER)),
+					"read_buffer": int(glGetIntegerv(GL_READ_BUFFER)),
+					"samples": int(glGetIntegerv(GL_SAMPLES)),
+					"sample_buffers": int(glGetIntegerv(GL_SAMPLE_BUFFERS)),
+					"color_mask": [bool(v) for v in glGetBooleanv(GL_COLOR_WRITEMASK)],
+					"depth_test": bool(glIsEnabled(GL_DEPTH_TEST)),
+					"scissor": bool(glIsEnabled(GL_SCISSOR_TEST)),
+					"camera": {"position": list(self._camera.pos), "target": list(self._camera.dir),
+						"up": list(self._camera.up)},
+					"gl_error": int(glGetError())})
+				self._surface_diag_final_captured = True
 		
 		# if (m_redraw3d)
 		# {
@@ -1196,37 +1287,17 @@ class GLViewer(QOpenGLWidget):
 			painter.drawLine(self.cursor_pos.x(), self.cursor_pos.y() - cross_size,
 			                 self.cursor_pos.x(), self.cursor_pos.y() + cross_size)
 	
-		t_before_end = time.perf_counter()
 		painter.end()
-		t_after_end = time.perf_counter()
-		
-		# Profilowanie paintGL
-		t_paint_end = time.perf_counter()
-		paint_total = t_paint_end - t_paint_start
-		draw3d_time = t_after_3d - t_before_3d
-		painter_end_time = t_after_end - t_before_end
-		other_time = paint_total - draw3d_time - painter_end_time
-		
-		# Wyświetl co 30 klatek
-		if not hasattr(self, '_paint_frame_count'):
-			self._paint_frame_count = 0
-			self._paint_total = 0.0
-			self._paint_min = float('inf')
-			self._paint_max = 0.0
-			# print("\n=== PAINTGL PROFILING ===")
-		
-		self._paint_frame_count += 1
-		self._paint_total += paint_total
-		self._paint_min = min(self._paint_min, paint_total)
-		self._paint_max = max(self._paint_max, paint_total)
-		
-		if self._paint_frame_count % 30 == 0:
-			avg = self._paint_total / 30
-			# print(f"[paintGL {self._paint_frame_count:4d}] Avg: {avg*1000:6.2f}ms | Min: {self._paint_min*1000:6.2f}ms | Max: {self._paint_max*1000:6.2f}ms")
-			# print(f"  Latest breakdown: draw3D={draw3d_time*1000:.2f}ms, painter.end={painter_end_time*1000:.2f}ms, other={other_time*1000:.2f}ms")
-			self._paint_total = 0.0
-			self._paint_min = float('inf')
-			self._paint_max = 0.0
+		if collect_metrics or log_paints:
+			elapsed = time.perf_counter() - t_paint_start
+			if log_paints:
+				debug_log.debug("VOLUMETRIC_HQ %s", {
+					"event": "PAINT_COMPLETE", "viewer_id": id(self),
+					"callback_seconds": elapsed,
+					"repaint_reason": "Qt paintGL callback; initiating update reason unavailable",
+				})
+		if collect_metrics:
+			record_frame(self, elapsed)
 
 	def switchBB(self):
 		self.m_drawAxes = not self.m_drawAxes

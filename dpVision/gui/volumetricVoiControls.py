@@ -8,9 +8,10 @@ from ..globals import AP
 class VolumetricVoiControls(QGroupBox):
 	"""Edit a volume's VOI and create independent cropped scene objects."""
 
-	def __init__(self, volumetric, parent=None, show_preview_button=False):
+	def __init__(self, volumetric, parent=None, show_preview_button=False, update_views=True):
 		super().__init__('VOI', parent)
 		self.volumetric = volumetric
+		self.update_views = bool(update_views)
 		self.bounds_spins = []
 		layout = QGridLayout(self)
 		layout.addWidget(QLabel('From'), 0, 1)
@@ -60,7 +61,8 @@ class VolumetricVoiControls(QGroupBox):
 
 	def _bounds_edited(self):
 		self.volumetric.set_voi_bounds([(lo.value(), hi.value()) for lo, hi in self.bounds_spins])
-		AP.updateAllViews()
+		if self.update_views:
+			AP.updateAllViews()
 
 	def copy_voi(self):
 		"""Insert the crop beside its source so inherited transforms are preserved."""

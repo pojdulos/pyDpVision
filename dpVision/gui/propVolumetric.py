@@ -26,14 +26,41 @@ class PropVolumetric(PropWidget):
 		AP.loadUi('propVolumetric.ui', self)
 
 		self.obj_ref = weakref.ref(_obj)
+		self._pending_update_obj_ref = None
+		self._pending_update_workspace_token = None
+		self._expensive_update_timer = QTimer(self)
+		self._expensive_update_timer.setSingleShot(True)
+		self._expensive_update_timer.setInterval(300)
+		self._expensive_update_timer.timeout.connect(self._apply_debounced_update)
 		self._relax_ui_constraints()
-		self.voi_controls = VolumetricVoiControls(_obj, self, show_preview_button=True)
+		self.voi_controls = VolumetricVoiControls(
+			_obj, self, show_preview_button=True, update_views=False)
 		self.volTK.layout().insertWidget(1, self.voi_controls)
+		self.surfaceSplatCheckBox = QCheckBox("SPLAT-SURFACE (opaque boundary)", self)
+		self.surfaceSplatCheckBox.setChecked(_obj.m_renderSurfaceSplats)
+		self.surfaceSplatCheckBox.toggled.connect(self.on_surface_splats_toggled)
+		self.surfaceSplatSizeSpin = QDoubleSpinBox(self)
+		self.surfaceSplatSizeSpin.setRange(1.0, 64.0)
+		self.surfaceSplatSizeSpin.setValue(_obj.surface_splat_size)
+		self.surfaceSplatSizeSpin.setPrefix("surface point size ")
+		self.surfaceSplatSizeSpin.valueChanged.connect(self.on_surface_splat_size_changed)
+		self.surfaceSplatLightingCheckBox = QCheckBox("SPLAT-SURFACE lighting", self)
+		self.surfaceSplatLightingCheckBox.setChecked(_obj.surface_splat_lighting)
+		self.surfaceSplatLightingCheckBox.toggled.connect(self.on_surface_splat_lighting_toggled)
+		self.refreshSurfaceSplatButton = QPushButton("Refresh surface after direct data edits", self)
+		self.refreshSurfaceSplatButton.clicked.connect(self.on_refresh_surface_splats)
+		self.volTK.layout().insertWidget(4, self.surfaceSplatCheckBox)
+		self.volTK.layout().insertWidget(5, self.surfaceSplatSizeSpin)
+		self.volTK.layout().insertWidget(6, self.surfaceSplatLightingCheckBox)
+		self.volTK.layout().insertWidget(7, self.refreshSurfaceSplatButton)
 		_obj.voiChanged.connect(self._voi_changed)
 
 		self.f_check = [self.f0CheckBox, self.f1CheckBox, self.f2CheckBox, self.f3CheckBox, self.f4CheckBox, self.f5CheckBox, self.f6CheckBox]
 		self.spin_min = [self.f0SpinMin, self.f1SpinMin, self.f2SpinMin, self.f3SpinMin, self.f4SpinMin, self.f5SpinMin, self.f6SpinMin]
 		self.spin_max = [self.f0SpinMax, self.f1SpinMax, self.f2SpinMax, self.f3SpinMax, self.f4SpinMax, self.f5SpinMax, self.f6SpinMax]
+		for spin in ([self.spinWinMin, self.spinWinMax] + self.spin_min + self.spin_max
+				+ [spin for bounds in self.voi_controls.bounds_spins for spin in bounds]):
+			spin.editingFinished.connect(self.flush_debounced_update)
 
 	@staticmethod
 	def create(m, parent = 0):
@@ -45,6 +72,8 @@ class PropVolumetric(PropWidget):
 			self.renderSplatsCheckBox, self.splatTransparentCheckBox,
 			self.splatHQSortCheckBox,
 			self.splatAdditiveCheckBox, self.splatScaleSpin,
+			self.surfaceSplatCheckBox, self.surfaceSplatSizeSpin,
+			self.surfaceSplatLightingCheckBox,
 			self.f0CheckBox, self.f0SpinMin, self.f0SpinMax,
 			self.f1CheckBox, self.f1SpinMin, self.f1SpinMax,
 			self.f2CheckBox, self.f2SpinMin, self.f2SpinMax,
@@ -99,6 +128,9 @@ class PropVolumetric(PropWidget):
 		self.fastDrawCheckBox.setChecked(obj.m_fastDraw)
 		self.renderBoxesCheckBox.setChecked(obj.m_renderBoxes)
 		self.renderSplatsCheckBox.setChecked(obj.m_renderSplats)
+		self.surfaceSplatCheckBox.setChecked(obj.m_renderSurfaceSplats)
+		self.surfaceSplatSizeSpin.setValue(obj.surface_splat_size)
+		self.surfaceSplatLightingCheckBox.setChecked(obj.surface_splat_lighting)
 		self.splatTransparentCheckBox.setChecked(obj.m_splat_transparent)
 		self.splatTransparentCheckBox.setEnabled(obj.m_renderSplats)
 		self.splatHQSortCheckBox.setChecked(obj.m_splat_hq_sort)
@@ -111,6 +143,59 @@ class PropVolumetric(PropWidget):
 		self.splatColorButton.setEnabled(obj.m_renderSplats)
 
 		self.blockAll(False)
+
+	def _workspace_update_token(self):
+		"""Identify the current workspace and root collection for pending redraws."""
+		workspace = getattr(AP.mainWin, "workspace", None)
+		if workspace is None:
+			return None
+		return id(workspace), id(getattr(workspace, "m_data", None))
+
+	def _object_still_in_workspace(self, obj):
+		"""Avoid redrawing a replacement workspace for an object removed in place."""
+		workspace = getattr(AP.mainWin, "workspace", None)
+		if workspace is None:
+			return False
+		collect = getattr(workspace, "_get_all_objects_recursive", None)
+		if callable(collect):
+			return any(candidate is obj for candidate in collect())
+		return any(candidate is obj for candidate in getattr(workspace, "m_data", ()))
+
+	def _schedule_debounced_update(self):
+		"""Coalesce expensive property redraws without delaying model values."""
+		obj = self.obj_ref()
+		if obj is None:
+			return
+		self._pending_update_obj_ref = weakref.ref(obj)
+		self._pending_update_workspace_token = self._workspace_update_token()
+		self._expensive_update_timer.start()
+
+	def _apply_debounced_update(self):
+		obj_ref = self._pending_update_obj_ref
+		workspace_token = self._pending_update_workspace_token
+		self._pending_update_obj_ref = None
+		self._pending_update_workspace_token = None
+		if obj_ref is None:
+			return
+		obj = obj_ref()
+		if (obj is not None and self.obj_ref() is obj
+				and workspace_token == self._workspace_update_token()
+				and self._object_still_in_workspace(obj)):
+			AP.updateAllViews()
+
+	def flush_debounced_update(self):
+		"""Apply the final property state immediately when editing ends."""
+		if self._expensive_update_timer.isActive():
+			self._expensive_update_timer.stop()
+			self._apply_debounced_update()
+
+	def hideEvent(self, event):
+		self.flush_debounced_update()
+		super().hideEvent(event)
+
+	def closeEvent(self, event):
+		self.flush_debounced_update()
+		super().closeEvent(event)
 
 
 	@pyqtSlot()
@@ -132,7 +217,7 @@ class PropVolumetric(PropWidget):
 		self.spinWinMax.blockSignals(True)
 		self.spinWinMax.setMinimum(val)
 		self.spinWinMax.blockSignals(False)
-		AP.updateAllViews()
+		self._schedule_debounced_update()
 
 	@pyqtSlot(float)
 	def winMaxValueChanged(self, val):
@@ -149,7 +234,7 @@ class PropVolumetric(PropWidget):
 		self.spinWinMin.blockSignals(True)
 		self.spinWinMin.setMaximum(val)
 		self.spinWinMin.blockSignals(False)
-		AP.updateAllViews()
+		self._schedule_debounced_update()
 
 	@pyqtSlot(bool)
 	def on_render_boxes_checkbox(self, b):
@@ -163,6 +248,12 @@ class PropVolumetric(PropWidget):
 	def on_render_splats_checkbox(self, b):
 		obj = self.obj_ref()
 		obj.m_renderSplats = b
+		if b and obj.m_renderSurfaceSplats:
+			obj.m_renderSurfaceSplats = False
+			obj.release_surface_splat_gpu_resources()
+			self.surfaceSplatCheckBox.blockSignals(True)
+			self.surfaceSplatCheckBox.setChecked(False)
+			self.surfaceSplatCheckBox.blockSignals(False)
 		print(f"gaussian splats: {b}")
 		self.splatTransparentCheckBox.setEnabled(b)
 		self.splatHQSortCheckBox.setEnabled(b and not obj.m_splat_transparent)
@@ -219,43 +310,43 @@ class PropVolumetric(PropWidget):
 	def on_f0_checkbox(self, b):
 		obj = self.obj_ref()
 		obj.m_filters[0][0] = 1 if b else 0
-		AP.updateAllViews()
+		self._schedule_debounced_update()
 
 	@pyqtSlot(bool)
 	def on_f1_checkbox(self, b):
 		obj = self.obj_ref()
 		obj.m_filters[1][0] = 1 if b else 0
-		AP.updateAllViews()
+		self._schedule_debounced_update()
 
 	@pyqtSlot(bool)
 	def on_f2_checkbox(self, b):
 		obj = self.obj_ref()
 		obj.m_filters[2][0] = 1 if b else 0
-		AP.updateAllViews()
+		self._schedule_debounced_update()
 
 	@pyqtSlot(bool)
 	def on_f3_checkbox(self, b):
 		obj = self.obj_ref()
 		obj.m_filters[3][0] = 1 if b else 0
-		AP.updateAllViews()
+		self._schedule_debounced_update()
 
 	@pyqtSlot(bool)
 	def on_f4_checkbox(self, b):
 		obj = self.obj_ref()
 		obj.m_filters[4][0] = 1 if b else 0
-		AP.updateAllViews()
+		self._schedule_debounced_update()
 
 	@pyqtSlot(bool)
 	def on_f5_checkbox(self, b):
 		obj = self.obj_ref()
 		obj.m_filters[5][0] = 1 if b else 0
-		AP.updateAllViews()
+		self._schedule_debounced_update()
 
 	@pyqtSlot(bool)
 	def on_f6_checkbox(self, b):
 		obj = self.obj_ref()
 		obj.m_filters[6][0] = 1 if b else 0
-		AP.updateAllViews()
+		self._schedule_debounced_update()
 
 
 	def change_filter_min(self, idx, val):
@@ -272,7 +363,7 @@ class PropVolumetric(PropWidget):
 		self.spin_max[idx].blockSignals(True)
 		self.spin_max[idx].setMinimum(val)
 		self.spin_max[idx].blockSignals(False)
-		AP.updateAllViews()
+		self._schedule_debounced_update()
 
 
 	@pyqtSlot(float)
@@ -317,7 +408,7 @@ class PropVolumetric(PropWidget):
 		self.spin_min[idx].blockSignals(True)
 		self.spin_min[idx].setMaximum(val)
 		self.spin_min[idx].blockSignals(False)
-		AP.updateAllViews()
+		self._schedule_debounced_update()
 
 	@pyqtSlot(float)
 	def on_f0_max_changed(self, val):
@@ -362,4 +453,34 @@ class PropVolumetric(PropWidget):
 		pass
 
 	def _voi_changed(self):
+		self._schedule_debounced_update()
+
+	def on_surface_splats_toggled(self, enabled):
+		obj = self.obj_ref()
+		obj.m_renderSurfaceSplats = bool(enabled)
+		if not enabled:
+			obj.release_surface_splat_gpu_resources()
+		if enabled and obj.m_renderSplats:
+			obj.m_renderSplats = False
+			self.renderSplatsCheckBox.blockSignals(True)
+			self.renderSplatsCheckBox.setChecked(False)
+			self.renderSplatsCheckBox.blockSignals(False)
+		for widget in (self.splatTransparentCheckBox, self.splatHQSortCheckBox,
+			self.splatAdditiveCheckBox, self.splatScaleSpin, self.splatColorButton):
+			widget.setEnabled(obj.m_renderSplats)
+		AP.updateAllViews()
+
+	def on_surface_splat_size_changed(self, value):
+		obj = self.obj_ref()
+		obj.surface_splat_size = float(value)
+		AP.updateAllViews()
+
+	def on_surface_splat_lighting_toggled(self, enabled):
+		obj = self.obj_ref()
+		obj.surface_splat_lighting = bool(enabled)
+		AP.updateAllViews()
+
+	def on_refresh_surface_splats(self):
+		obj = self.obj_ref()
+		obj.refresh_surface_splats()
 		AP.updateAllViews()

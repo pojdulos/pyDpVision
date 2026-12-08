@@ -141,6 +141,12 @@ class MainWindow(QMainWindow):
 		self.actionOpenPerformanceLog = QAction("Open performance log", self)
 		self.actionOpenPerformanceLog.triggered.connect(self._open_performance_log)
 		self.menuWindows.addAction(self.actionOpenPerformanceLog)
+		self.actionExportPerformanceMetrics = QAction("Export performance metrics...", self)
+		self.actionExportPerformanceMetrics.triggered.connect(self._export_performance_metrics)
+		self.menuWindows.addAction(self.actionExportPerformanceMetrics)
+		self.actionClearPerformanceMetrics = QAction("Clear performance metrics", self)
+		self.actionClearPerformanceMetrics.triggered.connect(self._clear_performance_metrics)
+		self.menuWindows.addAction(self.actionClearPerformanceMetrics)
 		self._set_performance_debug_logging(self.actionPerformanceDebug.isChecked())
 		self._build_navigation_toolbar()
 		self.action_File_SaveAs.triggered.connect(self.fileSave)
@@ -224,6 +230,8 @@ class MainWindow(QMainWindow):
 
 	def _set_performance_debug_logging(self, enabled):
 		"""Enable correlated performance DEBUG records in the application log."""
+		from ..performance import set_metrics_enabled
+		set_metrics_enabled(enabled)
 		import logging
 		from logging.handlers import RotatingFileHandler
 		from PyQt5.QtCore import QStandardPaths
@@ -294,6 +302,56 @@ class MainWindow(QMainWindow):
 				QStandardPaths.AppDataLocation)) / "logs" / "performance.log")
 		log_path.parent.mkdir(parents=True, exist_ok=True)
 		QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_path)))
+
+	def _performance_export_metadata(self):
+		"""Capture lightweight view and active OpenGL identity metadata on request."""
+		from OpenGL.GL import GL_RENDERER, GL_VENDOR, GL_VERSION, glGetString
+		from PyQt5.QtGui import QOpenGLContext
+		from ..performance import metrics_enabled
+		views = []
+		gl_identity = None
+		for index, viewer in enumerate(self.allGLViewers()):
+			dpr = float(viewer.devicePixelRatioF())
+			row = {"index": index, "logical_size": [viewer.width(), viewer.height()],
+			       "device_pixel_ratio": dpr,
+			       "framebuffer_size_estimate": [round(viewer.width() * dpr),
+			                                    round(viewer.height() * dpr)]}
+			context = viewer.context()
+			row["context_valid"] = bool(context and context.isValid())
+			if row["context_valid"] and gl_identity is None:
+				try:
+					viewer.makeCurrent()
+					decode = lambda value: bytes(value).decode("utf-8", "replace") if value else None
+					gl_identity = {"vendor": decode(glGetString(GL_VENDOR)),
+						"renderer": decode(glGetString(GL_RENDERER)),
+						"version": decode(glGetString(GL_VERSION))}
+				finally:
+					viewer.doneCurrent()
+			views.append(row)
+		return {"metrics_enabled_at_export": metrics_enabled(),
+		        "views": views, "opengl": gl_identity or {"status": "unavailable"},
+		        "measurement_scope": "session counters and bounded recent samples; no presentation or GPU completion timing"}
+
+	def _export_performance_metrics(self):
+		"""Export the in-memory performance snapshot without clearing it."""
+		from ..performance import export_metrics
+		path, _selected_filter = QFileDialog.getSaveFileName(
+			self, "Export performance metrics", "performance-metrics.json",
+			"JSON files (*.json)")
+		if not path:
+			return
+		try:
+			export_metrics(path, metadata=self._performance_export_metadata())
+		except Exception as error:
+			QMessageBox.warning(self, "Performance metrics export failed", str(error))
+			return
+		self.statusBar.showMessage(f"Performance metrics exported: {path}", 10000)
+
+	def _clear_performance_metrics(self):
+		"""Explicitly begin a new in-memory performance metric session."""
+		from ..performance import reset_metrics
+		reset_metrics()
+		self.statusBar.showMessage("In-memory performance metrics cleared", 5000)
 
 	def closeEvent(self, event):
 		if getattr(self, "_close_decision_pending", False):
@@ -956,6 +1014,8 @@ class MainWindow(QMainWindow):
 				finish_workspace_load()
 				return
 			finish_workspace_load()
+			for old_root in self.workspace.m_data:
+				AP._release_object_render_resources(old_root)
 			self.workspace.m_data = roots
 			self.workspace.m_checked = []
 			self.workspace.m_currentObject = None
@@ -994,6 +1054,7 @@ class MainWindow(QMainWindow):
 		sel = self.dock["workspace"].getSelectedObjects()
 		if len(sel):
 			for obj in sel:
+				AP._release_object_render_resources(obj)
 				if obj.parent is None:
 					self.workspace.m_data.remove(obj)
 				else:

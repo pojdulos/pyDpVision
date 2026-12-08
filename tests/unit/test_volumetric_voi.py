@@ -105,6 +105,71 @@ def test_properties_and_preview_share_bounds_and_copy_parent(app, monkeypatch):
 	panel.close()
 
 
+def test_expensive_property_burst_coalesces_and_applies_final_values(app, monkeypatch):
+	from types import SimpleNamespace
+
+	volume = make_volume(shape=(3, 5, 8))
+	volume.m_min = 0
+	volume.m_max = 100
+	volume.m_minDisplWin = 0
+	volume.m_maxDisplWin = 100
+	panel = PropVolumetric(volume)
+	view_updates = []
+	views = [SimpleNamespace(invalidate_scene_bounds=lambda: None,
+		update=lambda: view_updates.append("first")),
+		SimpleNamespace(invalidate_scene_bounds=lambda: None,
+		update=lambda: view_updates.append("second"))]
+	monkeypatch.setattr(AP, "mainWin", SimpleNamespace(
+		workspace=SimpleNamespace(m_data=[volume]), allGLViewers=lambda: views))
+	monkeypatch.setattr(AP, "updateAllViews", lambda: [view.update() for view in views])
+
+	panel.winMinValueChanged(10)
+	panel.winMinValueChanged(20)
+	panel.change_filter_min(0, 25)
+	panel.voi_controls.bounds_spins[0][0].setValue(1)
+	assert volume.m_minDisplWin == 20
+	assert volume.m_filters[0][1] == 25
+	assert volume.get_voi_bounds()[0][0] == 1
+	assert view_updates == []
+	QTest.qWait(350)
+	assert view_updates == ["first", "second"]
+	panel.close()
+
+
+def test_pending_property_update_is_discarded_after_workspace_replacement(app, monkeypatch):
+	from types import SimpleNamespace
+
+	volume = make_volume(shape=(3, 5, 8))
+	panel = PropVolumetric(volume)
+	calls = []
+	workspace = SimpleNamespace(m_data=[volume])
+	monkeypatch.setattr(AP, "mainWin", SimpleNamespace(workspace=workspace))
+	monkeypatch.setattr(AP, "updateAllViews", lambda: calls.append("update"))
+	panel._schedule_debounced_update()
+	workspace.m_data = []
+	panel._expensive_update_timer.stop()
+	panel._apply_debounced_update()
+	assert calls == []
+	panel.close()
+
+
+def test_pending_property_update_is_discarded_if_object_is_removed_in_place(app, monkeypatch):
+	from types import SimpleNamespace
+
+	volume = make_volume(shape=(3, 5, 8))
+	panel = PropVolumetric(volume)
+	calls = []
+	workspace = SimpleNamespace(m_data=[volume])
+	monkeypatch.setattr(AP, "mainWin", SimpleNamespace(workspace=workspace))
+	monkeypatch.setattr(AP, "updateAllViews", lambda: calls.append("update"))
+	panel._schedule_debounced_update()
+	workspace.m_data.remove(volume)
+	panel._expensive_update_timer.stop()
+	panel._apply_debounced_update()
+	assert calls == []
+	panel.close()
+
+
 def test_preview_overlay_registration_cleanup_and_explicit_seed_mode(app):
 	volume = make_volume(shape=(3, 4, 5))
 	preview = DialogVolumetricPreview(volume)

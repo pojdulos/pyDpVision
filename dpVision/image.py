@@ -4,6 +4,7 @@ from OpenGL.GLUT import *
 import numpy as np
 
 from .object import Object
+from .performance import metrics_enabled, record_metric, record_upload
 
 
 class Image(Object, QImage):
@@ -117,6 +118,8 @@ class Image(Object, QImage):
 
         if self.texture_id is None:
             self.texture_id = glGenTextures(1)
+            if metrics_enabled():
+                record_metric("image.texture_allocations")
 
         glPushMatrix()
         glPushAttrib(GL_ALL_ATTRIB_BITS)
@@ -126,7 +129,14 @@ class Image(Object, QImage):
 
         glBindTexture(GL_TEXTURE_2D, self.texture_id)
 
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, self.width, self.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, self.image_data)
+        if metrics_enabled():
+            import time
+            started = time.perf_counter()
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, self.width, self.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, self.image_data)
+            record_upload("image_texture", self.image_data.nbytes,
+                          time.perf_counter() - started)
+        else:
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, self.width, self.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, self.image_data)
 
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)

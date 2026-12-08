@@ -1,5 +1,9 @@
 import itertools
 import copy
+import weakref
+import logging
+import os
+import time
 from PyQt5.QtCore import pyqtSignal
 from math import *
 from PyQt5.QtGui import *
@@ -16,6 +20,67 @@ from .object import Object
 from .shaders import load_and_compile_shader, compile_shader
 from .pointCloud import PointCloud
 from .mesh import Mesh
+from .performance import metrics_enabled, record_metric, record_upload
+
+_PERFORMANCE_LOGGER = logging.getLogger("dpVision.performance")
+_SURFACE_SPLAT_MAX_BYTES = 256 * 1024 * 1024
+_SURFACE_SPLAT_MAX_TOTAL_BYTES = 512 * 1024 * 1024
+_SURFACE_SPLAT_MAX_TEMP_BYTES = 128 * 1024 * 1024
+_SURFACE_SPLAT_CHUNK_VOXELS = 100_000
+_SURFACE_SPLAT_CACHES = weakref.WeakSet()
+_SURFACE_SPLAT_RECORD_DTYPE = np.dtype([("index", "<u4"), ("value", "<f4")])
+_SURFACE_RESOURCE_EPOCH = 0
+
+
+def _surface_resources_changed():
+	global _SURFACE_RESOURCE_EPOCH
+	_SURFACE_RESOURCE_EPOCH += 1
+
+
+def _surface_point_sprite_compatibility_context():
+	"""Return whether the current context exposes compatibility point-sprite state."""
+	context = QOpenGLContext.currentContext()
+	return bool(context is not None and
+		context.format().profile() == QSurfaceFormat.CompatibilityProfile)
+
+
+def _surface_point_sprite_state():
+	"""Capture point-sprite state only where the compatibility enum is valid."""
+	supported = _surface_point_sprite_compatibility_context()
+	return supported, bool(glIsEnabled(GL_POINT_SPRITE)) if supported else False
+
+
+def _restore_surface_point_sprite_state(supported, enabled):
+	"""Restore compatibility point-sprite state without touching core contexts."""
+	if supported:
+		(glEnable if enabled else glDisable)(GL_POINT_SPRITE)
+
+
+def _hq_splat_selection_mask(slice_2d, min_value, max_value, filters):
+	"""Select only values the HQ vertex shader can mark as valid.
+
+	The shader's grayscale fallback accepts every value in the display window
+	when filter 6 is disabled. Otherwise only the union of enabled filter ranges
+	can be rendered, so those shader-rejected points may be omitted safely.
+	"""
+	mask = (slice_2d >= min_value) & (slice_2d <= max_value)
+	if not filters or float(filters[6][0]) == 0.0:
+		return mask
+
+	accepted = np.zeros(slice_2d.shape, dtype=bool)
+	for enabled, lower, upper in filters:
+		if float(enabled) != 0.0:
+			accepted |= (slice_2d >= np.float32(lower)) & (slice_2d <= np.float32(upper))
+	return mask & accepted
+
+
+def _hq_context_id():
+	"""Return the current native GL context id for diagnostic correlation."""
+	try:
+		context = QOpenGLContext.currentContext()
+		return None if context is None else Volumetric._native_context_id(context)
+	except Exception:
+		return None
 
 class SliceMetadata():
 	def __init__(self):
@@ -44,6 +109,116 @@ class SliceMetadata():
 	
 	def __repr__(self):
 		return self.__str__()
+
+
+def _splat_eye_space_z(points_xyz, modelview):
+	"""Return the Z coordinates produced by the splat shader's uploaded matrix.
+
+	PyOpenGL returns GL matrices as a row-indexed NumPy array, while the
+	production ``glUniformMatrix4fv(..., GL_FALSE, matrix)`` upload is
+	interpreted column-major by GLSL. Multiplying row vectors by the returned
+	array reproduces the shader's eye-space transform.
+	"""
+	points_xyz = np.asarray(points_xyz, dtype=np.float32)
+	points_h = np.ones((len(points_xyz), 4), dtype=np.float32)
+	points_h[:, :3] = points_xyz
+	return (points_h @ np.asarray(modelview, dtype=np.float32))[:, 2]
+
+
+def _surface_transform_feedback_sample(modelview_values, projection_values, world_position):
+	"""Capture one GPU matrix transform for the opt-in renderer diagnostic."""
+	import ctypes
+	program = vertex = tf_buffer = tf_object = None
+	previous_program = int(glGetIntegerv(GL_CURRENT_PROGRAM))
+	previous_tf = int(glGetIntegerv(GL_TRANSFORM_FEEDBACK_BINDING))
+	previous_tf_buffer = int(glGetIntegerv(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING))
+	previous_array_buffer = int(glGetIntegerv(GL_ARRAY_BUFFER_BINDING))
+	was_discard = bool(glIsEnabled(GL_RASTERIZER_DISCARD))
+	try:
+		vertex = glCreateShader(GL_VERTEX_SHADER)
+		glShaderSource(vertex, """#version 330 core
+uniform mat4 modelviewMatrix;
+uniform mat4 projectionMatrix;
+uniform vec4 sampleWorld;
+out vec4 tfWorld;
+out vec4 tfEye;
+out vec4 tfClip;
+void main() {
+    tfWorld = sampleWorld;
+    tfEye = modelviewMatrix * sampleWorld;
+    tfClip = projectionMatrix * tfEye;
+    gl_Position = tfClip;
+}
+""")
+		glCompileShader(vertex)
+		if not glGetShaderiv(vertex, GL_COMPILE_STATUS):
+			raise RuntimeError(glGetShaderInfoLog(vertex).decode("utf-8", "replace"))
+		program = glCreateProgram()
+		glAttachShader(program, vertex)
+		varyings = (ctypes.c_char_p * 3)(b"tfWorld", b"tfEye", b"tfClip")
+		varying_names = ctypes.cast(varyings, ctypes.POINTER(ctypes.POINTER(ctypes.c_char)))
+		glTransformFeedbackVaryings(program, 3, varying_names, GL_INTERLEAVED_ATTRIBS)
+		glLinkProgram(program)
+		if not glGetProgramiv(program, GL_LINK_STATUS):
+			raise RuntimeError(glGetProgramInfoLog(program).decode("utf-8", "replace"))
+		glUseProgram(program)
+		glUniformMatrix4fv(glGetUniformLocation(program, "modelviewMatrix"), 1,
+			GL_FALSE, np.ascontiguousarray(modelview_values, dtype=np.float32).reshape(-1))
+		glUniformMatrix4fv(glGetUniformLocation(program, "projectionMatrix"), 1,
+			GL_FALSE, np.ascontiguousarray(projection_values, dtype=np.float32).reshape(-1))
+		glUniform4fv(glGetUniformLocation(program, "sampleWorld"), 1,
+			np.append(np.asarray(world_position, dtype=np.float32), np.float32(1.0)))
+		tf_buffer = int(glGenBuffers(1))
+		glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, tf_buffer)
+		glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, 3 * 4 * 4, None, GL_STREAM_READ)
+		tf_object = int(glGenTransformFeedbacks(1))
+		glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, tf_object)
+		glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, tf_buffer)
+		glEnable(GL_RASTERIZER_DISCARD)
+		glBeginTransformFeedback(GL_POINTS)
+		glDrawArrays(GL_POINTS, 0, 1)
+		glEndTransformFeedback()
+		glDisable(GL_RASTERIZER_DISCARD)
+		captured = np.frombuffer(glGetBufferSubData(
+			GL_TRANSFORM_FEEDBACK_BUFFER, 0, 3 * 4 * 4), dtype=np.float32).reshape(3, 4).copy()
+		return captured
+	finally:
+		if was_discard:
+			glEnable(GL_RASTERIZER_DISCARD)
+		else:
+			glDisable(GL_RASTERIZER_DISCARD)
+		glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, previous_tf)
+		if tf_object:
+			glDeleteTransformFeedbacks(1, [tf_object])
+		if tf_buffer:
+			glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, previous_tf_buffer)
+			glDeleteBuffers(1, [tf_buffer])
+		else:
+			glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, previous_tf_buffer)
+		glBindBuffer(GL_ARRAY_BUFFER, previous_array_buffer)
+		glUseProgram(previous_program)
+		if program:
+			glDeleteProgram(program)
+		if vertex:
+			glDeleteShader(vertex)
+
+
+def _splat_slice_sort_indices(slice_origins, voxel_size_xy, plane_shape_yx,
+							 factor, modelview):
+	"""Return slice indices sorted back-to-front using rendered sample centers."""
+	origins = np.asarray(slice_origins, dtype=np.float32)
+	if len(origins) == 0:
+		return []
+	voxel_size_xy = np.asarray(voxel_size_xy, dtype=np.float32)
+	center_offset = voxel_size_xy * float(factor) * np.asarray(
+		[0.5 * max(int(plane_shape_yx[1]) - 1, 0),
+		 0.5 * max(int(plane_shape_yx[0]) - 1, 0)], dtype=np.float32)
+	if center_offset.ndim == 1:
+		center_offset = np.broadcast_to(center_offset, (len(origins), 2))
+	centers = origins.copy()
+	centers[:, :2] += center_offset
+	eye_z = _splat_eye_space_z(centers, modelview)
+	return sorted(range(len(origins)), key=lambda index: (float(eye_z[index]), index))
 	
 class Volumetric(Object):
 	# DICOM header values below are regenerated from voxel data, slice geometry,
@@ -68,13 +243,20 @@ class Volumetric(Object):
 		"m_renderSplats", "m_splat_transparent", "m_splat_scale", "m_splat_tint",
 		"m_splat_additive", "m_splat_depth_prepass", "m_splat_depth_cutoff",
 		"m_splat_hq_sort", "m_wboit_alpha_scale", "m_wboit_alpha_gamma",
-		"m_wboit_alpha_cutoff", "m_wboit_front_weight",
+		"m_wboit_alpha_cutoff", "m_wboit_front_weight", "m_renderSurfaceSplats",
+		"surface_splat_size", "surface_splat_lighting",
 	})
 
 	_FINGERPRINT_EXCLUSIONS = frozenset({
 		# Object.m_data stores children; voxel content is m_volume.
 		"m_data", "v_vbo", "shader_program", "splat_hq_shader", "splat_shader",
-		"wboit_splat_shader", "splat_vbo", "splat_hq_vbo",
+		"wboit_splat_shader", "splat_vbo", "splat_hq_vbo", "surface_splat_vbo",
+		"surface_splat_shader", "surface_splat_records", "surface_splat_signature",
+		"surface_splat_slice_ranges", "_surface_generation", "_surface_uploaded_generation",
+		"_surface_vaos", "_surface_gpu_bytes", "surface_splat_failure",
+		"surface_splat_failures", "_surface_diag_completed_contexts",
+		"_shader_program_invalidation_pending",
+		"_gl_share_group", "_gl_context_ids",
 		"m_dicom_files",
 		"_dicom_metadata_modified", "_dicom_geometry_modified",
 		"_dicom_pixel_data_modified",
@@ -144,7 +326,8 @@ class Volumetric(Object):
 		result.adjustMinMax()
 		for name in ('m_minDisplWin', 'm_maxDisplWin', 'm_filters', 'm_fcolors',
 			'm_fastDraw', 'm_renderBoxes', 'm_renderSplats', 'm_splat_transparent',
-			'm_splat_scale', 'm_splat_tint', 'm_splat_additive', 'm_splat_hq_sort'):
+			'm_splat_scale', 'm_splat_tint', 'm_splat_additive', 'm_splat_hq_sort',
+			'm_renderSurfaceSplats', 'surface_splat_size', 'surface_splat_lighting'):
 			setattr(result, name, copy.deepcopy(getattr(self, name)))
 		return result
 
@@ -163,11 +346,13 @@ class Volumetric(Object):
 		self.i = 0
 		self.v_vbo = None
 		self.shader_program = None
+		self._shader_program_invalidation_pending = False
 		self.m_minDisplWin = 0.0
 		self.m_maxDisplWin = 1.0
 		self.m_fastDraw = True
 		self.m_renderBoxes = False
 		self.m_renderSplats  = False
+		self.m_renderSurfaceSplats = False
 		self.m_splat_transparent = True
 		self.m_splat_scale   = 1.0
 		self.m_splat_tint    = [1.0, 1.0, 1.0]
@@ -183,7 +368,23 @@ class Volumetric(Object):
 		self.splat_hq_shader = None
 		self.splat_vbo       = None
 		self.splat_hq_vbo    = None
+		self.surface_splat_vbo = None
+		self.surface_splat_shader = None
+		self.surface_splat_records = None
+		self.surface_splat_signature = None
+		self.surface_splat_slice_ranges = None
+		self._surface_generation = 0
+		self._surface_uploaded_generation = -1
+		self._surface_vaos = {}
+		self.surface_splat_failure = None
+		self.surface_splat_failures = {}
+		self._surface_diag_completed_contexts = set()
+		self.surface_splat_size = 3.0
+		self.surface_splat_lighting = False
+		self._surface_gpu_bytes = 0
 		self.wboit_splat_shader = None
+		self._gl_share_group = None
+		self._gl_context_ids = set()
 		self.metadata : list[SliceMetadata] = []
 		self.m_minSlice = 0
 		self.m_maxSlice = 0
@@ -265,6 +466,119 @@ class Volumetric(Object):
 		"""Mark voxel values as changed relative to the source DICOM series."""
 		self._dicom_pixel_data_modified = True
 		self.modified = True
+		self.invalidate_surface_splats()
+
+	def invalidate_surface_splats(self):
+		"""Clear the experimental prepared surface after supported source edits."""
+		self._surface_generation += 1
+		self.surface_splat_records = None
+		self.surface_splat_signature = None
+		self.surface_splat_slice_ranges = None
+		self.surface_splat_failure = None
+		self.surface_splat_failures.clear()
+		self._surface_diag_completed_contexts.clear()
+		if not self._surface_gpu_bytes:
+			_SURFACE_SPLAT_CACHES.discard(self)
+
+	def refresh_surface_splats(self):
+		"""Explicitly invalidate prepared records after direct source-array edits."""
+		self.invalidate_surface_splats()
+
+	def _cache_surface_failure(self, key, reason):
+		"""Cache a bounded refusal for the current preparation or GL context."""
+		self.surface_splat_failures[key] = (_SURFACE_RESOURCE_EPOCH, str(reason))
+		while len(self.surface_splat_failures) > 16:
+			self.surface_splat_failures.pop(next(iter(self.surface_splat_failures)))
+
+	def _prepare_surface_splats(self):
+		"""Prepare per-slice linear indices and intensities under retained-byte limits."""
+		started = time.perf_counter()
+		from .volumetric_surface import Qualification, boundary_indices_by_slice
+		key = (id(self.m_volume), self.get_voi_bounds(),
+			float(np.float32(self.m_minDisplWin)), float(np.float32(self.m_maxDisplWin)),
+			tuple(tuple(float(v) for v in row) for row in self.m_filters))
+		if self.surface_splat_records is not None and key == self.surface_splat_signature:
+			return self.surface_splat_records
+		self.invalidate_surface_splats()
+		# Keep slicing as views: np.asarray(list-backed volumes) would copy the source.
+		layers = [np.asarray(self.m_volume[z])[self.m_minRow:self.m_maxRow+1,
+			self.m_minColumn:self.m_maxColumn+1] for z in range(self.m_minSlice, self.m_maxSlice + 1)]
+		qualification = Qualification(
+			(float(np.float32(self.m_minDisplWin)), float(np.float32(self.m_maxDisplWin))),
+			tuple(tuple(float(v) for v in row) for row in self.m_filters))
+		temporary_estimate = 32 * layers[0].size + 256 * _SURFACE_SPLAT_CHUNK_VOXELS
+		if temporary_estimate > _SURFACE_SPLAT_MAX_TEMP_BYTES:
+			raise MemoryError(f"SPLAT-SURFACE temporary estimate {temporary_estimate} bytes exceeds "
+				f"{_SURFACE_SPLAT_MAX_TEMP_BYTES} bytes")
+		extraction_started = time.perf_counter()
+		slice_counts = np.zeros(len(layers), dtype=np.int64)
+		for local_z, indices in boundary_indices_by_slice(
+				layers, qualification, _SURFACE_SPLAT_CHUNK_VOXELS):
+			slice_counts[local_z] += len(indices)
+		count = int(slice_counts.sum())
+		count_pass_seconds = time.perf_counter() - extraction_started
+		output_bytes = count * _SURFACE_SPLAT_RECORD_DTYPE.itemsize
+		retained = sum(obj.surface_splat_records.nbytes for obj in list(_SURFACE_SPLAT_CACHES)
+			if obj is not self and obj.surface_splat_records is not None)
+		gpu_retained = sum(obj._surface_gpu_bytes for obj in list(_SURFACE_SPLAT_CACHES)
+			if obj is not self)
+		if (output_bytes > _SURFACE_SPLAT_MAX_BYTES
+				or retained + output_bytes > _SURFACE_SPLAT_MAX_TOTAL_BYTES
+				or gpu_retained + output_bytes > _SURFACE_SPLAT_MAX_TOTAL_BYTES):
+			raise MemoryError(f"SPLAT-SURFACE requires {output_bytes} bytes; limits are "
+				f"{_SURFACE_SPLAT_MAX_BYTES} per volume and {_SURFACE_SPLAT_MAX_TOTAL_BYTES} retained")
+		if int(self.shape[1]) * int(self.shape[2]) > np.iinfo(np.int32).max:
+			raise MemoryError("SPLAT-SURFACE per-slice linear indices exceed shader int capacity")
+		allocation_started = time.perf_counter()
+		records = np.empty(count, dtype=_SURFACE_SPLAT_RECORD_DTYPE)
+		plane = layers[0].shape[0] * layers[0].shape[1]
+		slice_starts = np.zeros(len(layers), dtype=np.int64)
+		if len(layers) > 1:
+			slice_starts[1:] = np.cumsum(slice_counts[:-1])
+		slice_cursors = slice_starts.copy()
+		allocation_seconds = time.perf_counter() - allocation_started
+		encoding_started = time.perf_counter()
+		boundary_iter = iter(boundary_indices_by_slice(
+			layers, qualification, _SURFACE_SPLAT_CHUNK_VOXELS))
+		second_pass_extraction_seconds = 0.0
+		while True:
+			next_started = time.perf_counter()
+			try:
+				local_z, local_indices = next(boundary_iter)
+			except StopIteration:
+				break
+			second_pass_extraction_seconds += time.perf_counter() - next_started
+			n = len(local_indices)
+			start = int(slice_cursors[local_z])
+			end = start + n
+			row = local_indices // layers[0].shape[1] + self.m_minRow
+			column = local_indices % layers[0].shape[1] + self.m_minColumn
+			records["index"][start:end] = row * int(self.shape[2]) + column
+			records["value"][start:end] = layers[local_z][
+				row - self.m_minRow, column - self.m_minColumn].astype(np.float32, copy=False)
+			slice_cursors[local_z] = end
+		self.surface_splat_records = records
+		self.surface_splat_slice_ranges = tuple(
+			(self.m_minSlice + local_z, int(start), int(slice_counts[local_z]))
+			for local_z, start in enumerate(slice_starts) if slice_counts[local_z])
+		self.surface_splat_signature = key
+		_SURFACE_SPLAT_CACHES.add(self)
+		if _PERFORMANCE_LOGGER.isEnabledFor(logging.INFO):
+			encoding_pass_seconds = time.perf_counter() - encoding_started
+			extraction_seconds = count_pass_seconds + second_pass_extraction_seconds
+			_PERFORMANCE_LOGGER.info("VOLUMETRIC_SURFACE %s", {
+				"event": "PREPARED", "object_id": id(self), "boundary_count": count,
+				"output_bytes": int(records.nbytes), "extraction_seconds": extraction_seconds,
+				"count_pass_seconds": count_pass_seconds,
+				"second_pass_boundary_seconds": second_pass_extraction_seconds,
+				"allocation_seconds": allocation_seconds,
+				"encoding_seconds": max(0.0, encoding_pass_seconds - second_pass_extraction_seconds),
+				"total_seconds": time.perf_counter() - started,
+				"temporary_cpu_estimate_bytes": int(temporary_estimate),
+				"retained_cpu_bytes": int(sum(obj.surface_splat_records.nbytes
+					for obj in list(_SURFACE_SPLAT_CACHES) if obj.surface_splat_records is not None)),
+				"retained_gpu_bytes": int(sum(obj._surface_gpu_bytes for obj in list(_SURFACE_SPLAT_CACHES)))})
+		return records
 
 	def has_dicom_metadata_modifications(self):
 		"""Return True when only metadata fields were edited."""
@@ -323,7 +637,8 @@ class Volumetric(Object):
 
 	@property
 	def is_transparent(self):
-		return self.m_renderSplats and self.m_splat_transparent
+		return (not self.m_renderSurfaceSplats and self.m_renderSplats
+			and self.m_splat_transparent)
 
 	def test_gauss(self):
 		from scipy.ndimage import gaussian_filter
@@ -1403,17 +1718,324 @@ class Volumetric(Object):
 		AP.updateAllViews()
 		#print(f"dx={dx}, dy={dy}")
 
+	def _copy_attribute(self, name, value, memo):
+		"""Drop Qt share-group wrappers while copying logical volume data."""
+		if name == "_gl_share_group":
+			return None
+		if name == "_gl_context_ids":
+			return set()
+		return super()._copy_attribute(name, value, memo)
+
+	def _after_deep_copy(self, clone):
+		"""Ensure copied volumes never inherit a live Qt GL share group."""
+		super()._after_deep_copy(clone)
+		clone._gl_share_group = None
+		clone._gl_context_ids = set()
+		clone.surface_splat_records = None
+		clone.surface_splat_signature = None
+		clone.surface_splat_slice_ranges = None
+		clone.surface_splat_vbo = None
+		clone.surface_splat_shader = None
+		clone._surface_generation = 0
+		clone._surface_uploaded_generation = -1
+		clone._surface_vaos = {}
+		clone.surface_splat_failure = None
+		clone.surface_splat_failures = {}
+		clone._surface_diag_completed_contexts = set()
+		clone._shader_program_invalidation_pending = False
+		clone._surface_gpu_bytes = 0
+
 	def remove_shader_program(self):
-		glDeleteProgram(self.shader_program)
+		"""Delete the legacy program only when its owning share group is current."""
+		program = self.shader_program
+		if not program:
+			self.shader_program = None
+			self._shader_program_invalidation_pending = False
+			return False
+		if not self._delete_programs_in_share_group([program]):
+			self._shader_program_invalidation_pending = True
+			return False
 		self.shader_program = None
+		self._shader_program_invalidation_pending = False
+		return True
+
+	def _delete_programs_in_share_group(self, programs):
+		"""Delete nonzero programs in one verified live share group."""
+		from .globals import AP
+		programs = list(dict.fromkeys(int(program) for program in programs if program))
+		if not programs:
+			return True
+		viewers = getattr(AP.mainWin, "allGLViewers", lambda: [])() if AP.mainWin else []
+		current = QOpenGLContext.currentContext()
+		candidates = [None] if current is not None else []
+		candidates.extend(viewers)
+		seen = set()
+		for viewer in candidates:
+			made_current = False
+			try:
+				if viewer is not None:
+					viewer.makeCurrent()
+					made_current = True
+				context = QOpenGLContext.currentContext()
+				if context is None or not context.isValid():
+					continue
+				context_id = self._native_context_id(context)
+				if context_id in seen:
+					continue
+				seen.add(context_id)
+				if self._gl_share_group is not None and context.shareGroup() != self._gl_share_group:
+					continue
+				for program in programs:
+					glDeleteProgram(program)
+				return True
+			except (RuntimeError, AttributeError):
+				continue
+			finally:
+				if made_current:
+					viewer.doneCurrent()
+		return False
+
+	@staticmethod
+	def _native_context_id(context):
+		"""Return a stable native Qt context ID despite wrapper recreation."""
+		from PyQt5 import sip
+		try:
+			return int(sip.unwrapinstance(context))
+		except TypeError:
+			# Lightweight lifecycle tests use stand-in contexts without a SIP wrapper.
+			return id(context)
+
+	def _track_current_gl_context(self):
+		"""Track cleanup once for every live context sharing this volume's GL names."""
+		from PyQt5.QtGui import QOpenGLContext
+		context = QOpenGLContext.currentContext()
+		if context is None or not context.isValid():
+			return False
+		share_group = context.shareGroup()
+		if share_group is None:
+			return False
+		if self._gl_share_group is not None and share_group != self._gl_share_group:
+			raise RuntimeError(
+				"Volumetric GPU resources cannot be used from a non-sharing OpenGL context")
+		self._gl_share_group = share_group
+		contexts = [context]
+		try:
+			contexts.extend(share_group.shares())
+		except (RuntimeError, AttributeError):
+			pass
+		from PyQt5 import sip
+		for shared_context in contexts:
+			try:
+				if sip.isdeleted(shared_context) or not shared_context.isValid():
+					continue
+				context_id = self._native_context_id(shared_context)
+				if context_id in self._gl_context_ids:
+					continue
+				volume_ref = weakref.ref(self)
+
+				def forget_context_resources(native_id=context_id, volume_ref=volume_ref):
+					volume = volume_ref()
+					if volume is not None:
+						volume._forget_context_resources(native_id)
+
+				shared_context.aboutToBeDestroyed.connect(forget_context_resources)
+				self._gl_context_ids.add(context_id)
+			except (RuntimeError, AttributeError):
+				continue
+		return True
+
+	def _forget_context_resources(self, context_id):
+		"""Forget context tracking and clear names after its group is destroyed."""
+		context_id = int(context_id)
+		if context_id not in self._gl_context_ids:
+			return
+		self._surface_vaos.pop(context_id, None)
+		self.surface_splat_failures = {
+			key: value for key, value in self.surface_splat_failures.items()
+			if key[1] is None or key[1] != context_id}
+		if self._gl_share_group is None:
+			self._gl_context_ids.discard(context_id)
+			return
+		try:
+			from PyQt5 import sip
+			remaining = []
+			for context in self._gl_share_group.shares():
+				try:
+					if sip.isdeleted(context) or not context.isValid():
+						continue
+					if self._native_context_id(context) != context_id:
+						remaining.append(context)
+				except (RuntimeError, AttributeError):
+					continue
+		except (RuntimeError, AttributeError):
+			remaining = []
+		self._gl_context_ids.discard(context_id)
+		if remaining:
+			return
+		# OpenGL frees the group's objects when its last context is destroyed.
+		self._clear_gl_resource_handles(clear_context_tracking=True)
+
+	def _clear_gl_resource_handles(self, clear_context_tracking=False):
+		"""Clear cached GL names, optionally forgetting signal connections too."""
+		self.v_vbo = None
+		self.splat_vbo = None
+		self.splat_hq_vbo = None
+		self.surface_splat_vbo = None
+		self._surface_uploaded_generation = -1
+		self._surface_gpu_bytes = 0
+		self.shader_program = None
+		self._shader_program_invalidation_pending = False
+		self.splat_shader = None
+		self.splat_hq_shader = None
+		self.wboit_splat_shader = None
+		self.surface_splat_shader = None
+		if clear_context_tracking:
+			self._surface_vaos.clear()
+			self._gl_share_group = None
+			self._gl_context_ids.clear()
+
+	def release_gl_resources(self):
+		"""Delete volume buffers and programs from their owning share group.
+
+		The caller must make a live context from that group current. This follows
+		the scene removal lifecycle and is safe when several viewers share objects.
+		"""
+		from PyQt5.QtGui import QOpenGLContext
+		context = QOpenGLContext.currentContext()
+		if context is None or not context.isValid():
+			return False
+		context_id = self._native_context_id(context)
+		vao = self._surface_vaos.pop(context_id, None)
+		if vao:
+			glDeleteVertexArrays(1, [vao])
+		current_group = context.shareGroup()
+		if (self._gl_share_group is None or current_group is None
+				or current_group != self._gl_share_group):
+			if vao:
+				_surface_resources_changed()
+			return bool(vao)
+		surface_resources = bool(self.surface_splat_vbo or self.surface_splat_shader or vao)
+		buffers = [handle for handle in
+			(self.v_vbo, self.splat_vbo, self.splat_hq_vbo, self.surface_splat_vbo) if handle]
+		if buffers:
+			glDeleteBuffers(len(buffers), buffers)
+		programs = []
+		for handle in (self.shader_program, self.splat_shader,
+					   self.splat_hq_shader, self.wboit_splat_shader, self.surface_splat_shader):
+			if handle and handle not in programs:
+				programs.append(handle)
+		for program in programs:
+			glDeleteProgram(program)
+		# Keep per-context signal registrations across resource recreation. Qt
+		# connections belong to the context and otherwise would accumulate.
+		self._clear_gl_resource_handles()
+		if surface_resources:
+			_surface_resources_changed()
+		return True
+
+	def _surface_vao_for_current_context(self):
+		"""Return a context-local VAO for the shared surface VBO and shader inputs."""
+		context = QOpenGLContext.currentContext()
+		if context is None or not context.isValid():
+			raise RuntimeError("SPLAT-SURFACE requires a current OpenGL context")
+		context_id = self._native_context_id(context)
+		vao = self._surface_vaos.get(context_id)
+		if vao is None:
+			vao = int(glGenVertexArrays(1))
+			if not vao:
+				raise RuntimeError("SPLAT-SURFACE VAO allocation failed")
+			self._surface_vaos[context_id] = vao
+		glBindVertexArray(vao)
+		return vao
+
+	def _surface_splat_key(self):
+		return (id(self.m_volume), self.get_voi_bounds(),
+			float(np.float32(self.m_minDisplWin)), float(np.float32(self.m_maxDisplWin)),
+			tuple(tuple(float(v) for v in row) for row in self.m_filters))
+
+	def release_surface_splat_gpu_resources(self):
+		"""Release surface VAOs in viewers and its shared buffer/program resources."""
+		from .globals import AP
+		viewers = getattr(AP.mainWin, "allGLViewers", lambda: [])() if AP.mainWin else []
+		if not viewers:
+			context = QOpenGLContext.currentContext()
+			if context is None or not context.isValid():
+				return False
+			context_id = self._native_context_id(context)
+			vao = self._surface_vaos.pop(context_id, None)
+			if vao:
+				glDeleteVertexArrays(1, [vao])
+			if not self._surface_vaos and self._gl_share_group == context.shareGroup():
+				if self.surface_splat_vbo:
+					glDeleteBuffers(1, [self.surface_splat_vbo])
+				if self.surface_splat_shader:
+					glDeleteProgram(self.surface_splat_shader)
+				self.surface_splat_vbo = None
+				self.surface_splat_shader = None
+				self._surface_uploaded_generation = -1
+				self._surface_gpu_bytes = 0
+				_surface_resources_changed()
+				_SURFACE_SPLAT_CACHES.discard(self)
+			return bool(vao or self._gl_share_group == context.shareGroup())
+		released_shared = False
+		for viewer in viewers:
+			try:
+				viewer.makeCurrent()
+			except RuntimeError:
+				continue
+			try:
+				context = QOpenGLContext.currentContext()
+				if context is None:
+					continue
+				context_id = self._native_context_id(context)
+				vao = self._surface_vaos.get(context_id)
+				if vao:
+					glDeleteVertexArrays(1, [vao])
+					self._surface_vaos.pop(context_id, None)
+			finally:
+				viewer.doneCurrent()
+		if not self._surface_vaos:
+			for viewer in viewers:
+				try:
+					viewer.makeCurrent()
+					context = QOpenGLContext.currentContext()
+					if context is None or self._gl_share_group != context.shareGroup():
+						continue
+					if self.surface_splat_vbo:
+						glDeleteBuffers(1, [self.surface_splat_vbo])
+					if self.surface_splat_shader:
+						glDeleteProgram(self.surface_splat_shader)
+					self.surface_splat_vbo = None
+					self.surface_splat_shader = None
+					self._surface_uploaded_generation = -1
+					self._surface_gpu_bytes = 0
+					released_shared = True
+					_surface_resources_changed()
+					break
+				finally:
+					viewer.doneCurrent()
+		if not self._surface_gpu_bytes:
+			_SURFACE_SPLAT_CACHES.discard(self)
+		return released_shared or not self._surface_vaos
 
 	def remove_splat_shader(self):
-		if self.splat_shader is not None:
-			glDeleteProgram(self.splat_shader)
-			self.splat_shader = None
-		if self.splat_hq_shader is not None:
-			glDeleteProgram(self.splat_hq_shader)
-			self.splat_hq_shader = None
+		"""Release splat programs only in the volume's owning share group."""
+		programs = [self.splat_shader, self.splat_hq_shader]
+		if not self._delete_programs_in_share_group(programs):
+			return False
+		self.splat_shader = None
+		self.splat_hq_shader = None
+		return True
+
+	def _apply_pending_shader_invalidation(self):
+		"""Finish deferred deletion from renderSelf's owning current context."""
+		if not self._shader_program_invalidation_pending:
+			return False
+		if self.shader_program:
+			glDeleteProgram(int(self.shader_program))
+		self.shader_program = None
+		self._shader_program_invalidation_pending = False
+		return True
 
 	def _compile_splat_shader(self):
 		from .shaders import create_program
@@ -1438,6 +2060,553 @@ class Volumetric(Object):
 		except Exception as e:
 			print(f'[Volumetric] BLAD kompilacji splat_hq_shader: {e}', flush=True)
 			self.splat_hq_shader = None
+
+	def _render_surface_splats(self):
+		"""Draw prepared opaque surface points; camera state never affects preparation."""
+		import ctypes
+		context = QOpenGLContext.currentContext()
+		context_id = self._native_context_id(context) if context is not None else None
+		surface_key = self._surface_splat_key()
+		key = (surface_key, context_id)
+		failure = self.surface_splat_failures.get(key)
+		shared_failure = self.surface_splat_failures.get((surface_key, None))
+		if ((failure is not None and failure[0] == _SURFACE_RESOURCE_EPOCH)
+				or (shared_failure is not None and shared_failure[0] == _SURFACE_RESOURCE_EPOCH)):
+			return False
+		try:
+			points = self._prepare_surface_splats()
+		except Exception as exc:
+			self._cache_surface_failure((surface_key, None), exc)
+			self.surface_splat_failure = ((surface_key, None), _SURFACE_RESOURCE_EPOCH, str(exc))
+			self._report_surface_splat_failure(str(exc))
+			return False
+		if not len(points):
+			if self.surface_splat_vbo is not None and self._surface_gpu_bytes:
+				glBindBuffer(GL_ARRAY_BUFFER, self.surface_splat_vbo)
+				glBufferData(GL_ARRAY_BUFFER, 0, None, GL_STATIC_DRAW)
+				glBindBuffer(GL_ARRAY_BUFFER, 0)
+				self._surface_gpu_bytes = 0
+				self._surface_uploaded_generation = self._surface_generation
+				_surface_resources_changed()
+				if not self.surface_splat_records.nbytes:
+					_SURFACE_SPLAT_CACHES.discard(self)
+			return True
+		state = None
+		try:
+			if self.surface_splat_shader is None:
+				from .shaders import create_program
+				self.surface_splat_shader = create_program(
+					vertex_shader_name='volumetricSurfaceSplat.vert',
+					fragment_shader_name='volumetricSurfaceSplat.frag')
+			if not self.surface_splat_shader:
+				raise RuntimeError("SPLAT-SURFACE shader creation returned no program")
+			if self.surface_splat_vbo is None:
+				self.surface_splat_vbo = int(glGenBuffers(1))
+			if not self.surface_splat_vbo:
+				raise RuntimeError("SPLAT-SURFACE VBO allocation failed")
+			point_sprite_compatibility, point_sprite_enabled = _surface_point_sprite_state()
+			state = {
+				"depth_test": bool(glIsEnabled(GL_DEPTH_TEST)),
+				"blend": bool(glIsEnabled(GL_BLEND)),
+				"scissor": bool(glIsEnabled(GL_SCISSOR_TEST)),
+				"stencil": bool(glIsEnabled(GL_STENCIL_TEST)),
+			"rasterizer_discard": bool(glIsEnabled(GL_RASTERIZER_DISCARD)),
+			"alpha_test": bool(glIsEnabled(GL_ALPHA_TEST)),
+			"clip_distances": [bool(glIsEnabled(GL_CLIP_DISTANCE0 + index)) for index in range(8)],
+			"sample_coverage": bool(glIsEnabled(GL_SAMPLE_COVERAGE)),
+			"sample_alpha_to_coverage": bool(glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE)),
+			"sample_alpha_to_one": bool(glIsEnabled(GL_SAMPLE_ALPHA_TO_ONE)),
+			"sample_mask": bool(glIsEnabled(GL_SAMPLE_MASK)),
+			"multisample": bool(glIsEnabled(GL_MULTISAMPLE)),
+			"point_sprite_compatibility": point_sprite_compatibility,
+			"point_sprite": point_sprite_enabled,
+			"framebuffer_srgb": bool(glIsEnabled(GL_FRAMEBUFFER_SRGB)),
+			"dither": bool(glIsEnabled(GL_DITHER)),
+				"scissor_box": [int(v) for v in glGetIntegerv(GL_SCISSOR_BOX)],
+				"draw_fbo": int(glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING)),
+				"read_fbo": int(glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING)),
+				"draw_buffer": int(glGetIntegerv(GL_DRAW_BUFFER)),
+				"read_buffer": int(glGetIntegerv(GL_READ_BUFFER)),
+				"samples": int(glGetIntegerv(GL_SAMPLES)),
+				"sample_buffers": int(glGetIntegerv(GL_SAMPLE_BUFFERS)),
+				"color_mask": [bool(v) for v in glGetBooleanv(GL_COLOR_WRITEMASK)],
+				"blend_func": [int(glGetIntegerv(name)) for name in (
+					GL_BLEND_SRC_RGB, GL_BLEND_DST_RGB, GL_BLEND_SRC_ALPHA, GL_BLEND_DST_ALPHA)],
+				"blend_equation": [int(glGetIntegerv(name)) for name in (
+					GL_BLEND_EQUATION_RGB, GL_BLEND_EQUATION_ALPHA)],
+				"program_point_size": bool(glIsEnabled(GL_PROGRAM_POINT_SIZE)),
+				"depth_mask": bool(glGetBooleanv(GL_DEPTH_WRITEMASK)),
+				"depth_func": int(glGetIntegerv(GL_DEPTH_FUNC)),
+				"vao": int(glGetIntegerv(GL_VERTEX_ARRAY_BINDING)),
+				"array_buffer": int(glGetIntegerv(GL_ARRAY_BUFFER_BINDING)),
+				"program": int(glGetIntegerv(GL_CURRENT_PROGRAM)),
+			}
+			diagnostic_enabled = os.environ.get("DPVISION_SURFACE_DIAGNOSTICS") == "1"
+			if diagnostic_enabled:
+				_PERFORMANCE_LOGGER.warning("SURFACE_DIAGNOSTIC %s", {
+					"stage": "surface_state_before_setup", **state})
+			self._surface_vao_for_current_context()
+			glUseProgram(self.surface_splat_shader)
+			modelview = np.asarray(glGetFloatv(GL_MODELVIEW_MATRIX), dtype=np.float32)
+			projection = np.asarray(glGetFloatv(GL_PROJECTION_MATRIX), dtype=np.float32)
+			glUniformMatrix4fv(glGetUniformLocation(self.surface_splat_shader, 'modelviewMatrix'), 1, GL_FALSE, modelview)
+			glUniformMatrix4fv(glGetUniformLocation(self.surface_splat_shader, 'projectionMatrix'), 1, GL_FALSE, projection)
+			glUniform1f(glGetUniformLocation(self.surface_splat_shader, 'minColor'), float(np.float32(self.m_minDisplWin)))
+			glUniform1f(glGetUniformLocation(self.surface_splat_shader, 'maxColor'), float(np.float32(self.m_maxDisplWin)))
+			glUniform1f(glGetUniformLocation(self.surface_splat_shader, 'pointSize'), float(self.surface_splat_size))
+			glUniform1i(glGetUniformLocation(self.surface_splat_shader, 'lightingEnabled'),
+				1 if self.surface_splat_lighting else 0)
+			glUniform1i(glGetUniformLocation(self.surface_splat_shader, 'sizeX'), int(self.shape[2]))
+			glUniform3fv(glGetUniformLocation(self.surface_splat_shader, 'f'), 7, np.asarray(self.m_filters, dtype=np.float32))
+			glUniform3fv(glGetUniformLocation(self.surface_splat_shader, 'fcolors'), 7, np.asarray(self.m_fcolors, dtype=np.float32))
+			glBindBuffer(GL_ARRAY_BUFFER, self.surface_splat_vbo)
+			if self._surface_uploaded_generation != self._surface_generation:
+				upload_started = time.perf_counter()
+				glBufferData(GL_ARRAY_BUFFER, points.nbytes, points, GL_STATIC_DRAW)
+				error = glGetError()
+				if error != GL_NO_ERROR:
+					raise RuntimeError(f"OpenGL buffer upload error 0x{int(error):04x}")
+				self._surface_uploaded_generation = self._surface_generation
+				self._surface_gpu_bytes = int(points.nbytes)
+				_SURFACE_SPLAT_CACHES.add(self)
+				if _PERFORMANCE_LOGGER.isEnabledFor(logging.INFO):
+					_PERFORMANCE_LOGGER.info("VOLUMETRIC_SURFACE %s", {
+						"event": "UPLOADED", "object_id": id(self), "point_count": len(points),
+						"upload_bytes": int(points.nbytes), "upload_seconds": time.perf_counter() - upload_started,
+						"retained_gpu_bytes": int(sum(obj._surface_gpu_bytes for obj in list(_SURFACE_SPLAT_CACHES)))})
+		except Exception as exc:
+			reason = f"surface upload or setup failed: {exc}"
+			self._cache_surface_failure(key, reason)
+			self.surface_splat_failure = (key, _SURFACE_RESOURCE_EPOCH, reason)
+			self._report_surface_splat_failure(reason)
+			if state is not None:
+				glBindBuffer(GL_ARRAY_BUFFER, state["array_buffer"])
+				glUseProgram(state["program"])
+				glBindVertexArray(state["vao"])
+			return False
+		try:
+			glEnable(GL_DEPTH_TEST)
+			glDepthMask(GL_TRUE)
+			glDepthFunc(GL_LEQUAL)
+			glDisable(GL_BLEND)
+			glEnable(GL_PROGRAM_POINT_SIZE)
+			if state["point_sprite_compatibility"]:
+				glEnable(GL_POINT_SPRITE)
+			glEnableVertexAttribArray(0)
+			glVertexAttribIPointer(0, 1, GL_UNSIGNED_INT, 8, ctypes.c_void_p(0))
+			glEnableVertexAttribArray(1)
+			glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, 8, ctypes.c_void_p(4))
+			setup_error = int(glGetError()) if diagnostic_enabled else GL_NO_ERROR
+			if diagnostic_enabled and setup_error != GL_NO_ERROR:
+				_PERFORMANCE_LOGGER.warning("SURFACE_DIAGNOSTIC %s", {
+					"stage": "surface_setup_error", "error": setup_error,
+					"program": int(self.surface_splat_shader),
+					"vao": int(glGetIntegerv(GL_VERTEX_ARRAY_BINDING)),
+					"vbo": int(glGetIntegerv(GL_ARRAY_BUFFER_BINDING))})
+			if (diagnostic_enabled
+					and context_id not in self._surface_diag_completed_contexts):
+				try:
+					self._run_surface_paint_diagnostic(points, modelview, projection, context_id)
+				except Exception as diagnostic_error:
+					_PERFORMANCE_LOGGER.exception("SURFACE_DIAGNOSTIC failed: %s", diagnostic_error)
+					self._surface_diag_completed_contexts.add(context_id)
+			draw_started = time.perf_counter() if _PERFORMANCE_LOGGER.isEnabledFor(logging.INFO) else None
+			draw_calls = 0
+			glUniform1i(glGetUniformLocation(self.surface_splat_shader, 'diagnosticStage'), 0)
+			for source_z, start, count in self.surface_splat_slice_ranges:
+				metadata = self.metadata[source_z]
+				glUniform3fv(glGetUniformLocation(self.surface_splat_shader, 'imagePosition'), 1,
+					np.asarray(metadata.image_position_patient, dtype=np.float32))
+				glUniform3fv(glGetUniformLocation(self.surface_splat_shader, 'axisX'), 1,
+					np.asarray(metadata.axis_x, dtype=np.float32))
+				glUniform3fv(glGetUniformLocation(self.surface_splat_shader, 'axisY'), 1,
+					np.asarray(metadata.axis_y, dtype=np.float32))
+				glUniform2fv(glGetUniformLocation(self.surface_splat_shader, 'pixelSpacing'), 1,
+					np.asarray(metadata.pixel_spacing, dtype=np.float32))
+				glDrawArrays(GL_POINTS, start, count)
+				draw_calls += 1
+			if diagnostic_enabled:
+				for viewer in getattr(AP.mainWin, "allGLViewers", lambda: [])() if AP.mainWin else []:
+					try:
+						if self._native_context_id(viewer.context()) != context_id:
+							continue
+						viewer._surface_diag_object_id = id(self)
+						viewer._surface_diag_draw_paint_serial = getattr(
+							viewer, "_surface_diag_paint_serial", -1)
+						pixel = getattr(viewer, "_surface_diag_probe_pixel", None)
+						viewport = tuple(int(value) for value in glGetIntegerv(GL_VIEWPORT))
+						color = None
+						if pixel and viewport[0] <= pixel[0] < viewport[0] + viewport[2] and viewport[1] <= pixel[1] < viewport[1] + viewport[3]:
+							color = np.frombuffer(glReadPixels(pixel[0], pixel[1], 1, 1,
+								GL_RGBA, GL_UNSIGNED_BYTE), dtype=np.uint8).tolist()
+						_PERFORMANCE_LOGGER.warning("SURFACE_DIAGNOSTIC %s", {
+							"stage": "D_surface_draw_normal_filter_and_depth",
+							"object_id": id(self), "pixel": pixel, "rgba": color,
+							"framebuffer": int(glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING)),
+							"draw_calls": draw_calls, "gl_error": int(glGetError())})
+						break
+					except (RuntimeError, AttributeError, TypeError):
+						continue
+			if draw_started is not None:
+				_PERFORMANCE_LOGGER.info("VOLUMETRIC_SURFACE %s", {
+					"event": "DRAWN", "object_id": id(self), "point_count": len(points),
+					"draw_calls": draw_calls,
+					"point_size": float(self.surface_splat_size),
+					"draw_call_seconds": time.perf_counter() - draw_started})
+			return True
+		except Exception as exc:
+			reason = f"surface draw failed: {exc}"
+			self._cache_surface_failure(key, reason)
+			self.surface_splat_failure = (key, _SURFACE_RESOURCE_EPOCH, reason)
+			self._report_surface_splat_failure(reason)
+			return False
+		finally:
+			glDisableVertexAttribArray(0)
+			glDisableVertexAttribArray(1)
+			glBindBuffer(GL_ARRAY_BUFFER, state["array_buffer"])
+			glUseProgram(state["program"])
+			if state["program_point_size"]:
+				glEnable(GL_PROGRAM_POINT_SIZE)
+			else:
+				glDisable(GL_PROGRAM_POINT_SIZE)
+			_restore_surface_point_sprite_state(
+				state["point_sprite_compatibility"], state["point_sprite"])
+			if state["depth_test"]:
+				glEnable(GL_DEPTH_TEST)
+			else:
+				glDisable(GL_DEPTH_TEST)
+			if state["blend"]:
+				glEnable(GL_BLEND)
+			else:
+				glDisable(GL_BLEND)
+			glDepthMask(GL_TRUE if state["depth_mask"] else GL_FALSE)
+			glDepthFunc(state["depth_func"])
+			glBindVertexArray(state["vao"])
+
+	def _run_surface_paint_diagnostic(self, points, modelview, projection, context_id):
+		"""Run one bounded diagnostic sequence in the live production paint path."""
+		if not len(points):
+			return
+		program = self.surface_splat_shader
+		loc = lambda name: glGetUniformLocation(program, name)
+		modelview_loc = loc('modelviewMatrix')
+		projection_loc = loc('projectionMatrix')
+		gpu_modelview = np.zeros(16, dtype=np.float32)
+		gpu_projection = np.zeros(16, dtype=np.float32)
+		glGetUniformfv(program, modelview_loc, gpu_modelview)
+		glGetUniformfv(program, projection_loc, gpu_projection)
+		viewport = tuple(int(value) for value in glGetIntegerv(GL_VIEWPORT))
+		color_mask = glGetBooleanv(GL_COLOR_WRITEMASK)
+		scissor_enabled = bool(glIsEnabled(GL_SCISSOR_TEST))
+		depth_mask = bool(glGetBooleanv(GL_DEPTH_WRITEMASK))
+		context = QOpenGLContext.currentContext()
+		format_ = context.format()
+		first_source_z, first_start, first_count = next(
+			(item for item in self.surface_splat_slice_ranges if item[2]), (0, 0, 0))
+		first = points[first_start]
+		y, x = divmod(int(first['index']), int(self.shape[2]))
+		metadata = self.metadata[first_source_z]
+		world = (np.asarray(metadata.image_position_patient, dtype=np.float32)
+			+ np.asarray(metadata.axis_x, dtype=np.float32) * np.float32(metadata.pixel_spacing[0] * x)
+			+ np.asarray(metadata.axis_y, dtype=np.float32) * np.float32(metadata.pixel_spacing[1] * y))
+		gpu_modelview_matrix = gpu_modelview.reshape(4, 4, order='F')
+		gpu_projection_matrix = gpu_projection.reshape(4, 4, order='F')
+		gpu_transform = _surface_transform_feedback_sample(
+			gpu_modelview, gpu_projection, world)
+		world_h = np.append(np.asarray(world, dtype=np.float32), np.float32(1.0))
+		cpu_eye = gpu_modelview_matrix @ world_h
+		cpu_clip = gpu_projection_matrix @ cpu_eye
+		_PERFORMANCE_LOGGER.warning("SURFACE_DIAGNOSTIC %s", {
+			'stage': 'surface_matrix_gpu_transform_feedback',
+			'program': int(glGetIntegerv(GL_CURRENT_PROGRAM)),
+			'modelview_location': modelview_loc, 'projection_location': projection_loc,
+			'diagnostic_stage_location': loc('diagnosticStage'),
+			'modelview_gpu_uniform_flat': gpu_modelview.tolist(),
+			'projection_gpu_uniform_flat': gpu_projection.tolist(),
+			'modelview_upload': {'dtype': str(np.asarray(modelview).dtype),
+				'shape': np.asarray(modelview).shape, 'strides': np.asarray(modelview).strides,
+				'c_contiguous': bool(np.asarray(modelview).flags.c_contiguous),
+				'f_contiguous': bool(np.asarray(modelview).flags.f_contiguous), 'transpose': False},
+			'projection_upload': {'dtype': str(np.asarray(projection).dtype),
+				'shape': np.asarray(projection).shape, 'strides': np.asarray(projection).strides,
+				'c_contiguous': bool(np.asarray(projection).flags.c_contiguous),
+				'f_contiguous': bool(np.asarray(projection).flags.f_contiguous), 'transpose': False},
+			'world_cpu': world_h.tolist(), 'eye_cpu_from_gpu_uniforms': cpu_eye.tolist(),
+			'clip_cpu_from_gpu_uniforms': cpu_clip.tolist(),
+			'world_gpu': gpu_transform[0].tolist(), 'eye_gpu': gpu_transform[1].tolist(),
+			'clip_gpu': gpu_transform[2].tolist(),
+			'eye_max_abs_error': float(np.max(np.abs(gpu_transform[1] - cpu_eye))),
+			'clip_max_abs_error': float(np.max(np.abs(gpu_transform[2] - cpu_clip)))})
+		legacy_world = np.asarray(metadata.image_position_patient, dtype=np.float32).copy()
+		legacy_world[:2] += np.asarray(metadata.pixel_spacing[:2], dtype=np.float32) * np.asarray([x, y], dtype=np.float32)
+		legacy_factor = (1 if not self.m_fastDraw and not AP.mouse_key_pressed
+			else (4 if len(self.m_volume) < 1536 else 8))
+		legacy_same_voxel_selected = (
+			(first_source_z - self.m_minSlice) % legacy_factor == 0
+			and (y - self.m_minRow) % legacy_factor == 0
+			and (x - self.m_minColumn) % legacy_factor == 0)
+		sample_count = min(first_count, 8)
+		gpu_sample_bytes = glGetBufferSubData(GL_ARRAY_BUFFER, first_start * points.dtype.itemsize,
+			sample_count * points.dtype.itemsize)
+		gpu_sample = np.frombuffer(gpu_sample_bytes, dtype=points.dtype).copy()
+		value = np.float32(first['value'])
+		qualified = (value >= np.float32(self.m_minDisplWin)
+			and value <= np.float32(self.m_maxDisplWin))
+		shader_color = None
+		active_filter = None
+		for filter_index, (enabled, lower, upper) in enumerate(np.asarray(self.m_filters, dtype=np.float32)):
+			if enabled != 0 and value >= lower and value <= upper:
+				active_filter = filter_index
+				color = np.asarray(self.m_fcolors[filter_index], dtype=np.float32)
+				shader_color = (color * np.float32((value - lower) / (upper - lower))
+					if upper > lower else color).tolist()
+				break
+		if shader_color is None and np.float32(self.m_filters[6][0]) == 0:
+			span = max(float(np.float32(self.m_maxDisplWin) - np.float32(self.m_minDisplWin)), 1.0e-20)
+			gray = (min(max((float(value) - float(np.float32(self.m_minDisplWin))) / span, 0.0), 1.0)
+				if self.m_maxDisplWin > self.m_minDisplWin else 1.0)
+			shader_color = [gray, gray, gray]
+		def clip_position(position):
+			h = np.append(np.asarray(position, dtype=np.float32), np.float32(1.0))
+			return (h @ modelview @ projection).astype(float).tolist()
+		def set_slice():
+			glUniform3fv(loc('imagePosition'), 1, np.asarray(metadata.image_position_patient, dtype=np.float32))
+			glUniform3fv(loc('axisX'), 1, np.asarray(metadata.axis_x, dtype=np.float32))
+			glUniform3fv(loc('axisY'), 1, np.asarray(metadata.axis_y, dtype=np.float32))
+			glUniform2fv(loc('pixelSpacing'), 1, np.asarray(metadata.pixel_spacing, dtype=np.float32))
+		def probe(label, position=None):
+			clip = [0.0, 0.0, 0.0, 1.0] if position is None else clip_position(position)
+			if position is None:
+				px, py = viewport[0] + viewport[2] // 2, viewport[1] + viewport[3] // 2
+			else:
+				px = viewport[0] + int((clip[0] / clip[3] + 1.0) * viewport[2] / 2.0) if clip[3] else -1
+				py = viewport[1] + int((clip[1] / clip[3] + 1.0) * viewport[3] / 2.0) if clip[3] else -1
+			color = None
+			neighborhood = None
+			if viewport[0] <= px < viewport[0] + viewport[2] and viewport[1] <= py < viewport[1] + viewport[3]:
+				read_fb = int(glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING))
+				draw_fb = int(glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING))
+				read_buffer = int(glGetIntegerv(GL_READ_BUFFER))
+				draw_buffer = int(glGetIntegerv(GL_DRAW_BUFFER))
+				try:
+					if read_fb != draw_fb:
+						glBindFramebuffer(GL_READ_FRAMEBUFFER, draw_fb)
+					glReadBuffer(draw_buffer)
+					color = np.frombuffer(glReadPixels(px, py, 1, 1,
+						GL_RGBA, GL_UNSIGNED_BYTE), dtype=np.uint8).tolist()
+					x0, y0 = max(viewport[0], px - 4), max(viewport[1], py - 4)
+					x1, y1 = min(viewport[0] + viewport[2], px + 5), min(viewport[1] + viewport[3], py + 5)
+					neighborhood_pixels = np.frombuffer(glReadPixels(x0, y0, x1 - x0, y1 - y0,
+						GL_RGBA, GL_UNSIGNED_BYTE), dtype=np.uint8).reshape(y1 - y0, x1 - x0, 4)
+					neighborhood = {"origin": [x0, y0], "size": [x1 - x0, y1 - y0],
+						"unique_rgba": np.unique(neighborhood_pixels.reshape(-1, 4), axis=0).tolist()[:16]}
+				finally:
+					if int(glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING)) != read_fb:
+						glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fb)
+					glReadBuffer(read_buffer)
+			_PERFORMANCE_LOGGER.warning("SURFACE_DIAGNOSTIC %s", {
+				"stage": label, "pixel": [px, py], "rgba": color,
+				"neighborhood": neighborhood,
+				"framebuffer": int(glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING)),
+				"viewport": viewport, "depth_test": bool(glIsEnabled(GL_DEPTH_TEST)),
+				"depth_write": bool(glGetBooleanv(GL_DEPTH_WRITEMASK)),
+			"gl_error": int(glGetError())})
+			return color, neighborhood_pixels if neighborhood is not None else None
+		probe_state = {}
+		point_sprite_compatibility, point_sprite_enabled = _surface_point_sprite_state()
+		try:
+			# Isolate A from inherited rasterization and write-mask state while
+			# retaining a before/after sample on the same live draw framebuffer.
+			probe_state = {
+				"blend": bool(glIsEnabled(GL_BLEND)), "scissor": bool(glIsEnabled(GL_SCISSOR_TEST)),
+				"stencil": bool(glIsEnabled(GL_STENCIL_TEST)),
+				"rasterizer_discard": bool(glIsEnabled(GL_RASTERIZER_DISCARD)),
+				"alpha_test": bool(glIsEnabled(GL_ALPHA_TEST)),
+				"clip_distances": [bool(glIsEnabled(GL_CLIP_DISTANCE0 + index)) for index in range(8)],
+				"sample_coverage": bool(glIsEnabled(GL_SAMPLE_COVERAGE)),
+				"sample_alpha_to_coverage": bool(glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE)),
+				"sample_alpha_to_one": bool(glIsEnabled(GL_SAMPLE_ALPHA_TO_ONE)),
+				"sample_mask": bool(glIsEnabled(GL_SAMPLE_MASK)),
+				"multisample": bool(glIsEnabled(GL_MULTISAMPLE)),
+				"point_sprite_compatibility": point_sprite_compatibility,
+				"point_sprite": point_sprite_enabled if point_sprite_compatibility else None,
+				"framebuffer_srgb": bool(glIsEnabled(GL_FRAMEBUFFER_SRGB)),
+				"dither": bool(glIsEnabled(GL_DITHER)),
+				"color_logic_op": bool(glIsEnabled(GL_COLOR_LOGIC_OP)),
+				"scissor_box": [int(v) for v in glGetIntegerv(GL_SCISSOR_BOX)],
+				"draw_fbo": int(glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING)),
+				"read_fbo": int(glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING)),
+				"draw_buffer": int(glGetIntegerv(GL_DRAW_BUFFER)),
+				"read_buffer": int(glGetIntegerv(GL_READ_BUFFER)),
+				"samples": int(glGetIntegerv(GL_SAMPLES)),
+				"sample_buffers": int(glGetIntegerv(GL_SAMPLE_BUFFERS)),
+				"color_mask": [bool(v) for v in glGetBooleanv(GL_COLOR_WRITEMASK)],
+				"stencil_write_mask_front": int(glGetIntegerv(GL_STENCIL_WRITEMASK)),
+				"stencil_write_mask_back": int(glGetIntegerv(GL_STENCIL_BACK_WRITEMASK)),
+				"blend_func": [int(glGetIntegerv(name)) for name in (
+					GL_BLEND_SRC_RGB, GL_BLEND_DST_RGB, GL_BLEND_SRC_ALPHA, GL_BLEND_DST_ALPHA)],
+				"blend_equation": [int(glGetIntegerv(name)) for name in (
+					GL_BLEND_EQUATION_RGB, GL_BLEND_EQUATION_ALPHA)],
+				"sample_coverage_value": float(glGetFloatv(GL_SAMPLE_COVERAGE_VALUE)),
+				"sample_coverage_invert": bool(glGetBooleanv(GL_SAMPLE_COVERAGE_INVERT)),
+				"stencil_func_front": [int(glGetIntegerv(name)) for name in (
+					GL_STENCIL_FUNC, GL_STENCIL_REF, GL_STENCIL_VALUE_MASK)],
+				"stencil_func_back": [int(glGetIntegerv(name)) for name in (
+					GL_STENCIL_BACK_FUNC, GL_STENCIL_BACK_REF, GL_STENCIL_BACK_VALUE_MASK)],
+			}
+			glUniform3f(loc('diagnosticColor'), 1.0, 0.1, 0.8)
+			glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE)
+			glDisable(GL_SCISSOR_TEST)
+			glDisable(GL_BLEND)
+			glDisable(GL_STENCIL_TEST)
+			glDisable(GL_RASTERIZER_DISCARD)
+			glDisable(GL_ALPHA_TEST)
+			for index in range(8):
+				glDisable(GL_CLIP_DISTANCE0 + index)
+			glDisable(GL_SAMPLE_COVERAGE)
+			glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE)
+			glDisable(GL_SAMPLE_ALPHA_TO_ONE)
+			glDisable(GL_SAMPLE_MASK)
+			glDisable(GL_COLOR_LOGIC_OP)
+			glDisable(GL_MULTISAMPLE)
+			glDisable(GL_FRAMEBUFFER_SRGB)
+			glDisable(GL_DITHER)
+			if point_sprite_compatibility:
+				glEnable(GL_POINT_SPRITE)
+			glStencilMask(0xFFFFFFFF)
+			glDepthMask(GL_FALSE)
+			glDisable(GL_DEPTH_TEST)
+			glUniform1i(loc('diagnosticStage'), 1)
+			before_a = probe('A_clip_space_bright_point_before_draw')
+			glDrawArrays(GL_POINTS, 0, 1)
+			a_draw_error = int(glGetError())
+			after_a = probe('A_clip_space_bright_point_after_draw')
+			changed_pixels = None
+			if before_a[1] is not None and after_a[1] is not None:
+				changed_pixels = int(np.count_nonzero(np.any(before_a[1] != after_a[1], axis=2)))
+			diagnostic_stage_value = np.zeros(1, dtype=np.int32)
+			glGetUniformiv(program, loc('diagnosticStage'), diagnostic_stage_value)
+			_PERFORMANCE_LOGGER.warning("SURFACE_DIAGNOSTIC %s", {
+				"stage": "A_clip_space_draw_delta", "expected_rgba": [255, 26, 204, 255],
+				"changed_neighborhood_pixels": changed_pixels,
+				"draw_gl_error": a_draw_error,
+				"program": int(glGetIntegerv(GL_CURRENT_PROGRAM)),
+				"diagnostic_stage_location": loc('diagnosticStage'),
+				"diagnostic_stage_value": int(diagnostic_stage_value[0]),
+				"program_point_size": bool(glIsEnabled(GL_PROGRAM_POINT_SIZE)),
+				"point_sprite": (bool(glIsEnabled(GL_POINT_SPRITE))
+					if point_sprite_compatibility else None),
+				"vao": int(glGetIntegerv(GL_VERTEX_ARRAY_BINDING)),
+				"array_buffer": int(glGetIntegerv(GL_ARRAY_BUFFER_BINDING))})
+			glUniform3f(loc('diagnosticColor'), 0.1, 0.9, 1.0)
+			glUniform3fv(loc('diagnosticWorld'), 1, world)
+			glUniform1i(loc('diagnosticStage'), 2)
+			glDrawArrays(GL_POINTS, 0, 1)
+			probe('B_world_space_bright_point', world)
+			glUniform3f(loc('diagnosticColor'), 1.0, 0.9, 0.1)
+			set_slice()
+			glUniform1i(loc('diagnosticStage'), 3)
+			glDrawArrays(GL_POINTS, first_start, min(first_count, 32))
+			probe('C_surface_records_constant_color_depth_off', world)
+			glEnable(GL_DEPTH_TEST)
+			glDepthMask(GL_FALSE)
+			glDrawArrays(GL_POINTS, first_start, min(first_count, 32))
+			probe('C_surface_records_constant_color_depth_on', world)
+		finally:
+			glUniform1i(loc('diagnosticStage'), 0)
+			glUniform3fv(loc('f'), 7, np.asarray(self.m_filters, dtype=np.float32))
+			glUniform3fv(loc('fcolors'), 7, np.asarray(self.m_fcolors, dtype=np.float32))
+			glColorMask(*[GL_TRUE if value else GL_FALSE for value in color_mask])
+			if scissor_enabled:
+				glEnable(GL_SCISSOR_TEST)
+			else:
+				glDisable(GL_SCISSOR_TEST)
+			glDepthMask(GL_TRUE if depth_mask else GL_FALSE)
+			for capability, key in ((GL_BLEND, 'blend'), (GL_SCISSOR_TEST, 'scissor'),
+					(GL_STENCIL_TEST, 'stencil'), (GL_RASTERIZER_DISCARD, 'rasterizer_discard'),
+					(GL_SAMPLE_COVERAGE, 'sample_coverage'), (GL_SAMPLE_MASK, 'sample_mask'),
+					(GL_MULTISAMPLE, 'multisample'), (GL_COLOR_LOGIC_OP, 'color_logic_op'),
+					(GL_ALPHA_TEST, 'alpha_test'),
+					(GL_SAMPLE_ALPHA_TO_COVERAGE, 'sample_alpha_to_coverage'),
+					(GL_SAMPLE_ALPHA_TO_ONE, 'sample_alpha_to_one'),
+					(GL_FRAMEBUFFER_SRGB, 'framebuffer_srgb'), (GL_DITHER, 'dither')):
+				(glEnable if probe_state[key] else glDisable)(capability)
+			for index, enabled in enumerate(probe_state['clip_distances']):
+				(glEnable if enabled else glDisable)(GL_CLIP_DISTANCE0 + index)
+			_restore_surface_point_sprite_state(
+				point_sprite_compatibility, probe_state.get('point_sprite', False))
+			if probe_state:
+				glStencilMaskSeparate(GL_FRONT, probe_state['stencil_write_mask_front'])
+				glStencilMaskSeparate(GL_BACK, probe_state['stencil_write_mask_back'])
+				_PERFORMANCE_LOGGER.warning("SURFACE_DIAGNOSTIC %s", {
+					'stage': 'inherited_surface_paint_state', **probe_state})
+		attributes = {}
+		for index in (0, 1):
+			attribute_value = lambda name: int(np.asarray(glGetVertexAttribiv(index, name)).reshape(-1)[0])
+			attributes[index] = {
+				'enabled': attribute_value(GL_VERTEX_ATTRIB_ARRAY_ENABLED),
+				'integer': attribute_value(GL_VERTEX_ATTRIB_ARRAY_INTEGER),
+				'buffer': attribute_value(GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING),
+				'stride': attribute_value(GL_VERTEX_ATTRIB_ARRAY_STRIDE)}
+		camera = None
+		for viewer in getattr(AP.mainWin, 'allGLViewers', lambda: [])() if AP.mainWin else []:
+			try:
+				if self._native_context_id(viewer.context()) == context_id:
+					camera = {'position': list(viewer._camera.pos), 'target': list(viewer._camera.dir),
+						'up': list(viewer._camera.up), 'viewer_transform': viewer.transform.matrix.tolist()}
+					clip = clip_position(world)
+					if clip[3]:
+						viewer._surface_diag_probe_pixel = (
+							viewport[0] + int((clip[0] / clip[3] + 1.0) * viewport[2] / 2.0),
+							viewport[1] + int((clip[1] / clip[3] + 1.0) * viewport[3] / 2.0))
+					viewer._surface_diag_object_id = id(self)
+					break
+			except (RuntimeError, AttributeError, TypeError):
+				continue
+		parents = []
+		parent = self.parent
+		while parent is not None and len(parents) < 16:
+			matrix = getattr(parent, 'matrix', None)
+			parents.append({'type': type(parent).__name__,
+				'matrix': np.asarray(matrix).tolist() if matrix is not None else None})
+			parent = getattr(parent, 'parent', None)
+		_PERFORMANCE_LOGGER.warning('SURFACE_DIAGNOSTIC %s', {
+			'stage': 'paint_snapshot', 'context': context_id,
+			'version': glGetString(GL_VERSION).decode(errors='replace'),
+			'vendor': glGetString(GL_VENDOR).decode(errors='replace'),
+			'renderer': glGetString(GL_RENDERER).decode(errors='replace'),
+			'profile': int(format_.profile()), 'framebuffer': int(glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING)),
+			'viewport': viewport, 'color_mask': [bool(v) for v in glGetBooleanv(GL_COLOR_WRITEMASK)],
+			'depth_test': bool(glIsEnabled(GL_DEPTH_TEST)), 'scissor': bool(glIsEnabled(GL_SCISSOR_TEST)),
+			'modelview': np.asarray(modelview).tolist(), 'projection': np.asarray(projection).tolist(),
+			'camera': camera, 'parent_transforms': parents,
+			'program': int(glGetIntegerv(GL_CURRENT_PROGRAM)), 'vao': int(glGetIntegerv(GL_VERTEX_ARRAY_BINDING)),
+			'vbo': int(glGetIntegerv(GL_ARRAY_BUFFER_BINDING)), 'attributes': attributes,
+			'records_sample': [(int(row['index']), float(row['value'])) for row in points[first_start:first_start + min(first_count, 8)]],
+			'uploaded_records_sample': [(int(row['index']), float(row['value'])) for row in gpu_sample],
+			'source_position': world.tolist(), 'legacy_splat_position': legacy_world.tolist(),
+			'legacy_splat_factor': legacy_factor,
+			'legacy_selected_same_source_voxel': bool(legacy_same_voxel_selected),
+			'surface_eye_clip': {'eye': (np.append(world, 1.0) @ modelview).tolist(), 'clip': clip_position(world)},
+			'legacy_eye_clip': {'eye': (np.append(legacy_world, 1.0) @ modelview).tolist(), 'clip': clip_position(legacy_world)},
+			'filter_ranges': np.asarray(self.m_filters, dtype=np.float32).tolist(),
+			'filter_colors': np.asarray(self.m_fcolors, dtype=np.float32).tolist(),
+			'sample_qualification': {'value_float32': float(value), 'qualified': bool(qualified),
+				'active_filter': active_filter, 'shader_rgb': shader_color},
+			'window': [float(self.m_minDisplWin), float(self.m_maxDisplWin)],
+			'wboit_pass': AP.wboit_pass, 'gl_error': int(glGetError())})
+		self._surface_diag_completed_contexts.add(context_id)
+
+	def _report_surface_splat_failure(self, reason):
+		"""Report a suppressed surface render without falling back to expensive HQ."""
+		_PERFORMANCE_LOGGER.warning("SPLAT-SURFACE unavailable: %s", reason)
+		main_window = AP.mainWin
+		status_bar = getattr(main_window, "statusBar", None) if main_window else None
+		if callable(status_bar):
+			try:
+				status_bar().showMessage(f"SPLAT-SURFACE unavailable: {reason}", 10000)
+			except (RuntimeError, AttributeError):
+				pass
 
 	def _render_splat(self):
 		"""Renderowanie wokseli jako Gaussian splaty (analogicznie do SphereGrid)."""
@@ -1505,39 +2674,31 @@ class Volumetric(Object):
 		glUniform1i(glGetUniformLocation(self.splat_shader, "sizeX"), small_shape[2])
 		glUniform1i(glGetUniformLocation(self.splat_shader, "sizeY"), small_shape[1])
 
-		# Sortowanie warstw: rysuj od tyłu do przodu względem kamery.
-		# M[2][2] to składowa Z kierunku +Z świata w przestrzeni oka.
-		# Przy numpy bez transpozycji: numpy[2][2] == M[2][2] (element diagonalny).
-		# M[2][2] >= 0 → kamera po stronie +Z → mniejsze Z jest dalej → kolejność rosnąca
-		# M[2][2] <  0 → kamera po stronie -Z → większe Z jest dalej → kolejność malejąca
-		slice_depths = []
+		# Sort by rendered eye-space depth, from far to near.
+		slice_origins = []
+		slice_spacings = []
 		for idx_in_subvolume in range(small_shape[0]):
 			true_index = first_slice + idx_in_subvolume * factor
 			metadata = self.metadata[true_index]
-			image_position = np.array([
+			slice_origins.append([
 				metadata.image_position_patient[0] + metadata.pixel_spacing[0] * float(first_column),
 				metadata.image_position_patient[1] + metadata.pixel_spacing[1] * float(first_row),
 				metadata.image_position_patient[2]
-			], dtype=np.float32)
-			voxel_size = np.array([
-				metadata.pixel_spacing[0],
-				metadata.pixel_spacing[1],
-				metadata.slice_thickness
-			], dtype=np.float32)
-			slice_center = image_position + voxel_size * np.array([
-				0.5 * max(small_shape[2] - 1, 0),
-				0.5 * max(small_shape[1] - 1, 0),
-				0.0
-			], dtype=np.float32)
-			eye_center = modelview @ np.array([slice_center[0], slice_center[1], slice_center[2], 1.0], dtype=np.float32)
-			slice_depths.append((float(eye_center[2]), idx_in_subvolume))
-		slice_indices = [idx for _, idx in sorted(slice_depths)]
+			])
+			slice_spacings.append(metadata.pixel_spacing[:2])
+		slice_indices = _splat_slice_sort_indices(
+			slice_origins,
+			slice_spacings,
+			small_shape[1:], factor, modelview)
+		image_position_loc = glGetUniformLocation(self.splat_shader, "imagePosition")
+		voxel_size_loc = glGetUniformLocation(self.splat_shader, "voxelSize")
 
 		def _draw_sorted_slices():
 			for idx_in_subvolume in slice_indices:
 				true_index = first_slice + idx_in_subvolume * factor
 
-				colors = np.array(subvolume[idx_in_subvolume], dtype=np.float32).flatten()
+				colors = np.ascontiguousarray(
+					subvolume[idx_in_subvolume], dtype=np.float32).reshape(-1)
 				glBufferData(GL_ARRAY_BUFFER, colors.nbytes, colors, GL_STATIC_DRAW)
 
 				metadata = self.metadata[true_index]
@@ -1546,13 +2707,52 @@ class Volumetric(Object):
 					metadata.image_position_patient[1] + metadata.pixel_spacing[1] * float(first_row),
 					metadata.image_position_patient[2]
 				]
+				if os.environ.get("DPVISION_SURFACE_DIAGNOSTICS") == "1":
+					context = QOpenGLContext.currentContext()
+					context_id = self._native_context_id(context) if context is not None else None
+					seen = getattr(self, "_surface_diag_legacy_matrix_contexts", set())
+					if context_id not in seen:
+						seen.add(context_id)
+						self._surface_diag_legacy_matrix_contexts = seen
+						matrix_values = []
+						matrix_locations = []
+						for name in ("modelviewMatrix", "projectionMatrix"):
+							location = glGetUniformLocation(self.splat_shader, name)
+							values = np.zeros(16, dtype=np.float32)
+							glGetUniformfv(self.splat_shader, location, values)
+							matrix_locations.append(location)
+							matrix_values.append(values)
+						gpu_values = _surface_transform_feedback_sample(
+							matrix_values[0], matrix_values[1], imagePosition)
+						world_h = np.append(np.asarray(imagePosition, dtype=np.float32), np.float32(1.0))
+						modelview_gpu = matrix_values[0].reshape(4, 4, order="F")
+						projection_gpu = matrix_values[1].reshape(4, 4, order="F")
+						cpu_eye = modelview_gpu @ world_h
+						cpu_clip = projection_gpu @ cpu_eye
+						_PERFORMANCE_LOGGER.warning("SURFACE_DIAGNOSTIC %s", {
+							"stage": "legacy_splat_matrix_gpu_transform_feedback",
+							"program": int(glGetIntegerv(GL_CURRENT_PROGRAM)),
+							"modelview_location": matrix_locations[0],
+							"projection_location": matrix_locations[1],
+							"modelview_gpu_uniform_flat": matrix_values[0].tolist(),
+							"projection_gpu_uniform_flat": matrix_values[1].tolist(),
+							"upload_dtype": str(modelview.dtype),
+							"upload_shape": modelview.shape,
+							"upload_c_contiguous": bool(modelview.flags.c_contiguous),
+							"upload_f_contiguous": bool(modelview.flags.f_contiguous),
+							"upload_transpose": False, "world_cpu": world_h.tolist(),
+							"eye_gpu": gpu_values[1].tolist(), "clip_gpu": gpu_values[2].tolist(),
+							"eye_cpu_from_gpu_uniforms": cpu_eye.tolist(),
+							"clip_cpu_from_gpu_uniforms": cpu_clip.tolist(),
+							"eye_max_abs_error": float(np.max(np.abs(gpu_values[1] - cpu_eye))),
+							"clip_max_abs_error": float(np.max(np.abs(gpu_values[2] - cpu_clip)))})
 				voxel_size = [
 					metadata.pixel_spacing[0],
 					metadata.pixel_spacing[1],
 					metadata.slice_thickness
 				]
-				glUniform3fv(glGetUniformLocation(self.splat_shader, "imagePosition"), 1, imagePosition)
-				glUniform3fv(glGetUniformLocation(self.splat_shader, "voxelSize"),      1, voxel_size)
+				glUniform3fv(image_position_loc, 1, imagePosition)
+				glUniform3fv(voxel_size_loc, 1, voxel_size)
 
 				glDrawArrays(GL_POINTS, 0, colors.shape[0])
 
@@ -1583,11 +2783,25 @@ class Volumetric(Object):
 		glDisable(GL_PROGRAM_POINT_SIZE)
 
 	def _build_hq_splat_points(self, factor, modelview):
+		debug = _PERFORMANCE_LOGGER.isEnabledFor(logging.DEBUG)
+		started = time.perf_counter() if debug else None
+		context_id = _hq_context_id() if debug else None
+		if debug:
+			_PERFORMANCE_LOGGER.debug("VOLUMETRIC_HQ %s", {
+				"event": "BUILD_START", "object_id": id(self),
+				"context_id": context_id, "mode": "SPLAT-HQ",
+				"factor": int(factor), "window": [self.m_minDisplWin, self.m_maxDisplWin],
+				"filter_6_enabled": bool(self.m_filters and self.m_filters[6][0]),
+			})
 		first_slice  = int(self.m_minSlice)
 		first_row    = int(self.m_minRow)
 		first_column = int(self.m_minColumn)
 
-		point_blocks = []
+		# Count first so HQ construction can fill one output array directly. This
+		# avoids retaining every per-slice point block while vstack allocates a
+		# second full-size copy; the trade-off is a second bounded slice pass.
+		point_count = 0
+		sampled_count = 0
 		for true_index in range(first_slice, self.m_maxSlice + 1, factor):
 			slice_2d = np.asarray(
 				self.m_volume[true_index][first_row:self.m_maxRow+1:factor, first_column:self.m_maxColumn+1:factor],
@@ -1596,7 +2810,31 @@ class Volumetric(Object):
 			if slice_2d.size == 0:
 				continue
 
-			mask = (slice_2d >= self.m_minDisplWin) & (slice_2d <= self.m_maxDisplWin)
+			sampled_count += int(slice_2d.size)
+			mask = _hq_splat_selection_mask(
+				slice_2d, self.m_minDisplWin, self.m_maxDisplWin, self.m_filters)
+			point_count += int(np.count_nonzero(mask))
+		if debug:
+			_PERFORMANCE_LOGGER.debug("VOLUMETRIC_HQ %s", {
+				"event": "SELECTION_COMPLETE", "object_id": id(self),
+				"context_id": context_id, "mode": "SPLAT-HQ", "factor": int(factor),
+				"sampled_count": sampled_count, "selected_count": point_count,
+				"elapsed_seconds": time.perf_counter() - started,
+			})
+
+		if point_count == 0:
+			return np.empty((0, 4), dtype=np.float32)
+
+		coordinate_started = time.perf_counter() if debug else None
+		points = np.empty((point_count, 4), dtype=np.float32)
+		point_offset = 0
+		for true_index in range(first_slice, self.m_maxSlice + 1, factor):
+			slice_2d = np.asarray(
+				self.m_volume[true_index][first_row:self.m_maxRow+1:factor, first_column:self.m_maxColumn+1:factor],
+				dtype=np.float32
+			)
+			mask = _hq_splat_selection_mask(
+				slice_2d, self.m_minDisplWin, self.m_maxDisplWin, self.m_filters)
 			if not np.any(mask):
 				continue
 
@@ -1608,21 +2846,40 @@ class Volumetric(Object):
 			y = metadata.image_position_patient[1] + metadata.pixel_spacing[1] * (first_row + row_idx * factor)
 			z = np.full_like(values, metadata.image_position_patient[2], dtype=np.float32)
 
-			points = np.empty((values.shape[0], 4), dtype=np.float32)
-			points[:, 0] = x.astype(np.float32)
-			points[:, 1] = y.astype(np.float32)
-			points[:, 2] = z
-			points[:, 3] = values
-			point_blocks.append(points)
+			block_end = point_offset + values.shape[0]
+			point_block = points[point_offset:block_end]
+			point_block[:, 0] = x.astype(np.float32)
+			point_block[:, 1] = y.astype(np.float32)
+			point_block[:, 2] = z
+			point_block[:, 3] = values
+			point_offset = block_end
 
-		if not point_blocks:
-			return np.empty((0, 4), dtype=np.float32)
+		if point_offset != point_count:
+			raise RuntimeError("HQ point count changed during construction")
 
-		points = np.vstack(point_blocks)
-		ones = np.ones((points.shape[0], 1), dtype=np.float32)
-		eye = np.hstack((points[:, :3], ones)) @ modelview.T
-		order = np.argsort(-eye[:, 2], kind='stable')
-		return points[order]
+		coordinate_seconds = time.perf_counter() - coordinate_started if debug else None
+		depth_started = time.perf_counter() if debug else None
+		eye_z = _splat_eye_space_z(points[:, :3], modelview)
+		depth_seconds = time.perf_counter() - depth_started if debug else None
+		sort_started = time.perf_counter() if debug else None
+		order = np.argsort(eye_z, kind='stable')
+		sort_seconds = time.perf_counter() - sort_started if debug else None
+		sorted_points = points[order]
+		if debug:
+			_PERFORMANCE_LOGGER.debug("VOLUMETRIC_HQ %s", {
+				"event": "BUILD_COMPLETE", "object_id": id(self),
+				"context_id": context_id, "mode": "SPLAT-HQ", "factor": int(factor),
+				"sampled_count": sampled_count, "selected_count": point_count,
+				"coordinate_seconds": coordinate_seconds,
+				"depth_seconds": depth_seconds, "stable_sort_seconds": sort_seconds,
+				"total_seconds": time.perf_counter() - started,
+				"point_array_bytes": int(points.nbytes),
+				"homogeneous_depth_bytes": int(point_count * 4 * np.dtype(np.float32).itemsize),
+				"depth_result_bytes": int(point_count * np.dtype(np.float32).itemsize),
+				"sort_index_bytes": int(order.nbytes),
+				"sorted_copy_bytes": int(sorted_points.nbytes),
+			})
+		return sorted_points
 
 	def _render_splat_hq(self):
 		import ctypes
@@ -1680,9 +2937,55 @@ class Volumetric(Object):
 		             np.array(self.m_splat_tint, dtype=np.float32))
 		glUniform1f(glGetUniformLocation(self.splat_hq_shader, "u_depth_cutoff"), float(self.m_splat_depth_cutoff))
 		glUniform1i(glGetUniformLocation(self.splat_hq_shader, "u_depth_prepass"), 0)
+		if os.environ.get("DPVISION_SURFACE_DIAGNOSTICS") == "1":
+			context = QOpenGLContext.currentContext()
+			context_id = self._native_context_id(context) if context is not None else None
+			seen = getattr(self, "_surface_diag_hq_matrix_contexts", set())
+			if context_id not in seen:
+				seen.add(context_id)
+				self._surface_diag_hq_matrix_contexts = seen
+				program = self.splat_hq_shader
+				locations = [glGetUniformLocation(program, name) for name in (
+					"modelviewMatrix", "projectionMatrix")]
+				uniform_values = [np.zeros(16, dtype=np.float32) for _ in locations]
+				for location, values in zip(locations, uniform_values):
+					glGetUniformfv(program, location, values)
+				world_h = np.append(np.asarray(points[0, :3], dtype=np.float32), np.float32(1.0))
+				gpu_values = _surface_transform_feedback_sample(
+					uniform_values[0], uniform_values[1], world_h[:3])
+				modelview_gpu = uniform_values[0].reshape(4, 4, order="F")
+				projection_gpu = uniform_values[1].reshape(4, 4, order="F")
+				cpu_eye = modelview_gpu @ world_h
+				cpu_clip = projection_gpu @ cpu_eye
+				_PERFORMANCE_LOGGER.warning("SURFACE_DIAGNOSTIC %s", {
+					"stage": "legacy_hq_matrix_gpu_transform_feedback",
+					"program": int(glGetIntegerv(GL_CURRENT_PROGRAM)),
+					"modelview_location": locations[0],
+					"projection_location": locations[1],
+					"modelview_gpu_uniform_flat": uniform_values[0].tolist(),
+					"projection_gpu_uniform_flat": uniform_values[1].tolist(),
+					"upload_dtype": str(modelview.dtype), "upload_shape": modelview.shape,
+					"upload_strides": modelview.strides,
+					"upload_c_contiguous": bool(modelview.flags.c_contiguous),
+					"upload_f_contiguous": bool(modelview.flags.f_contiguous),
+					"upload_transpose": False, "world_cpu": world_h.tolist(),
+					"eye_gpu": gpu_values[1].tolist(), "clip_gpu": gpu_values[2].tolist(),
+					"eye_cpu_from_gpu_uniforms": cpu_eye.tolist(),
+					"clip_cpu_from_gpu_uniforms": cpu_clip.tolist(),
+					"eye_max_abs_error": float(np.max(np.abs(gpu_values[1] - cpu_eye))),
+					"clip_max_abs_error": float(np.max(np.abs(gpu_values[2] - cpu_clip)))})
 
 		glBindBuffer(GL_ARRAY_BUFFER, self.splat_hq_vbo)
+		upload_started = time.perf_counter() if _PERFORMANCE_LOGGER.isEnabledFor(logging.DEBUG) else None
 		glBufferData(GL_ARRAY_BUFFER, points.nbytes, points, GL_DYNAMIC_DRAW)
+		if upload_started is not None:
+			_PERFORMANCE_LOGGER.debug("VOLUMETRIC_HQ %s", {
+				"event": "UPLOAD_COMPLETE", "object_id": id(self),
+				"context_id": _hq_context_id(), "mode": "SPLAT-HQ", "factor": int(factor),
+				"submitted_count": int(points.shape[0]), "upload_bytes": int(points.nbytes),
+				"gl_call_seconds": time.perf_counter() - upload_started,
+				"buffer_id": int(self.splat_hq_vbo),
+			})
 		stride = 4 * 4
 		glEnableVertexAttribArray(0)
 		glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, ctypes.c_void_p(0))
@@ -1719,6 +3022,7 @@ class Volumetric(Object):
 
 	def render_wboit(self, pass_idx):
 		"""WBOIT rendering of gaussian splats (called by workspace in WBOIT passes)."""
+		self._track_current_gl_context()
 		if not self.m_renderSplats:
 			return
 		if self.wboit_splat_shader is None:
@@ -1779,32 +3083,28 @@ class Volumetric(Object):
 		glUniform1i(glGetUniformLocation(self.wboit_splat_shader, 'sizeY'), small_shape[1])
 
 		# Back-to-front layer sort
-		slice_depths = []
+		slice_origins = []
+		slice_spacings = []
 		for idx_in_subvolume in range(small_shape[0]):
 			true_index = first_slice + idx_in_subvolume * factor
 			metadata = self.metadata[true_index]
-			image_position = np.array([
+			slice_origins.append([
 				metadata.image_position_patient[0] + metadata.pixel_spacing[0] * float(first_column),
 				metadata.image_position_patient[1] + metadata.pixel_spacing[1] * float(first_row),
 				metadata.image_position_patient[2]
-			], dtype=np.float32)
-			voxel_size = np.array([
-				metadata.pixel_spacing[0],
-				metadata.pixel_spacing[1],
-				metadata.slice_thickness
-			], dtype=np.float32)
-			slice_center = image_position + voxel_size * np.array([
-				0.5 * max(small_shape[2] - 1, 0),
-				0.5 * max(small_shape[1] - 1, 0),
-				0.0
-			], dtype=np.float32)
-			eye_center = modelview @ np.array([slice_center[0], slice_center[1], slice_center[2], 1.0], dtype=np.float32)
-			slice_depths.append((float(eye_center[2]), idx_in_subvolume))
-		slice_indices = [idx for _, idx in sorted(slice_depths)]
+			])
+			slice_spacings.append(metadata.pixel_spacing[:2])
+		slice_indices = _splat_slice_sort_indices(
+			slice_origins,
+			slice_spacings,
+			small_shape[1:], factor, modelview)
+		image_position_loc = glGetUniformLocation(self.wboit_splat_shader, 'imagePosition')
+		voxel_size_loc = glGetUniformLocation(self.wboit_splat_shader, 'voxelSize')
 
 		for idx_in_subvolume in slice_indices:
 			true_index = first_slice + idx_in_subvolume * factor
-			colors = np.array(subvolume[idx_in_subvolume], dtype=np.float32).flatten()
+			colors = np.ascontiguousarray(
+				subvolume[idx_in_subvolume], dtype=np.float32).reshape(-1)
 			glBufferData(GL_ARRAY_BUFFER, colors.nbytes, colors, GL_STATIC_DRAW)
 
 			metadata = self.metadata[true_index]
@@ -1818,8 +3118,8 @@ class Volumetric(Object):
 				metadata.pixel_spacing[1],
 				metadata.slice_thickness
 			]
-			glUniform3fv(glGetUniformLocation(self.wboit_splat_shader, 'imagePosition'), 1, imagePosition)
-			glUniform3fv(glGetUniformLocation(self.wboit_splat_shader, 'voxelSize'),      1, voxel_size)
+			glUniform3fv(image_position_loc, 1, imagePosition)
+			glUniform3fv(voxel_size_loc, 1, voxel_size)
 			glDrawArrays(GL_POINTS, 0, colors.shape[0])
 
 		glBindBuffer(GL_ARRAY_BUFFER, 0)
@@ -1862,8 +3162,59 @@ class Volumetric(Object):
 		glDeleteShader(fragment_shader)
 
 
+	def _hq_splat_mode_active(self):
+		"""Return whether this render path can currently draw opaque HQ splats."""
+		from .globals import AP
+		if self.m_renderSurfaceSplats:
+			return False
+		wboit_suppresses_hq = AP.wboit_pass is not None and (
+			AP.wboit_pass >= 0 or self.is_transparent)
+		return (
+			not wboit_suppresses_hq and self.m_renderSplats
+			and self.m_splat_hq_sort and not self.m_splat_transparent)
+
 	def renderSelf(self):
 		from .globals import AP
+		self._track_current_gl_context()
+		if (os.environ.get("DPVISION_SURFACE_DIAGNOSTICS") == "1"
+				and not self.m_renderSurfaceSplats and self.m_renderSplats):
+			context = QOpenGLContext.currentContext()
+			context_id = self._native_context_id(context) if context is not None else None
+			seen = getattr(self, "_surface_diag_legacy_state_contexts", set())
+			if context_id not in seen:
+				seen.add(context_id)
+				self._surface_diag_legacy_state_contexts = seen
+				_PERFORMANCE_LOGGER.warning("SURFACE_DIAGNOSTIC %s", {
+					"stage": "legacy_splat_state_before_draw", "object_id": id(self),
+					"context": context_id,
+					"depth_test": bool(glIsEnabled(GL_DEPTH_TEST)),
+					"depth_write": bool(glGetBooleanv(GL_DEPTH_WRITEMASK)),
+					"blend": bool(glIsEnabled(GL_BLEND)),
+					"scissor": bool(glIsEnabled(GL_SCISSOR_TEST)),
+					"scissor_box": [int(v) for v in glGetIntegerv(GL_SCISSOR_BOX)],
+					"stencil": bool(glIsEnabled(GL_STENCIL_TEST)),
+					"rasterizer_discard": bool(glIsEnabled(GL_RASTERIZER_DISCARD)),
+					"sample_coverage": bool(glIsEnabled(GL_SAMPLE_COVERAGE)),
+					"sample_mask": bool(glIsEnabled(GL_SAMPLE_MASK)),
+					"multisample": bool(glIsEnabled(GL_MULTISAMPLE)),
+					"draw_fbo": int(glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING)),
+					"read_fbo": int(glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING)),
+					"draw_buffer": int(glGetIntegerv(GL_DRAW_BUFFER)),
+					"samples": int(glGetIntegerv(GL_SAMPLES)),
+					"sample_buffers": int(glGetIntegerv(GL_SAMPLE_BUFFERS)),
+					"color_mask": [bool(v) for v in glGetBooleanv(GL_COLOR_WRITEMASK)],
+					"blend_func": [int(glGetIntegerv(name)) for name in (
+						GL_BLEND_SRC_RGB, GL_BLEND_DST_RGB, GL_BLEND_SRC_ALPHA, GL_BLEND_DST_ALPHA)]})
+		collect_metrics = metrics_enabled()
+		if self.splat_hq_vbo is not None and not self._hq_splat_mode_active():
+			glDeleteBuffers(1, [self.splat_hq_vbo])
+			self.splat_hq_vbo = None
+		if self.m_renderSurfaceSplats:
+			if AP.wboit_pass is not None and AP.wboit_pass >= 0:
+				return
+			self._render_surface_splats()
+			return
+		self._apply_pending_shader_invalidation()
 
 		if AP.wboit_pass is not None:
 			if AP.wboit_pass >= 0:
@@ -1879,7 +3230,15 @@ class Volumetric(Object):
 
 		glEnable(GL_PROGRAM_POINT_SIZE)
 		if self.shader_program is None:
-			self.create_program()
+			if collect_metrics:
+				import time
+				started = time.perf_counter()
+				self.create_program()
+				record_metric("volumetric.shader_initializations")
+				record_metric("volumetric.shader_initialization_seconds",
+				              sample=time.perf_counter() - started)
+			else:
+				self.create_program()
 
 		# Używanie programu shaderów
 		glUseProgram(self.shader_program)
@@ -1933,7 +3292,15 @@ class Volumetric(Object):
 		# 	first_column:self.m_maxColumn+1:factor
 		# 	]
 
+		if collect_metrics:
+			import time
+			prepare_started = time.perf_counter()
 		subvolume = [slice[first_row:self.m_maxRow+1:factor,first_column:self.m_maxColumn+1:factor] for slice in self.m_volume[first_slice:self.m_maxSlice+1:factor]]
+		if collect_metrics:
+			record_metric("volumetric.render_calls")
+			record_metric("volumetric.selected_slices", len(subvolume))
+			record_metric("volumetric.slice_selection_seconds",
+			              sample=time.perf_counter() - prepare_started)
 #		subvolume = np.array(subvolume, dtype=np.float32)
 
 		# small_shape = subvolume.shape
@@ -1944,13 +3311,24 @@ class Volumetric(Object):
 
 		sizeY_loc = glGetUniformLocation(self.shader_program, "sizeY")
 		glUniform1i( sizeY_loc, small_shape[1] )
+		imagePosition_loc = glGetUniformLocation(self.shader_program, "imagePosition")
+		voxelSize_loc = glGetUniformLocation(self.shader_program, "voxelSize")
 
 		for idx_in_subvolume in range(small_shape[0]):
 			true_index_of_slice = first_slice + idx_in_subvolume * factor
-			
-			colors = np.array(subvolume[idx_in_subvolume], dtype=np.float32).flatten()
-
-			glBufferData(GL_ARRAY_BUFFER, colors.nbytes, colors, GL_STATIC_DRAW)
+			if collect_metrics:
+				prepare_started = time.perf_counter()
+			colors = np.ascontiguousarray(
+				subvolume[idx_in_subvolume], dtype=np.float32).reshape(-1)
+			if collect_metrics:
+				record_metric("volumetric.slice_conversion_seconds",
+				              sample=time.perf_counter() - prepare_started)
+				upload_started = time.perf_counter()
+				glBufferData(GL_ARRAY_BUFFER, colors.nbytes, colors, GL_STATIC_DRAW)
+				record_upload("volumetric_slice", colors.nbytes,
+				              time.perf_counter() - upload_started)
+			else:
+				glBufferData(GL_ARRAY_BUFFER, colors.nbytes, colors, GL_STATIC_DRAW)
 		
 			metadata = self.metadata[true_index_of_slice]
 
@@ -1966,10 +3344,8 @@ class Volumetric(Object):
 				metadata.slice_thickness
 			]
 
-			imagePosition_loc = glGetUniformLocation(self.shader_program, "imagePosition")
 			glUniform3fv( imagePosition_loc, 1, imagePosition )
 			
-			voxelSize_loc = glGetUniformLocation(self.shader_program, "voxelSize")
 			glUniform3fv( voxelSize_loc, 1, voxel_size )
 
 			glDrawArrays(GL_POINTS, 0, colors.shape[0])

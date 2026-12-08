@@ -2,6 +2,12 @@
 
 Public version numbering continues from the original 1.0.0 baseline.
 
+## [1.80.0] - Improve volumetric rendering and introduce surface splats
+
+- Add opt-in performance diagnostics and improve volumetric depth sorting, rendering correctness, and adaptive resource handling.
+- Reduce avoidable slice allocations and uniform queries, bound HQ point construction, and release object-owned GL resources on removal.
+- Add opt-in opaque depth-tested surface splats and optional simplified lighting.
+
 ## [1.75.0] - Introduce organized scan geometry and memory-efficient E57 processing
 
 - Add organized scan geometry with authoritative Cartesian coordinates, source record masks and faithful E57 import/export.

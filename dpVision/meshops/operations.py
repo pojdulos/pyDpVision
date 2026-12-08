@@ -70,7 +70,11 @@ _STANDARD_MESH_ATTRIBUTES = frozenset((
 	"render_mode", "shader_program", "splat_scale", "splat_shader", "tBuf", "t_vbo",
 	"texture", "uniform_color", "uniform_locs", "vBuf", "v_vbo", "vao",
 	"wboit_shader", "wboit_splat_shader", "wboit_uniform_locs",
+	"source_path", "source_reference", "_last_is_transparent", "_shader_failed",
+	"_frame_count",
 ))
+
+_SOURCE_REFERENCE_ATTRIBUTES = frozenset(("source_path", "source_reference"))
 
 _MATERIAL_ATTRIBUTES = frozenset((
 	"ambient", "diffuse", "specular", "alpha", "shinines", "dTexFileName",
@@ -101,9 +105,6 @@ def _validate_input_geometry(mesh):
 	vertices = np.asarray(mesh.m_vertices)
 	if vertices.ndim != 2 or vertices.shape[1:] != (3,):
 		raise ValueError("mesh vertices must have shape (N, 3)")
-	unknown = sorted(set(mesh.__dict__) - _STANDARD_MESH_ATTRIBUTES)
-	if unknown:
-		raise ValueError("cannot safely preserve custom Mesh attributes: " + ", ".join(unknown))
 	polygons = []
 	for polygon_id, row in enumerate(mesh.getPolygons()):
 		polygon = np.asarray(row)
@@ -120,6 +121,14 @@ def _validate_input_geometry(mesh):
 		if faces.ndim != 2 or faces.shape[1:] != (3,) or len(faces) != len(polygons):
 			raise ValueError("legacy triangle connectivity must have shape (N, 3)")
 	return vertices, tuple(polygons)
+
+
+def _validate_custom_mesh_attributes(mesh):
+	"""Reject dynamic state for which detached output preservation is undefined."""
+	_validate_mesh_type(mesh)
+	unknown = sorted(set(mesh.__dict__) - _STANDARD_MESH_ATTRIBUTES)
+	if unknown:
+		raise ValueError("cannot safely preserve custom Mesh attributes: " + ", ".join(unknown))
 
 
 def _validate_mesh_type(mesh):
@@ -183,14 +192,17 @@ def _triangle_polygon_ids(mesh, polygon_count):
 
 def _copy_mesh_shell(mesh):
 	"""Copy standard object state without duplicating full geometry arrays."""
+	_validate_custom_mesh_attributes(mesh)
 	output = Mesh()
 	memo = {}
 	has_gpu_state = any(mesh._is_runtime_attribute(name) for name in mesh.__dict__)
 	for name, value in mesh.__dict__.items():
-		if name in ("_parent", "m_data", "m_animationTimer") or name in _OUTPUT_GEOMETRY_ATTRIBUTES:
+		if (name in ("_parent", "m_data", "m_animationTimer")
+				or name in _OUTPUT_GEOMETRY_ATTRIBUTES
+				or name in _SOURCE_REFERENCE_ATTRIBUTES):
 			continue
 		if mesh._is_runtime_attribute(name):
-			setattr(output, name, {} if name in ("uniform_locs", "wboit_uniform_locs") else None)
+			setattr(output, name, mesh._runtime_reset_value(name))
 		elif name == "initialized" and has_gpu_state:
 			setattr(output, name, False)
 		else:

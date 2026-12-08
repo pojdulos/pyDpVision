@@ -26,6 +26,8 @@ class BaseObject(QObject):
 		"vertex_vbo", "color_vbo", "t_vbo", "ebo", "vao", "texture",
 		"texture_id", "splat_vbo", "splat_hq_vbo", "_fast_vbo", "edge_vbo",
 		"_vbo", "_gpu_uploaded", "model_view_loc", "projection_loc",
+		"_last_is_transparent", "_shader_failed", "_frame_count", "_edge_program",
+		"_edge_uniforms", "_pending_texture_release",
 	}
 
 	def __init__(self, parent=None):
@@ -93,6 +95,19 @@ class BaseObject(QObject):
 		return (name in self._COPY_RUNTIME_ATTRIBUTES
 			or name.endswith(("_vbo", "_vao", "_shader")))
 
+	@staticmethod
+	def _runtime_reset_value(name):
+		"""Return a fresh safe default for one context-bound runtime field."""
+		if name in ("uniform_locs", "wboit_uniform_locs", "_edge_uniforms"):
+			return {}
+		if name == "_pending_texture_release":
+			return []
+		if name == "_frame_count":
+			return 0
+		if name == "_shader_failed":
+			return False
+		return None
+
 	@classmethod
 	def _reset_nested_runtime_state(cls, value, seen=None):
 		"""Reset GPU state in copied helper objects nested inside scene data."""
@@ -125,7 +140,7 @@ class BaseObject(QObject):
 		for name, item in list(attributes.items()):
 			if (name in cls._COPY_RUNTIME_ATTRIBUTES
 					or name.endswith(("_vbo", "_vao", "_shader"))):
-				setattr(value, name, {} if name in ("uniform_locs", "wboit_uniform_locs") else None)
+				setattr(value, name, cls._runtime_reset_value(name))
 			elif name == "initialized" and has_gpu_state:
 				setattr(value, name, False)
 			else:
@@ -146,7 +161,7 @@ class BaseObject(QObject):
 			if name in ("_parent", "m_data", "m_animationTimer"):
 				continue
 			if self._is_runtime_attribute(name):
-				setattr(clone, name, {} if name in ("uniform_locs", "wboit_uniform_locs") else None)
+				setattr(clone, name, self._runtime_reset_value(name))
 				continue
 			if name == "initialized" and any(
 				self._is_runtime_attribute(attr) for attr in self.__dict__

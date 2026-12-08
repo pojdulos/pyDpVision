@@ -26,6 +26,93 @@ def _rows(mesh):
 	return tuple(tuple(int(value) for value in polygon) for polygon in mesh.getPolygons())
 
 
+def test_meshops_accept_attributes_on_imported_scene_meshes(tmp_path):
+	"""Reproduce the standard importer metadata rejection seen in stage 0.27."""
+	from dpVision.parser import Parser
+	from dpVision.meshops import FaceConstraint, split_mesh_faces
+	import dpVision.parsers.parserOBJ
+
+	obj_path = tmp_path / "source.obj"
+	obj_path.write_text(
+		"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 8 8 8\nf 1 2 3\n",
+		encoding="utf-8",
+	)
+	mesh = Parser.load(str(obj_path))
+	assert isinstance(mesh, Mesh)
+	assert Parser.get_source_reference(mesh)["path"] == str(obj_path.resolve())
+	source_vertices = mesh.m_vertices.copy()
+	source_faces = mesh.m_faces.copy()
+	mesh._last_is_transparent = False
+	mesh.label = "imported source"
+	mesh.description = "imported triangle"
+	mesh.point_size = 3.5
+	mesh.b_renderSmooth = False
+	mesh._gpu_uploaded = True
+	mesh.vao = 123
+	mesh.uniform_locs = {"model": 7}
+	mesh._frame_count = 19
+	mesh._shader_failed = True
+	mesh._pending_texture_release = [456]
+	result = remove_unused_vertices(mesh)
+	assert result.mesh.label == mesh.label
+	assert result.mesh.description == mesh.description
+	assert result.mesh.point_size == mesh.point_size
+	assert result.mesh.b_renderSmooth is False
+	assert result.mesh._last_is_transparent is None
+	assert result.mesh._gpu_uploaded is False
+	assert result.mesh.vao is None
+	assert result.mesh.uniform_locs == {}
+	assert result.mesh._frame_count == 0
+	assert result.mesh._shader_failed is False
+	assert result.mesh._pending_texture_release == []
+	assert not hasattr(result.mesh, "source_path")
+	assert not hasattr(result.mesh, "source_reference")
+	assert Parser.get_source_reference(result.mesh) is None
+	assert len(result.mesh.m_vertices) == 3
+	assert len(mesh.m_vertices) == 4
+	assert np.array_equal(mesh.m_vertices, source_vertices)
+	assert np.array_equal(mesh.m_faces, source_faces)
+	mesh_result = split_mesh_faces(
+		mesh, [FaceConstraint(0, (.2, .2, 0), (.6, .1, 0))])
+	assert mesh_result.mesh.polygonCount() > mesh.polygonCount()
+	assert Parser.get_source_reference(mesh_result.mesh) is None
+	assert np.array_equal(mesh.m_vertices, source_vertices)
+	assert np.array_equal(mesh.m_faces, source_faces)
+	mesh.unsupported_payload = {"owner": object()}
+	from dpVision.meshops import intersect_meshes
+	assert intersect_meshes(mesh, mesh).contacts
+	with pytest.raises(ValueError, match="cannot safely preserve custom Mesh attributes"):
+		remove_unused_vertices(mesh)
+	del mesh.unsupported_payload
+
+
+def test_topology_modified_import_reloads_saved_output_geometry_in_atmdl(tmp_path):
+	from dpVision.parser import Parser
+	import dpVision.parsers.parserOBJ
+	from dpVision.parsers.parserATMDL import ParserATMDL, WriterATMDL
+
+	source_path = tmp_path / "source.obj"
+	source_path.write_text(
+		"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 8 8 8\nf 1 2 3\n",
+		encoding="utf-8",
+	)
+	mesh = Parser.load(str(source_path))
+	result = remove_unused_vertices(mesh).mesh
+	output_path = tmp_path / "modified.obj"
+	assert Parser.save(result, str(output_path))
+	assert Parser.get_source_reference(result)["path"] == str(output_path.resolve())
+	scene_path = tmp_path / "modified.atmdl"
+	assert WriterATMDL.save(result, str(scene_path))
+	reloaded = ParserATMDL.load(str(scene_path))
+	reloaded_meshes = [node for node in Parser._iter_source_tracked_objects(reloaded)
+		if isinstance(node, Mesh)]
+	assert len(reloaded_meshes) == 1
+	reloaded_mesh = reloaded_meshes[0]
+	assert reloaded_mesh.m_vertices.shape == (3, 3)
+	assert reloaded_mesh.polygonCount() == 1
+	assert not np.array_equal(reloaded_mesh.m_vertices, mesh.m_vertices)
+
+
 def test_extract_submesh_preserves_selected_source_order_maps_and_attributes():
 	mesh = _polygons(
 		[[0, 0, 0], [1, 0, 0], [0, 1, 0], [3, 0, 0], [4, 0, 0], [4, 1, 0],

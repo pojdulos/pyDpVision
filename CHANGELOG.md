@@ -2,6 +2,11 @@
 
 Public version numbering continues from the original 1.0.0 baseline.
 
+## [1.29.0] - Extend mesh subdivision, surface analysis and scripting
+
+- Add bidirectional surface overlap analysis, constrained local face splitting and topology-preserving nonmanifold subdivision.
+- Extend mesh operations to live scene objects and add script execution to the Python console.
+
 ## [1.24.0] - Introduce advanced mesh processing and intersection operations
 
 - Add height-field projection, plane clipping, planar hole filling and local mesh patching.

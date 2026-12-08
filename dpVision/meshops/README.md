@@ -44,6 +44,41 @@ is represented as `(min_vertex_id, max_vertex_id)`. Results are immutable
 dataclasses containing tuples, with edges and ID lists in deterministic sorted
 order unless an ordered boundary path is specified.
 
+### Scene object state and detached outputs
+
+Mesh operations accept standard state attached by the application after
+construction. Geometry and topology arrays are validated and remapped according
+to each operation's contract. Ordinary object properties, display preferences,
+materials and CPU texture images are copied by detached shell construction.
+Context-bound runtime state is reset using the existing `BaseObject` and `Mesh`
+copy lifecycle; OpenGL handles, cached render buffers, shader uniforms,
+`_last_is_transparent`, shader failure state, frame counters and pending texture
+release queues are not carried into a result.
+
+`Parser.load()` records a normalized `source_reference` and the compatibility
+field `source_path` for the file that supplied an object.
+`Parser.get_source_reference()` also consults those fields when ATMDL writes a
+scene shell. A topology-modified mesh therefore drops both fields when the
+detached result is created; it does not claim the original file still
+represents the result. The operation's source-ID maps and provenance remain
+available in its result. After explicitly saving the modified mesh to a new
+file through `Parser.save()`, the parser records that new file as the
+authoritative source reference, which ATMDL can safely use on a later save.
+
+| State | Origin and role | Detached output handling |
+| --- | --- | --- |
+| Vertices, source polygons, derived triangles, vertex/face colors and normals, UV data | `Mesh`, importers, and geometry operations; geometry- or topology-indexed | Validate and remap using the operation's attribute contract; unsupported or ambiguous populated layouts still fail. |
+| Labels, description, selection/lock state, visibility, render mode, materials, CPU texture image | `BaseObject`/`Mesh`, properties panels, and importers; persistent or ordinary scene preferences | Deep-copy as standard object state; do not copy the parent, children, or context-owned GPU texture object. |
+| Render buffers, GPU handles, shader/uniform caches, `_last_is_transparent`, `_shader_failed`, `_frame_count`, pending texture releases | `Mesh` rendering and lazy initialization; temporary context/runtime state | Reset to safe empty defaults; invalidate geometry-dependent caches. |
+| `source_path`, `source_reference` | `Parser.mark_loaded_from_path()` / `mark_saved_to_path()`; external persistence reference, not merely descriptive history | Accept on input, remove from topology-modified output. A later explicit save establishes a new authoritative reference. |
+| Other dynamic Mesh or material fields | External/custom code; semantics and mapping unknown | Output construction rejects them explicitly. Read-only analyses do not reject them solely because they cannot be copied. |
+
+This changes only shared input validation's handling of unrecognized object
+fields: geometry-only inspection can proceed, while operations that construct a
+detached output still reject unsupported dynamic state. Concatenation retains
+its documented all-policy rejection. No arbitrary attribute mapping is
+performed.
+
 ## Public API
 
 The package exports topology analysis, cleanup and extraction, spatial query, intersection,
@@ -122,6 +157,173 @@ print(result.report.discarded_attributes, result.report.discard_reasons)
 The output does not imply connectedness or manifoldness. Concatenation performs
 no geometric intersection checks and cannot establish that later bridging is
 valid; validate a proposed bridge explicitly before applying it.
+
+### Local face subdivision along constraints
+
+`split_mesh_faces(mesh, constraints, *, tolerance=None)` returns a detached
+`FaceSplitResult`. Each `FaceConstraint(triangle_id, start, end, identity=None,
+start_identity=None, end_identity=None)` uses a derived triangle ID from
+`Mesh.getTriangles()` and two mesh-local XYZ
+points. Endpoints must lie on the named triangle within tolerance. The default
+absolute distance tolerance is `1e-9 * mesh extent` (with the smallest positive
+float64 as a floor); source coordinates are converted once to a float64 working
+copy for geometric calculations, while output coordinates follow Mesh float32
+storage.
+No scene transform is inspected.
+
+The operation uses SciPy Delaunay triangulation and bounded local edge flips to
+recover noncrossing constraint and source-boundary edges. It supports interior
+and boundary endpoints and multiple segments in one triangle. Source-edge
+insertions are shared topologically and propagated to adjacent derived
+triangles. Unaffected source polygons are retained; affected source polygons,
+including quads, are represented by triangles matching their original derived
+fan surface. Vertex colors are linearly interpolated; vertex normals are
+linearly interpolated then normalized (zero remains zero). Derived-triangle
+face colors and normals follow their source triangle. Textured material
+resources, UVs, custom Mesh state, coplanar overlap, crossing or partially
+overlapping constraints, and numerically unresolved edge recovery are rejected
+or unsupported. Segment orientation predicates use a scale-derived float64
+roundoff threshold; physical association and endpoint classification use the
+caller distance tolerance with length-scaled area thresholds. Caller endpoint
+arrays are copied before plane projection or snapping. Every bounded endpoint
+projection/snap is reported with its input constraint and endpoint index.
+Barycentric edge and corner association uses the signed physical distance to
+each opposite edge, so elongated triangles do not reuse a single longest-edge
+scale for every endpoint feature.
+
+After constraint recovery, local triangles are checked against boundary edges
+derived from source-edge vertex IDs and inserted-vertex provenance. A triangle
+is considered for removal as a numerical boundary sliver only when all three
+local vertices belong to the same source boundary edge and its projected
+orientation magnitude is at most `64 * float64_epsilon * local_extent^2`.
+Removal is accepted only if every required point and constraint/boundary edge
+remains, no edge has incidence greater than two, and the exact expected source
+boundary is restored. This is not a general small-area filter; otherwise the
+triangulation is retained and rejected with a diagnostic naming the source
+derived triangle, local point count, boundary differences and overconnected
+edges.
+
+Local triangulation UV coordinates are constructed from vertex provenance:
+source vertices are projected into the source triangle frame, source-edge
+vertices are interpolated between the projected edge endpoints using their
+stored edge parameter, and source-triangle interior vertices use their stored
+barycentric coordinates. Before triangulation, each reconstructed point is
+checked against its actual pre-storage XYZ coordinate within a float64
+arithmetic bound. This changes only the local triangulation coordinates; output
+XYZ positions and final float32 storage checks are unchanged.
+
+`identity` identifies the constraint record and remains separate from endpoint
+identity. `start_identity` and `end_identity` optionally identify shared graph
+vertices across constraints in one subdivision call for one source mesh.
+Supported tokens are integers (excluding booleans), strings, bytes, and tuples
+recursively composed from those values. `None` means no identity and retains
+the conservative coordinate-only association behavior. Repeated identities
+must have coordinate spread no greater than the existing subdivision
+tolerance and must resolve to the same source feature: a source vertex ID, a
+sorted source-edge vertex-ID pair, or the same derived triangle ID for an
+interior point. The identity is not global and does not weld distinct source
+features. Reuse across incompatible source features or inconsistent
+coordinates is rejected. Coordinates are sorted and averaged in float64 to
+form an input-order-independent representative. Each original caller endpoint
+is retained for the existing final tolerance-plus-storage-rounding residual
+check. Distinct identities are never used to reconcile endpoints; coincident
+distinct explicit identities in one source triangle are rejected.
+
+Pair-specific intersection barycentrics should use the two intersection graph
+vertex IDs as `start_identity` and `end_identity`. This prevents independent
+barycentric reconstruction from reclassifying small float64 coordinate
+differences as distinct endpoints. The same graph ID may be shared across
+incident triangles only when each association resolves to the same source
+edge or vertex feature.
+
+Existing nonmanifold source edges are supported. If an edge has incidence
+multiplicity `d`, subdivision creates one shared ordered vertex chain and each
+chain edge retains exactly the same `d` incident source triangles, with their
+source-face provenance and local edge winding verified. Inserted points on a
+shared edge propagate to every incident derived triangle, including triangles
+without explicit constraints. New internal edges must have exactly two incident
+derived triangles from the same source derived triangle, with opposite edge
+directions. Output connected components must preserve complete source component
+membership through polygon provenance. This is subdivision only: no sheet
+pairing, separation, welding or repair is performed. Validation indexes source
+and output edge incidence once and checks chain correspondence; it does not
+infer preservation from global boundary or nonmanifold edge counts. For a quad,
+these checks use fixed-fan derived triangles for local subdivision while
+unaffected output polygon provenance remains authoritative.
+
+Each affected derived triangle is checked independently for positive area,
+source winding, containment, area conservation, use of every input point,
+required constraint and source-boundary edges, and one/two-edge incidence.
+Shared-edge subdivisions use common output IDs and preserve the complete local
+boundary chain. The assembled float32 Mesh is checked for newly introduced
+vertex collapse only among IDs sharing an affected derived triangle; unrelated
+coincident source vertices and components remain separate. Stored affected
+triangles are checked for zero/local-roundoff area and winding inversion, and
+their summed area error is bounded by accumulated per-vertex float32 rounding
+error at the source-face-local scale. Unchanged output triangles are not
+rejected based on a global model extent.
+
+Each inserted stored point is checked against its intended source-edge or
+source-triangle geometry. Its displacement allowance is the Euclidean norm of
+one float32 ULP per coordinate at that point, plus a float64 arithmetic
+roundoff allowance; source-edge distance and source-triangle plane/containment
+residuals use the same bound. The report diagnostics include the maximum
+observed inserted-point displacement and maximum one-ULP bound. Stored
+constraint endpoints must remain within the caller distance tolerance plus the
+endpoint's one-ULP storage bound. Caller tolerance and storage rounding remain
+separate. Geometry outside these bounds is rejected. Affected triangles whose
+minimum altitude is unresolved relative to the selected distance tolerance
+are rejected.
+
+The result includes original-to-output polygon ID tuples (one source polygon
+can map to several output triangles), output-to-source polygon
+and derived-triangle provenance, inserted-vertex provenance, constraint edge
+chains, affected polygons, area change and elapsed time. A chain is oriented
+from that input constraint's start to end; duplicate or reversed geometric
+constraints share recovery work while retaining one chain record per caller
+identity. Chains are verified against the edges belonging to their own source
+derived-triangle subdivision, and stored path vertices are checked against the
+associated segment using caller tolerance plus their local float32 ULP bound.
+The report diagnostics record every endpoint adjustment (including
+roundoff-scale edge-parameter coalescence), the maximum inserted-vertex storage
+displacement, and the maximum one-ULP bound. The final stored chain endpoints
+are checked against the original caller endpoints using caller tolerance plus
+the endpoint storage bound. `unique_constraint_count` counts unique
+undirected input segments. Tolerance-based endpoint projection and association
+are reported in diagnostics. `phase_seconds` reports source topology indexing,
+constraint association, shared-edge allocation/propagation, local
+triangulation, and output assembly/validation timing for repeatable profiling;
+these summed phase values exclude some function entry and report construction
+overhead and are diagnostic rather than a performance guarantee.
+The method does not split surfaces, remove geometry, perform Boolean
+operations, or certify universal robustness. The bounded edge-flip backend may
+reject valid difficult or near-degenerate PSLGs. General normalization of
+crossing segments, partial collinear overlaps and unresolved endpoint
+associations is not implemented. Local overlap validation and some constraint
+processing have quadratic complexity. Float32 storage limits detail at large
+coordinate offsets. UV and texture preservation are unsupported. Exact
+repeated caller coordinates on a shared edge are parameterized from the caller
+point when it lies within the existing edge-association tolerance; genuinely
+distinct nearby points remain subject to the existing ambiguous-insertion
+rejection. Difficult valid configurations can still fail explicitly during
+triangulation or constraint recovery. SciPy is already a project dependency;
+no dependency was added. The function signature, tolerance defaults and output
+model are unchanged. Backward compatibility: manifold inputs retain their
+prior behavior; meshes previously rejected solely due to an affected
+nonmanifold edge are now accepted only when the source-edge chain and
+provenance checks pass. The two endpoint-identity fields are optional and do
+not change callers that omit them. Configurations previously rejected because
+roundoff created a source-boundary sliver may now succeed only when
+source-edge provenance, the numerical area bound, all required edges and
+vertices, and exact boundary incidence jointly prove its removal safe; other
+cases remain rejected with expanded local topology diagnostics.
+
+```python
+from dpVision.meshops import FaceConstraint, split_mesh_faces
+
+result = split_mesh_faces(mesh, [FaceConstraint(0, (0.2, 0.2, 0), (0.6, 0.2, 0))])
+print(result.report.affected_source_polygons, result.report.constraint_edge_chains)
+```
 
 ### Submesh extraction and connected components
 
@@ -700,6 +902,93 @@ generated `experiment-results/mesh-spatial-0.13.0/spatial-demo.obj` in
 pyDpVision. It contains a non-planar source quad mesh and colored geometry for
 query points, closest points, their connecting segments, ray origins, and ray
 hits. The output is a development inspection artifact, not a GUI feature.
+
+### Coincident and near-coincident surface estimates
+
+`analyze_surface_overlap(mesh_a, mesh_b, *, distance_tolerance,
+normal_angle_tolerance_deg, sample_spacing, normal_mode="unoriented",
+transform_a=None, transform_b=None, max_samples=2_000_000)` returns
+`SurfaceOverlapResult` with independent A-to-B and B-to-A estimates. Tolerances
+and spacing use calculation-frame length units. Explicit affine transforms map
+each input to that frame; parent transforms are never inspected. Source meshes
+and attributes are not modified.
+
+Each transformed derived triangle receives the centroids of a complete regular
+triangle subdivision. The subdivision count is the ceiling of the longest edge
+over `sample_spacing` (at least one). The quadrature includes both upright and
+inverted subdivision cells, for exactly `n*n` samples. Every sample has weight
+`triangle_area / (n*n)`; weights sum to the analyzed area, including quads
+through their two derived triangles. The result reports the largest actual
+subdivision edge length for A-to-B and B-to-A. `max_samples` is a hard
+per-direction bound: required `n*n` counts are checked before sample arrays are
+allocated; exceeding the limit raises `MemoryError` without reducing the
+requested resolution. Sample generation is vectorized per triangle. Degenerate
+source triangles contribute no area or samples.
+
+Although empty surfaces are handled as having no area or correspondences, the
+analysis is bidirectional, so each nonempty input is also passed to
+`MeshSpatialIndex` as a target. Both meshes therefore must satisfy that index's
+input requirements, including having no zero-area or float32-collapsed derived
+triangles. Repeated-index triangles and invalid connectivity are rejected as
+well. No geometry is repaired.
+
+Every sample retains source derived-triangle and polygon IDs, position,
+barycentric coordinates, and area weight. The nearest-target result retains
+closest position, distance, target triangle and polygon IDs, and target
+barycentrics. A sample is accepted only when both distance and geometric
+triangle-normal angle pass. `unoriented` compares absolute normal alignment;
+`oriented` preserves winding direction. `distance_accepted` and
+`normal_accepted` are reported independently, with distance-only area and the
+area rejected by the normal criterion after passing distance. Per-triangle and
+per-polygon accepted area and continuous coverage fractions are available so
+selection thresholds can be changed without repeating spatial queries.
+Coverage fractions are clamped to `[0, 1]` to suppress negligible accumulation
+drift. Distance and angle summary tuples contain `(sample_count, minimum,
+area_weighted_mean, area_weighted_p95)` for finite hit samples.
+
+```python
+from dpVision.meshops import analyze_surface_overlap
+
+result = analyze_surface_overlap(
+    scan_a, scan_b, distance_tolerance=0.15,
+    normal_angle_tolerance_deg=12, sample_spacing=0.5,
+    normal_mode="unoriented",
+)
+print(result.a_to_b.overlap_fraction, result.b_to_a.overlap_fraction)
+print(result.a_to_b.polygon_coverage)
+```
+
+These are finite sampling estimates, not exact overlap areas. Boundary estimates
+depend on sample spacing; finite deterministic quadrature of boundary
+classifications need not converge monotonically. Face normals depend on each
+input tessellation. Open3D uses recentered float32 coordinates for closest-point
+queries. The reported precision warning compares the requested tolerance with
+a heuristic scale estimate; it is not a certified numerical error bound. A
+small reported distance is not proof of exact coincidence. At exactly zero
+normal-angle tolerance, a floating-point cross-product error bound recognizes
+arithmetic roundoff for parallel normals; it is not an added geometric angle
+tolerance. Nearest triangles can be ambiguous at edges, corners, duplicate
+surfaces, and equally close layers; correspondence is neither unique nor
+bijective. A-to-B and B-to-A accepted areas are separate directional estimates
+and must not be summed as an intersection area. Proximity does not establish
+that regions represent the same physical surface.
+
+The correction demonstration is run with `python dev/mesh_surface_overlap_demo.py`
+and writes separately under
+`experiment-results/mesh-surface-overlap-0.25.0-review-correction/`, preserving
+the earlier demonstration directory. It retains the prior catalogue and adds
+an oblique non-aligned planar convergence experiment with an analytical exact
+overlap area, a separately reported distance-boundary band contribution, four
+spacings, triangulation and winding comparisons, directional absolute and
+relative errors, counts, effective spacings, and phase timings. Proximity-area
+estimates are reported separately from the exact geometric overlap area.
+Accepted/distance-rejected/normal-rejected sample positions for partial planar,
+non-aligned planar and transverse cases are exported as colored PLY point
+clouds and reload through `ParserPLY`. The colors are green accepted, red
+distance rejected, and orange normal rejected. The blue-yellow-red mesh colors
+encode zero, partial, and full polygon coverage. Vertex-color interpolation
+can blur polygon boundaries and is not an exact overlap boundary. Selected
+meshes contain whole source polygons only.
 
 ## Mesh-plane intersection
 

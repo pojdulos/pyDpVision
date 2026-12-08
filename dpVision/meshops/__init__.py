@@ -32,6 +32,12 @@ from .patching import (
 from .concatenation import (
 	MeshConcatenationReport, MeshConcatenationResult, concatenate_meshes,
 )
+from .surface_overlap import (
+	SurfaceOverlapDirection, SurfaceOverlapResult, analyze_surface_overlap,
+)
+from .face_splitting import (
+	FaceConstraint, FaceSplitReport, FaceSplitResult, split_mesh_faces,
+)
 
 __all__ = [
 	"BoundaryBranch", "BoundaryChain", "MeshDiagnostics", "MeshTopology",
@@ -52,4 +58,6 @@ __all__ = [
 	"propose_boundary_patch", "validate_boundary_patch", "apply_boundary_patch",
 	"propose_boundary_bridge",
 	"MeshConcatenationReport", "MeshConcatenationResult", "concatenate_meshes",
+	"SurfaceOverlapDirection", "SurfaceOverlapResult", "analyze_surface_overlap",
+	"FaceConstraint", "FaceSplitReport", "FaceSplitResult", "split_mesh_faces",
 ]

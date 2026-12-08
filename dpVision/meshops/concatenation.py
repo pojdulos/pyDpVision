@@ -7,7 +7,9 @@ import numpy as np
 from PyQt5.QtGui import QImage
 
 from dpVision.mesh import Mesh
-from .operations import _validate_input_geometry, _validate_input_mesh
+from .operations import (
+	_validate_custom_mesh_attributes, _validate_input_geometry, _validate_input_mesh,
+)
 
 
 @dataclass(frozen=True)
@@ -61,6 +63,8 @@ def concatenate_meshes(meshes, *, transforms=None, attribute_policy="strict"):
 	meshes = tuple(meshes)
 	if len(meshes) < 2:
 		raise ValueError("at least two source meshes are required")
+	for mesh in meshes:
+		_validate_custom_mesh_attributes(mesh)
 	if transforms is None:
 		matrices = tuple(np.eye(4, dtype=np.float64) for _ in meshes)
 	else:

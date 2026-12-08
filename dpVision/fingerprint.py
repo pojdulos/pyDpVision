@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import enum
 import hashlib
+import json
 import os
 import struct
 import stat
@@ -18,7 +19,11 @@ from pathlib import Path
 import numpy as np
 
 
-FINGERPRINT_ENCODING_VERSION = "object-content-v1"
+# Version 2 changes Mesh's class-owned exclusions to omit renderer diagnostics.
+# Version 3 adds deterministic encoding for pydicom datasets retained by volumes.
+# Version 4 makes generic DICOM dataset encoding complete and narrows exclusions
+# to the Volumetric external-content projection.
+FINGERPRINT_ENCODING_VERSION = "object-content-v4"
 _CHUNK_BYTES = 1024 * 1024
 
 
@@ -248,7 +253,8 @@ def _class_exclusions(cls) -> frozenset[str]:
     return frozenset(excluded)
 
 
-def _encode(value, digest, active: set[int], path: str) -> None:
+def _encode(value, digest, active: set[int], path: str,
+            dicom_exclusions: frozenset[int] = frozenset()) -> None:
     typ = type(value)
     if callable(value):
         raise FingerprintUnsupported(f"{path}: callable behavior requires an explicit adapter")
@@ -273,7 +279,7 @@ def _encode(value, digest, active: set[int], path: str) -> None:
         if typ.__module__ != "builtins" and not isinstance(value.value, (str, int, float, bytes, bool, type(None))):
             raise FingerprintUnsupported(f"{path}: enum value needs an explicit adapter")
         _frame(digest, b"enum-type", _type_name(typ))
-        _encode(value.value, digest, active, path + ".value")
+        _encode(value.value, digest, active, path + ".value", dicom_exclusions)
     elif isinstance(value, np.generic):
         if typ is not value.dtype.type or not _dtype_supported(value.dtype):
             raise FingerprintUnsupported(f"{path}: unsupported NumPy scalar representation")
@@ -294,7 +300,7 @@ def _encode(value, digest, active: set[int], path: str) -> None:
         active.add(oid)
         _frame(digest, typ.__name__.encode("ascii"), struct.pack(">Q", len(value)))
         for index, item in enumerate(value):
-            _encode(item, digest, active, f"{path}[{index}]")
+            _encode(item, digest, active, f"{path}[{index}]", dicom_exclusions)
         active.remove(oid)
     elif typ is dict:
         oid = id(value)
@@ -307,7 +313,7 @@ def _encode(value, digest, active: set[int], path: str) -> None:
         _frame(digest, b"dict", struct.pack(">Q", len(keys)))
         for key in keys:
             _frame(digest, b"dict-key", key.encode("utf-8"))
-            _encode(value[key], digest, active, f"{path}[{key!r}]")
+            _encode(value[key], digest, active, f"{path}[{key!r}]", dicom_exclusions)
         active.remove(oid)
     elif typ in (set, frozenset):
         # Canonical element digests remove iteration order and ignore aliasing.
@@ -321,6 +327,18 @@ def _encode(value, digest, active: set[int], path: str) -> None:
             _frame(digest, b"set-item", item_digest)
     elif isinstance(value, (list, tuple, dict, set, frozenset)):
         raise FingerprintUnsupported(f"{path}: container subclass requires an explicit adapter")
+    elif typ.__module__.startswith("pydicom."):
+        try:
+            from pydicom.dataset import Dataset
+        except ImportError as error:
+            raise FingerprintUnsupported(
+                "pydicom is unavailable for DICOM dataset content"
+            ) from error
+        if isinstance(value, Dataset):
+            _frame(digest, b"pydicom-dataset-type", _type_name(typ))
+            _encode_dicom_dataset(value, digest, active, path, dicom_exclusions)
+        else:
+            _encode_object(value, digest, active, path)
     elif typ.__module__ == "scipy.spatial.transform._rotation" and typ.__name__ == "Rotation":
         _frame(digest, b"scipy-rotation-quaternion-f64", np.asarray(value.as_quat(), dtype="<f8").tobytes())
     else:
@@ -346,7 +364,8 @@ def _encode(value, digest, active: set[int], path: str) -> None:
             _encode_object(value, digest, active, path)
 
 
-def _encode_object_fields(value, digest, active: set[int], path: str, fields=None) -> None:
+def _encode_object_fields(value, digest, active: set[int], path: str, fields=None,
+                          dicom_exclusions_by_field=None) -> None:
     oid = id(value)
     if oid in active:
         raise FingerprintUnsupported(f"{path}: cyclic object reference")
@@ -363,7 +382,8 @@ def _encode_object_fields(value, digest, active: set[int], path: str, fields=Non
     _frame(digest, b"field-count", struct.pack(">Q", len(names)))
     for name in names:
         _frame(digest, b"field-name", name.encode("utf-8"))
-        _encode(attributes[name], digest, active, f"{path}.{name}")
+        exclusions = (dicom_exclusions_by_field or {}).get(name, frozenset())
+        _encode(attributes[name], digest, active, f"{path}.{name}", exclusions)
     active.remove(oid)
 
 
@@ -372,6 +392,45 @@ def _encode_object(value, digest, active: set[int], path: str) -> None:
     # are handled above. Slots and a verified plain instance dictionary are
     # encoded together for ordinary Python objects.
     _encode_object_fields(value, digest, active, path)
+
+
+def _encode_dicom_dataset(value, digest, active: set[int], path: str,
+                          excluded_tags: frozenset[int] = frozenset()) -> None:
+    """Encode DICOM elements while ignoring FileDataset runtime file handles."""
+    oid = id(value)
+    if oid in active:
+        raise FingerprintUnsupported(f"{path}: cyclic DICOM dataset")
+    active.add(oid)
+    elements = [element for element in value if int(element.tag) not in excluded_tags]
+    _frame(digest, b"pydicom-dataset-element-count", struct.pack(">Q", len(elements)))
+    for element in sorted(elements, key=lambda item: int(item.tag)):
+        _frame(digest, b"pydicom-tag", int(element.tag).to_bytes(4, "big"))
+        _frame(digest, b"pydicom-vr", element.VR.encode("ascii"))
+        def bulk_digest(bulk_element):
+            raw = bulk_element.value
+            if not isinstance(raw, (bytes, bytearray, memoryview)):
+                raise FingerprintUnsupported(
+                    f"{path}: unsupported DICOM bulk value for tag {int(bulk_element.tag):08X}"
+                )
+            return "sha256:" + hashlib.sha256(raw).hexdigest()
+        try:
+            encoded = json.dumps(
+                element.to_json_dict(bulk_digest, 0), ensure_ascii=True,
+                sort_keys=True, separators=(",", ":"),
+            ).encode("ascii")
+        except FingerprintUnsupported:
+            raise
+        except Exception:
+            # pydicom exceptions may include the element's value; keep the
+            # diagnostic limited to the public tag and VR.
+            raise FingerprintUnsupported(
+                f"{path}: unsupported DICOM value for tag {int(element.tag):08X} ({element.VR})"
+            ) from None
+        _frame(digest, b"pydicom-element-json", encoded)
+    file_meta = getattr(value, "file_meta", None)
+    if file_meta is not None:
+        _encode_dicom_dataset(file_meta, digest, active, path + ".file_meta", excluded_tags)
+    active.remove(oid)
 
 
 def _fingerprint(encode, *, scope="object", projection_fields=None) -> FingerprintResult:
@@ -402,6 +461,52 @@ def content_fingerprint(obj) -> FingerprintResult:
         return FingerprintResult(FingerprintStatus.UNSUPPORTED,
                                  reason="TypeError: object has no supported instance state")
     return _fingerprint(lambda digest: _encode(obj, digest, set(), "$object"), scope="object")
+
+
+def external_content_fingerprint(obj) -> FingerprintResult:
+    """Fingerprint content represented by an external asset for this object.
+
+    Classes may declare presentation or derived fields in
+    ``_EXTERNAL_FINGERPRINT_EXCLUSIONS``. The ordinary object fingerprint
+    remains complete and continues to include those fields.
+    """
+    excluded = set(_class_exclusions(type(obj)))
+    for base in reversed(type(obj).__mro__):
+        excluded.update(base.__dict__.get("_EXTERNAL_FINGERPRINT_EXCLUSIONS", ()))
+    if getattr(obj, "_dicom_generated_headers", False):
+        excluded.add("_dicom_original_datasets")
+        excluded.add("_dicom_generated_headers")
+    if not excluded:
+        return content_fingerprint(obj)
+    try:
+        attributes = _instance_attributes(obj)
+        fields = tuple(sorted(name for name in attributes if name not in excluded))
+    except Exception as error:
+        return FingerprintResult(
+            FingerprintStatus.UNSUPPORTED,
+            reason=f"{type(error).__name__}: {error}", scope="external-object")
+    dicom_exclusions_by_field = {}
+    for base in reversed(type(obj).__mro__):
+        tags = base.__dict__.get("_EXTERNAL_DICOM_TAG_EXCLUSIONS", ())
+        if tags:
+            exclusions = set(tags)
+            overrides = attributes.get("_dicom_metadata_overrides", {})
+            if isinstance(overrides, dict) and overrides:
+                try:
+                    from pydicom.datadict import tag_for_keyword
+                    exclusions.update(
+                        int(tag) for keyword in overrides
+                        if (tag := tag_for_keyword(keyword)) is not None
+                    )
+                except ImportError:
+                    pass
+            dicom_exclusions_by_field["_dicom_original_datasets"] = frozenset(exclusions)
+    if dicom_exclusions_by_field and "_dicom_original_datasets" not in fields:
+        dicom_exclusions_by_field.clear()
+    return _fingerprint(lambda digest: _encode_object_fields(
+        obj, digest, set(), "$external-object", fields=fields,
+        dicom_exclusions_by_field=dicom_exclusions_by_field),
+        scope="external-object")
 
 
 def projected_fingerprint(obj, *, object_type: type, fields) -> FingerprintResult:
@@ -454,12 +559,6 @@ def record_saved_content(obj, result: FingerprintResult, *, kind=SavedContentKin
     This does not run after generic saves automatically. External records need
     at least one path to make later file-existence checks possible.
     """
-    if (not isinstance(result, FingerprintResult) or not result.supported
-            or result.encoding_version != FINGERPRINT_ENCODING_VERSION
-            or result.scope != "object"
-            or not isinstance(result.digest, str) or len(result.digest) != 64
-            or any(char not in "0123456789abcdef" for char in result.digest)):
-        return False
     if isinstance(kind, str):
         try:
             kind = SavedContentKind(kind.lower())
@@ -467,6 +566,13 @@ def record_saved_content(obj, result: FingerprintResult, *, kind=SavedContentKin
             raise ValueError("kind must be 'scene' or 'external'") from None
     if not isinstance(kind, SavedContentKind):
         raise TypeError("kind must be SavedContentKind")
+    if (not isinstance(result, FingerprintResult) or not result.supported
+            or result.encoding_version != FINGERPRINT_ENCODING_VERSION
+            or result.scope not in ({"object"} if kind is SavedContentKind.SCENE
+                                    else {"object", "external-object"})
+            or not isinstance(result.digest, str) or len(result.digest) != 64
+            or any(char not in "0123456789abcdef" for char in result.digest)):
+        return False
     normalized_paths = _normalize_paths(paths)
     if kind is SavedContentKind.EXTERNAL and not normalized_paths:
         return False
@@ -494,7 +600,7 @@ def clear_saved_content(obj, *, kind=None) -> None:
     obj._saved_content_baselines = baselines
 
 
-def saved_content_state(obj, *, kind=SavedContentKind.SCENE) -> SavedContentState:
+def saved_content_diagnostic(obj, *, kind=SavedContentKind.SCENE):
     """Compare current content with one saved representation conservatively.
 
     An external object with neither a baseline nor a parser source reference is
@@ -509,31 +615,44 @@ def saved_content_state(obj, *, kind=SavedContentKind.SCENE) -> SavedContentStat
     baseline = baselines.get(kind.value) if isinstance(baselines, dict) else None
     if baseline is None:
         if kind is not SavedContentKind.EXTERNAL:
-            return SavedContentState.UNKNOWN
+            return SavedContentState.UNKNOWN, "No verified scene-content baseline exists."
         try:
             from .parser import Parser
             has_source = Parser.get_source_reference(obj) is not None
         except Exception:
-            return SavedContentState.UNKNOWN
-        return SavedContentState.UNKNOWN if has_source else SavedContentState.NEW
+            return SavedContentState.UNKNOWN, "Source reference could not be inspected."
+        if has_source:
+            return SavedContentState.UNKNOWN, "External source has no valid saved-content baseline."
+        return SavedContentState.NEW, "No external representation has been saved."
     if not isinstance(baseline, _SavedBaseline) or baseline.kind is not kind:
-        return SavedContentState.UNKNOWN
+        return SavedContentState.UNKNOWN, "Saved-content baseline is invalid."
     if baseline.encoding_version != FINGERPRINT_ENCODING_VERSION:
-        return SavedContentState.UNKNOWN
+        return SavedContentState.UNKNOWN, (
+            f"Fingerprint encoding mismatch: baseline uses {baseline.encoding_version}; "
+            f"current encoding is {FINGERPRINT_ENCODING_VERSION}."
+        )
     if kind is SavedContentKind.EXTERNAL and not baseline.file_stats:
-        return SavedContentState.UNKNOWN
+        return SavedContentState.UNKNOWN, "External baseline has no file evidence."
     if kind is SavedContentKind.EXTERNAL:
         try:
             current_stats = _capture_file_stats(tuple(item[0] for item in baseline.file_stats))
-        except (OSError, ValueError):
-            return SavedContentState.UNKNOWN
+        except (OSError, ValueError) as error:
+            return SavedContentState.UNKNOWN, f"External file evidence is unavailable: {error}"
         if current_stats != baseline.file_stats:
-            return SavedContentState.UNKNOWN
+            return SavedContentState.UNKNOWN, "External file evidence changed since baseline registration."
     if baseline.scope == "object":
         current = content_fingerprint(obj)
+    elif baseline.scope == "external-object" and kind is SavedContentKind.EXTERNAL:
+        current = obj.external_content_fingerprint()
     else:
-        return SavedContentState.UNKNOWN
+        return SavedContentState.UNKNOWN, f"Unsupported saved-content scope: {baseline.scope}."
     if not current.supported:
-        return SavedContentState.UNKNOWN
-    return (SavedContentState.CLEAN if current.digest == baseline.digest
-            else SavedContentState.MODIFIED)
+        return SavedContentState.UNKNOWN, current.reason or "Fingerprint content is unsupported."
+    if current.digest == baseline.digest:
+        return SavedContentState.CLEAN, None
+    return SavedContentState.MODIFIED, "Current content digest differs from the saved baseline."
+
+
+def saved_content_state(obj, *, kind=SavedContentKind.SCENE) -> SavedContentState:
+    """Return only the saved-content state from its diagnostic evaluation."""
+    return saved_content_diagnostic(obj, kind=kind)[0]

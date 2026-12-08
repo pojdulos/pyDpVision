@@ -2,6 +2,12 @@
 
 Public version numbering continues from the original 1.0.0 baseline.
 
+## [1.66.0] - Introduce multiview visualization and advanced camera navigation
+
+- Add camera-relative navigation, WBOIT resource lifecycle management and a production multiview layout with orthographic and 3D views.
+- Improve object-content fingerprints, external persistence and save confirmation.
+- Add observer-centric navigation, scanner and workspace viewpoints, and consistent display-unit changes.
+
 ## [1.60.0] - Introduce robust workspace persistence and object change detection
 
 - Improve ATMDL/DPW saving, legacy compatibility and parsing context.

@@ -46,6 +46,31 @@ class SliceMetadata():
 		return self.__str__()
 	
 class Volumetric(Object):
+	# DICOM header values below are regenerated from voxel data, slice geometry,
+	# or other Volumetric fields by the DICOM writer. Derived-series description
+	# tags are also writer-owned. This projection applies only to retained source
+	# datasets; standalone Dataset fingerprints remain complete.
+	_EXTERNAL_DICOM_TAG_EXCLUSIONS = frozenset({
+		0x00020000, 0x00020003, 0x00080018, 0x00180050,
+		0x00080008, 0x0008103E, 0x00082111,
+		0x00180088, 0x00181120, 0x0020000E, 0x00200013,
+		0x00200032, 0x00200037, 0x00201041, 0x00280010,
+		0x00280011, 0x00280030, 0x00281052, 0x00281053,
+		0x7FE00010,
+	})
+
+	# These values affect display or derived bounds, but are not written to the
+	# DICOM/NRRD voxel representation. Full scene fingerprints still include them.
+	_EXTERNAL_FINGERPRINT_EXCLUSIONS = frozenset({
+		"m_min", "m_max", "m_minDisplWin", "m_maxDisplWin", "m_minSlice",
+		"m_maxSlice", "m_minRow", "m_maxRow", "m_minColumn", "m_maxColumn",
+		"i", "m_filters", "m_fcolors", "m_fastDraw", "m_renderBoxes",
+		"m_renderSplats", "m_splat_transparent", "m_splat_scale", "m_splat_tint",
+		"m_splat_additive", "m_splat_depth_prepass", "m_splat_depth_cutoff",
+		"m_splat_hq_sort", "m_wboit_alpha_scale", "m_wboit_alpha_gamma",
+		"m_wboit_alpha_cutoff", "m_wboit_front_weight",
+	})
+
 	_FINGERPRINT_EXCLUSIONS = frozenset({
 		# Object.m_data stores children; voxel content is m_volume.
 		"m_data", "v_vbo", "shader_program", "splat_hq_shader", "splat_shader",
@@ -114,6 +139,7 @@ class Volumetric(Object):
 		# Keep only the selected source headers; export regenerates pixels and
 		# geometry because this is explicitly marked as a derived volume.
 		result._dicom_original_datasets = copy.deepcopy(self._dicom_original_datasets[z0:z1+1])
+		result._dicom_generated_headers = self._dicom_generated_headers
 		result.m_dicom_files = []
 		result.adjustMinMax()
 		for name in ('m_minDisplWin', 'm_maxDisplWin', 'm_filters', 'm_fcolors',
@@ -126,6 +152,9 @@ class Volumetric(Object):
 		super( Volumetric, self ).__init__( parent )
 		self.m_dicom_files = []
 		self._dicom_original_datasets = []
+		# Generated headers are an export cache; voxel data and metadata overrides
+		# carry their content until an input DICOM series is loaded.
+		self._dicom_generated_headers = True
 		self._dicom_metadata_overrides = {}
 		self._dicom_metadata_modified = False
 		self._dicom_geometry_modified = False
@@ -198,6 +227,7 @@ class Volumetric(Object):
 		if other is None:
 			self.m_dicom_files = []
 			self._dicom_original_datasets = []
+			self._dicom_generated_headers = True
 			self._dicom_metadata_overrides = {}
 			self._dicom_metadata_modified = False
 			self._dicom_geometry_modified = False
@@ -205,6 +235,7 @@ class Volumetric(Object):
 			return
 
 		self.m_dicom_files = list(getattr(other, "m_dicom_files", []))
+		self._dicom_generated_headers = bool(getattr(other, "_dicom_generated_headers", False))
 		source_datasets = getattr(other, "_dicom_original_datasets", [])
 		if preserve_original_tags is False:
 			source_datasets = []

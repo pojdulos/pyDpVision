@@ -185,6 +185,7 @@ class ParserDICOM(Parser):
 		dicom_paths = [Parser._normalize_path(item[1]) for item in dicom_items]
 
 		volum.set_original_dicom_series(dicom_files, dicom_paths, preserve_original_tags=True)
+		volum._dicom_generated_headers = False
 		Parser.set_source_reference(volum, {"kind": "dicom_series", "files": dicom_paths})
 		volum.m_volume = np.stack([ParserDICOM.convert_to_HU(file) for file in dicom_files])
 		

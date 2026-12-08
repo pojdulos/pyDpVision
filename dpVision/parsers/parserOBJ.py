@@ -497,8 +497,12 @@ class ParserOBJ(ThreadedParser):
 			with open(obj_path, 'r', encoding='utf-8', errors='replace') as source:
 				mtl_files = []
 				for line in source:
-					directive = shlex.split(line.partition('#')[0])
-					if directive and directive[0] == 'mtllib':
+					# Large OBJ files mostly contain vertex and face records. Avoid
+					# shell-tokenizing every line when only material references matter.
+					candidate = line.lstrip()
+					if (candidate.startswith('mtllib') and len(candidate) > 6
+							and candidate[6].isspace()):
+						directive = shlex.split(candidate.partition('#')[0])
 						mtl_files.extend(directive[1:])
 		except (OSError, ValueError, TypeError):
 			return tuple(paths), False

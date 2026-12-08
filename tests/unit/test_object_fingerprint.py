@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import replace
 import os
 import subprocess
 import sys
@@ -157,6 +158,22 @@ def test_new_fields_are_included_unless_class_declares_them_technical():
     cloud.research_measurement = [1, 2, 3]
     after = digest(cloud)
     assert after != before
+
+
+def test_mesh_transparency_observation_is_renderer_state_not_content(tmp_path):
+    from dpVision.fingerprint import FINGERPRINT_ENCODING_VERSION
+    from dpVision import Parser
+    source = tmp_path / "mesh-transparency.obj"
+    source.write_text(
+        "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", encoding="utf-8")
+    loaded = Parser.load(str(source))
+    assert loaded.saved_content_state(kind="external") is SavedContentState.CLEAN
+    before = loaded.content_fingerprint()
+    assert before.encoding_version == FINGERPRINT_ENCODING_VERSION
+    assert loaded.is_transparent is False
+    after = loaded.content_fingerprint()
+    assert after.digest == before.digest
+    assert loaded.saved_content_state(kind="external") is SavedContentState.CLEAN
 
 
 def test_numpy_logical_content_dtype_shape_and_in_place_mutations():
@@ -410,6 +427,19 @@ def test_saved_content_states_never_call_unsupported_content_clean(tmp_path):
     assert cloud.saved_content_state(kind="external") is SavedContentState.UNKNOWN
 
 
+def test_baseline_from_previous_fingerprint_encoding_is_unknown(tmp_path):
+    cloud = PointCloud()
+    path = tmp_path / "representation.ply"
+    path.write_bytes(b"valid source evidence")
+    result = cloud.content_fingerprint()
+    assert cloud.record_saved_content_fingerprint(
+        result, kind=SavedContentKind.EXTERNAL, paths=path)
+    baseline = cloud._saved_content_baselines["external"]
+    cloud._saved_content_baselines["external"] = replace(
+        baseline, encoding_version="object-content-v1")
+    assert cloud.saved_content_state(kind=SavedContentKind.EXTERNAL) is SavedContentState.UNKNOWN
+
+
 def test_payload_saved_state_uses_its_explicit_projection(tmp_path):
     cloud = PointCloud()
     cloud.m_vertices = np.asarray([[1, 2, 3]], dtype=np.float32)
@@ -492,3 +522,75 @@ def test_unsupported_fingerprint_cannot_be_recorded_as_a_baseline():
     assert not result.supported
     assert not cloud.record_saved_content_fingerprint(result)
     assert cloud.saved_content_state() is SavedContentState.UNKNOWN
+
+
+def test_standalone_pydicom_dataset_fingerprint_includes_all_tags_and_bulk_data():
+    """Generic DICOM fingerprints include writer-derived and bulk elements."""
+    pytest.importorskip("pydicom")
+    from pydicom.dataset import Dataset
+
+    dataset = Dataset()
+    dataset.PatientName = "Example^Patient"
+    dataset.ImagePositionPatient = [0, 0, 0]
+    dataset.PixelData = b"first-pixel-payload"
+    baseline = fingerprint_value(dataset)
+    assert baseline.supported
+
+    dataset.ImagePositionPatient = [0, 0, 1]
+    assert fingerprint_value(dataset).digest != baseline.digest
+    dataset.ImagePositionPatient = [0, 0, 0]
+    assert fingerprint_value(dataset).digest == baseline.digest
+    dataset.PixelData = b"other-pixel-payload"
+    assert fingerprint_value(dataset).digest != baseline.digest
+
+
+def test_standalone_pydicom_fingerprint_keeps_tags_formerly_excluded():
+    """Tags excluded only by Volumetric projections remain generic content."""
+    pytest.importorskip("pydicom")
+    from pydicom.dataset import Dataset
+
+    dataset = Dataset()
+    dataset.PatientID = "ID-1"
+    first = fingerprint_value(dataset)
+    dataset.InstanceNumber = 1
+    second = fingerprint_value(dataset)
+    assert first.supported and second.supported
+    assert first.digest != second.digest
+
+
+def test_pydicom_fingerprint_failure_reason_does_not_expose_element_values(monkeypatch):
+    """Fingerprint diagnostics identify a DICOM tag without echoing its value."""
+    pytest.importorskip("pydicom")
+    from pydicom.dataelem import DataElement
+    from pydicom.dataset import Dataset
+
+    dataset = Dataset()
+    dataset.PatientName = "Sensitive^Example"
+
+    def fail_with_value(self, *_args, **_kwargs):
+        raise ValueError(str(self.value))
+
+    monkeypatch.setattr(DataElement, "to_json_dict", fail_with_value)
+    result = fingerprint_value(dataset)
+    assert not result.supported
+    assert "Sensitive^Example" not in result.reason
+    assert "00100010" in result.reason
+
+
+def test_pydicom_fingerprint_failure_reason_does_not_expose_element_values(monkeypatch):
+    """Fingerprint diagnostics identify a DICOM tag without echoing its value."""
+    pytest.importorskip("pydicom")
+    from pydicom.dataelem import DataElement
+    from pydicom.dataset import Dataset
+
+    dataset = Dataset()
+    dataset.PatientName = "Sensitive^Example"
+
+    def fail_with_value(self, *_args, **_kwargs):
+        raise ValueError(str(self.value))
+
+    monkeypatch.setattr(DataElement, "to_json_dict", fail_with_value)
+    result = fingerprint_value(dataset)
+    assert not result.supported
+    assert "Sensitive^Example" not in result.reason
+    assert "00100010" in result.reason

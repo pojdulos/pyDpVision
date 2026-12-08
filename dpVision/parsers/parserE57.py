@@ -70,14 +70,24 @@ def _build_objects_from_npz(npz_path):
 
         if obj is not None:
             obj.label = scan_label
+            obj.e57_pose_present = bool(meta.get('pose_present', False))
+            if isinstance(obj, PointCloud):
+                # read_scan(transform=False) leaves points in scan-local coordinates;
+                # their local acquisition origin is known even without an external pose.
+                obj.e57_acquisition_origin = np.zeros(3, dtype=np.float64)
+                obj.e57_acquisition_origin_known = True
 
             scan_tra = Transform()
             scan_tra.label = scan_label
-            if 'pose_matrix' in meta:
-                pose_4x4 = np.array(meta['pose_matrix'], dtype=np.float64).reshape(4, 4)
-                obj.pose_matrix = pose_4x4.copy()   # oryginał do celów obliczeniowych
-                # Forward pose [R|t]: P_global = R @ P_local + t
-                scan_tra.fromNumPy(pose_4x4)
+            pose_4x4 = np.array(meta.get('pose_matrix', np.eye(4)), dtype=np.float64).reshape(4, 4)
+            obj.pose_matrix = pose_4x4.copy()  # Original E57 pose remains in meters.
+            # E57 scan coordinates and pose translations are meters, while Workspace
+            # object coordinates are millimeters. Apply the conversion in this
+            # existing per-scan Transform without copying the large geometry arrays.
+            pose_workspace = pose_4x4.copy()
+            pose_workspace[:3, :3] *= 1000.0
+            pose_workspace[:3, 3] *= 1000.0
+            scan_tra.fromNumPy(pose_workspace)
             scan_tra.addChild(obj)
             root.addChild(scan_tra)
 
@@ -364,5 +374,3 @@ class ParserE57(Parser):
         return False
 
 ParserE57.regParser()
-
-

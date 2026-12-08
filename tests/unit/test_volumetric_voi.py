@@ -78,10 +78,12 @@ def test_fast_splat_sampling_stays_inside_voi():
 
 def test_properties_and_preview_share_bounds_and_copy_parent(app, monkeypatch):
 	volume = make_volume()
+	before_properties = volume.content_fingerprint()
 	parent = Transform()
 	parent.addChild(volume)
 	panel = PropVolumetric(volume)
 	panel.updateProperties()
+	assert volume.content_fingerprint().digest == before_properties.digest
 	preview = DialogVolumetricPreview(volume)
 	assert panel.voi_controls.bounds_spins[0][0].maximum() == 119
 	panel.voi_controls.bounds_spins[0][0].setValue(101)

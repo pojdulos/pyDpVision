@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import copy
+import logging
 import os
 from .fingerprint import FingerprintStatus
 from .parser import Parser
 
+logger = logging.getLogger(__name__)
 
-def _representation_paths(obj):
+
+def _representation_paths(obj, *, discovered_paths=None):
 	paths = []
 	ref = Parser.get_source_reference(obj)
 	if ref:
@@ -18,7 +21,11 @@ def _representation_paths(obj):
 			# owned by the objects they reference.
 			if parser_cls is None or not getattr(parser_cls, "is_scene_document_parser", False):
 				paths.append(ref["path"])
-			if parser_cls is not None and not getattr(parser_cls, "is_scene_document_parser", False):
+			if (discovered_paths is not None
+					and parser_cls is not None
+					and not getattr(parser_cls, "is_scene_document_parser", False)):
+				paths.extend(discovered_paths)
+			elif parser_cls is not None and not getattr(parser_cls, "is_scene_document_parser", False):
 				try:
 					representation = parser_cls.get_representation_paths(obj, ref["path"])
 					if representation:
@@ -37,35 +44,51 @@ def _representation_paths(obj):
 def record_loaded_external_baseline(obj):
 	"""Record a full-content baseline only when all referenced files exist."""
 	ref = Parser.get_source_reference(obj)
+	def failed(reason):
+		logger.debug(
+			"External baseline registration failed label=%r type=%s id=%#x reason=%s source=%r",
+			getattr(obj, "label", ""), type(obj).__name__, id(obj), reason, ref)
+		return False
+
+	discovered_paths = None
 	if ref and ref.get("kind") == "file":
 		parser_cls = Parser.get_parser_class(ref["path"])
 		if parser_cls is not None and not getattr(parser_cls, "is_scene_document_parser", False):
 			try:
-				if (hasattr(parser_cls, "is_representation_complete")
-						and not parser_cls.is_representation_complete(obj, ref["path"])):
-					return False
+				inspect = getattr(parser_cls, "_inspect_representation_paths", None)
+				if callable(inspect):
+					discovered_paths, complete = inspect(obj, ref["path"])
+					if not complete:
+						return failed("external representation is incomplete")
+				elif (hasattr(parser_cls, "is_representation_complete")
+					and not parser_cls.is_representation_complete(obj, ref["path"])):
+					return failed("external representation is incomplete")
 			except (OSError, ValueError, TypeError):
-				return False
-	paths = _representation_paths(obj)
+				return failed("external representation inspection failed")
+	paths = _representation_paths(obj, discovered_paths=discovered_paths)
 	if not paths:
-		return False
-	result = obj.content_fingerprint()
+		return failed("no external representation paths were found")
+	result = obj.external_content_fingerprint()
 	if result.status is not FingerprintStatus.SUPPORTED:
-		return False
-	return obj.record_saved_content_fingerprint(
-		result, kind="external", paths=paths)
+		return failed(result.reason or "fingerprint content is unsupported")
+	if not obj.record_saved_content_fingerprint(result, kind="external", paths=paths):
+		return failed("fingerprint or external file evidence could not be registered")
+	logger.debug(
+		"External baseline registered label=%r type=%s id=%#x source=%r files=%d",
+		getattr(obj, "label", ""), type(obj).__name__, id(obj), ref, len(paths))
+	return True
 
 
 def record_verified_save(obj, parser_cls, path, before):
 	"""Record an accepted export when object content stayed stable while writing.
 
 	A parser roundtrip is not a general fidelity measure: valid formats may omit
-	object metadata such as labels. File evidence and the full object fingerprint
-	provide the persistence baseline without reloading the output.
+	object metadata such as labels. File evidence and the external-content
+	fingerprint provide the persistence baseline without reloading the output.
 	"""
 	from .fingerprint import FingerprintStatus
 
-	after = obj.content_fingerprint()
+	after = obj.external_content_fingerprint()
 	if (before.status is not FingerprintStatus.SUPPORTED
 			 or after.status is not FingerprintStatus.SUPPORTED
 			 or before.digest != after.digest):
@@ -138,6 +161,12 @@ def complete_parser_save(obj, parser_cls, path, before, snapshot, writer_succeed
 			Parser.mark_saved_object_to_path(obj, path)
 	if before is None or getattr(parser_cls, "is_scene_document_parser", False):
 		return True, None
+	# A parser warning indicates that the written representation needs an
+	# acknowledged approximation or omitted content. Do not mark the exact
+	# in-memory content CLEAN against those files.
+	if getattr(obj, "_save_warnings", ()):
+		restore_save_bookkeeping(snapshot, targets)
+		return True, False
 	accepted = record_verified_save(obj, parser_cls, path, before)
 	if not accepted:
 		restore_save_bookkeeping(snapshot, targets)

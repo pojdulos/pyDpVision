@@ -6,7 +6,7 @@ Created on Thu Nov 23 13:51:54 2023
 @author: pojdulos
 """
 from PyQt5.QtCore import *
-from PyQt5.QtWidgets import QDockWidget, QSizePolicy, QScrollArea,QVBoxLayout
+from PyQt5.QtWidgets import QDockWidget, QSizePolicy, QScrollArea, QVBoxLayout, QWidget
 from PyQt5 import uic
 
 from .propVolumetric import PropVolumetric
@@ -122,6 +122,15 @@ class DockWidgetProperties(QDockWidget):
 		if not self.m_widget is None:
 			self.m_widget.updateProperties()
 		self.update()
+
+	def isShowingViewer(self, viewer):
+		"""Return whether the current composite panel contains this viewer's controls."""
+		widgets = [self.m_widget] + self.m_widget.findChildren(QWidget)
+		for widget in widgets:
+			viewer_ref = getattr(widget, "obj_ref", None)
+			if callable(viewer_ref) and viewer_ref() is viewer:
+				return True
+		return False
 
 	def addWidgetToScrollArea(self, widget):
 		"""Install one property widget into the scroll area without vertically squashing it."""

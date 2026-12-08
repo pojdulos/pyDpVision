@@ -4,20 +4,24 @@ import os
 
 
 def compile_shader(source, shader_type):
+    """Compile one shader and release its handle if any compilation step fails."""
     shader = glCreateShader(shader_type)
-    glShaderSource(shader, source)
-    glCompileShader(shader)
+    if not shader:
+        raise RuntimeError(f"Shader creation failed ({shader_type})")
+    try:
+        glShaderSource(shader, source)
+        glCompileShader(shader)
+        if not glGetShaderiv(shader, GL_COMPILE_STATUS):
+            info_log = glGetShaderInfoLog(shader).decode('utf-8', 'replace')
+            raise RuntimeError(f"Shader compilation failed ({shader_type}): {info_log}")
+        return shader
+    except Exception as error:
+        try:
+            glDeleteShader(shader)
+        except Exception as cleanup_error:
+            error.add_note(f"Shader cleanup failed: {cleanup_error!r}")
+        raise
 
-    # Sprawdzenie, czy kompilacja się powiodła
-    success = glGetShaderiv(shader, GL_COMPILE_STATUS)
-    if not success:
-        # Pobranie i wyświetlenie logu błędu
-        info_log = glGetShaderInfoLog(shader).decode('utf-8')
-        print(f"ERROR::SHADER::{shader_type}::COMPILATION_FAILED\n{info_log}")
-        glDeleteShader(shader)
-        raise Exception(f"Shader compilation failed ({shader_type}): {info_log}")
-
-    return shader
 
 def load_and_compile_shader(filename, shader_type):
     # Pobranie ścieżki katalogu skryptu
@@ -35,20 +39,31 @@ def load_and_compile_shader(filename, shader_type):
     return compile_shader(shader_source, shader_type)
 
 def create_program(vertex_shader_name=None, geometry_shader_name=None, fragment_shader_name=None):
+    """Link named shaders and release intermediate shader handles on every path."""
     shader_program = glCreateProgram()
+    if not shader_program:
+        raise RuntimeError("Shader program creation failed")
     shaders = []
+    failure = None
+    cleanup_errors = []
 
     try:
         if vertex_shader_name:
             vertex_shader = load_and_compile_shader(vertex_shader_name, GL_VERTEX_SHADER)
+            if not vertex_shader:
+                raise RuntimeError("Vertex shader creation returned zero")
             shaders.append(vertex_shader)
 
         if geometry_shader_name:
             geometry_shader = load_and_compile_shader(geometry_shader_name, GL_GEOMETRY_SHADER)
+            if not geometry_shader:
+                raise RuntimeError("Geometry shader creation returned zero")
             shaders.append(geometry_shader)
 
         if fragment_shader_name:
             fragment_shader = load_and_compile_shader(fragment_shader_name, GL_FRAGMENT_SHADER)
+            if not fragment_shader:
+                raise RuntimeError("Fragment shader creation returned zero")
             shaders.append(fragment_shader)
 
         for shader in shaders:
@@ -60,13 +75,30 @@ def create_program(vertex_shader_name=None, geometry_shader_name=None, fragment_
             info_log = glGetProgramInfoLog(shader_program)
             raise Exception(f"Error linking shaders:\n{info_log.decode()}")
 
-    except Exception as e:
+    except Exception as error:
+        failure = error
         # Jeśli cokolwiek pójdzie nie tak - czyścimy program
-        glDeleteProgram(shader_program)
-        raise e
+        try:
+            glDeleteProgram(shader_program)
+        except Exception as cleanup_error:
+            error.add_note(f"Program cleanup failed: {cleanup_error!r}")
+        raise
 
     finally:
         for shader in shaders:
-            glDeleteShader(shader)
+            try:
+                glDeleteShader(shader)
+            except Exception as cleanup_error:
+                if failure is not None:
+                    failure.add_note(f"Shader cleanup failed: {cleanup_error!r}")
+                else:
+                    cleanup_errors.append(cleanup_error)
+
+    if cleanup_errors:
+        try:
+            glDeleteProgram(shader_program)
+        except Exception as cleanup_error:
+            cleanup_errors[0].add_note(f"Program cleanup failed: {cleanup_error!r}")
+        raise cleanup_errors[0]
 
     return shader_program

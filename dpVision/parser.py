@@ -94,8 +94,12 @@ class Parser(QObject):
 					if Parser.get_source_reference(obj) is None:
 						Parser.mark_loaded_from_path(obj, path)
 					if parser_cls.__name__ != "ParserATMDL":
-						from .externalPersistence import record_loaded_external_baseline
-						record_loaded_external_baseline(obj)
+						# ATMDL applies shell-authored labels and properties after this
+						# nested load. Its document boundary records the final baseline.
+						from .parsers.parserATMDL import _active_atmdl_document
+						if _active_atmdl_document.get() is None:
+							from .externalPersistence import record_loaded_external_baseline
+							record_loaded_external_baseline(obj)
 				return obj
 		print(f"File format is not supported yet: {path}")
 		return None
@@ -134,8 +138,10 @@ class Parser(QObject):
 			targets = parser_output_paths(parser_cls, obj, path) or ()
 			try:
 				before = None
-				if not isinstance(obj, (list, tuple)) and hasattr(obj, "content_fingerprint"):
-					before = obj.content_fingerprint()
+				if (not isinstance(obj, (list, tuple))
+						and hasattr(obj, "external_content_fingerprint")
+						and not getattr(parser_cls, "is_scene_document_parser", False)):
+					before = obj.external_content_fingerprint()
 				result = parser_cls.save(obj, path, **save_options) if save_options else parser_cls.save(obj, path)
 				return complete_parser_save(obj, parser_cls, path, before, state, result)
 			except Exception:

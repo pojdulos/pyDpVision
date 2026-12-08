@@ -214,11 +214,20 @@ class BaseObject(QObject):
 		return projected_fingerprint(
 			self, object_type=object_type, fields=fields)
 
+	def external_content_fingerprint(self):
+		"""Return content represented by this object's external asset.
+
+		By default this is the full object fingerprint. A class may declare
+		``_EXTERNAL_FINGERPRINT_EXCLUSIONS`` for derived or scene-only fields.
+		"""
+		from .fingerprint import external_content_fingerprint
+		return external_content_fingerprint(self)
+
 	def record_saved_content_fingerprint(self, result, *, kind="scene", paths=None):
 		"""Record a caller-verified saved representation baseline.
 
-		Only complete object fingerprints can be recorded. Parser saves do not
-		call this automatically. External baselines capture file-stat evidence.
+		Scene baselines use full-object fingerprints; external baselines use the
+		class-declared external content view. External records capture file evidence.
 		"""
 		from .fingerprint import record_saved_content
 		return record_saved_content(self, result, kind=kind, paths=paths)

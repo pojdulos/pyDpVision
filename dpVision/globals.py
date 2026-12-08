@@ -44,12 +44,16 @@ class Globals:
 			self.mainWin.workspace.m_data.remove(child)
 		self.mainWin.dock["workspace"].removeItem(child)
 		self.mainWin.dock["properties"].selectionChanged(None)
+		self.updateAllViews()
 
 	def updateProperties(self):
 		self.mainWin.dock["properties"].updateProperties()
 
 	def updateAllViews(self):
 		for v in self.mainWin.allGLViewers():
+			invalidate = getattr(v, "invalidate_scene_bounds", None)
+			if callable(invalidate):
+				invalidate()
 			v.update()
 			QTimer.singleShot(0, v.update)
 
@@ -73,4 +77,3 @@ class Globals:
 		uic.loadUi(ui_path, win)
 
 AP = Globals()
-

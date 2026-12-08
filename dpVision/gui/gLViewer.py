@@ -14,6 +14,7 @@ from OpenGL.GLU import *
 from OpenGL.GLUT import *
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from math import tan, pi
 from enum import Enum
@@ -22,13 +23,24 @@ import weakref
 from .. import AP, Transform
 from ..view_transform import (
 	ViewTransformSnapshot,
+	camera_basis,
 	look_at_matrix,
 	millimeters_to_display_scale,
 	orthographic_projection_matrix,
 	perspective_frustum_matrix,
 )
 
+
+def _framebuffer_pixels(width, height, dpr):
+	"""Convert Qt logical size to device pixels using Qt's positive qRound rule."""
+	return (int(width * dpr + 0.5), int(height * dpr + 0.5))
+
+class NavigationRejected(ValueError):
+	"""A requested navigation step cannot be applied to the current view or object."""
+
+
 class Camera:
+	"""Camera inputs in display space; ``dir`` is the look-at target point."""
 	positionChanged = pyqtSignal(list)
 	directionChanged = pyqtSignal(list)
 
@@ -66,6 +78,17 @@ class Camera:
 
 
 class GLViewer(QOpenGLWidget):
+	ORTHO_VIEW_SIZE_MIN = 1e-6
+	ORTHO_VIEW_SIZE_MAX = 1e12
+	class NavigationMode(Enum):
+		ORBIT = "orbit"
+		LOOK_AROUND = "look_around"
+	class ReferenceUp(Enum):
+		WORKSPACE_X = "x"
+		WORKSPACE_Y = "y"
+		WORKSPACE_Z = "z"
+		SCAN = "scan"
+		FREE = "free"
 	class Projection(Enum):
 		PERSPECTIVE = 0
 		ORTHOGONAL = 128
@@ -79,6 +102,8 @@ class GLViewer(QOpenGLWidget):
 		super( GLViewer, self ).__init__( parent )
 		
 		self.mainWindow = win
+		self._fixed_orientation = None
+		self._fixed_center = None
 		
 		self.setAttribute(Qt.WA_DeleteOnClose)
 		
@@ -89,11 +114,30 @@ class GLViewer(QOpenGLWidget):
 		self._mouse_gesture_button = None
 		self._mouse_gesture_destroyed_callback = None
 		self._mouse_gesture_object_id = None
+		self._navigation_rejection_reported = False
 		self._mesh_context_cleanup_ids = set()
+		self._wboit_context = None
+		self._wboit_context_id = None
+		self._wboit_fbo = None
+		self._wboit_accum_tex = None
+		self._wboit_reveal_tex = None
+		self._wboit_depth_rb = None
+		self._wboit_composite_prog = None
+		self._wboit_empty_vao = None
+		self._wboit_accum_loc = None
+		self._wboit_reveal_loc = None
+		self._wboit_w = self._wboit_h = 0
 		
 		self.m_drawAxes = True
 
 		self._camera = Camera()
+		self.navigation_mode = GLViewer.NavigationMode.ORBIT
+		self.reference_up = GLViewer.ReferenceUp.WORKSPACE_Z
+		self._scan_reference_up_workspace = np.array([0.0, 0.0, 1.0])
+		self.movement_scale = 200.0
+		self.movement_speed = 1.0
+		self.near_plane_mm = 10.0
+		self._scene_workspace_corners = None
 
 		self._fBgColor = QColor(78, 78, 78)
 		
@@ -169,7 +213,7 @@ class GLViewer(QOpenGLWidget):
 		view = look_at_matrix(self._camera.pos, self._camera.dir, self._camera.up)
 		logical_size = (self.width(), self.height())
 		dpr = float(self.devicePixelRatioF())
-		estimated_framebuffer_size = tuple(int(round(value * dpr)) for value in logical_size)
+		estimated_framebuffer_size = _framebuffer_pixels(*logical_size, dpr)
 		framebuffer_size = (estimated_framebuffer_size if self._render_viewport is None
 		                    else self._render_viewport[2:])
 		return ViewTransformSnapshot(
@@ -199,6 +243,7 @@ class GLViewer(QOpenGLWidget):
 		#QOpenGLWidget.initializeGL(self)
 		print("initializeGL")
 		self._register_mesh_context_cleanup()
+		self._register_wboit_context_cleanup()
 		
 		format = QSurfaceFormat()
 
@@ -278,6 +323,73 @@ class GLViewer(QOpenGLWidget):
 		self._bottom = -self._top
 		self._left = -self._right
 
+	def _set_clipping(self, near, far):
+		"""Update clipping and the dependent frustum extents in one operation."""
+		near, far = float(near), float(far)
+		if not np.isfinite((near, far)).all() or near <= 0.0 or far <= near:
+			raise NavigationRejected("clipping planes must be finite, positive and ordered")
+		self._near, self._far = near, far
+		self.recalcView()
+
+	def _near_plane_in_camera_units(self, forward=None):
+		"""Convert the requested physical near plane through the viewer mapping."""
+		self._validate_observer_mapping()
+		matrix = self.transform.toNumPy()
+		mapping = matrix[:3, :3] * millimeters_to_display_scale(self.display_unit)
+		if forward is None:
+			_, _, forward, _ = self._camera_basis()
+		else:
+			forward = np.asarray(forward, dtype=np.float64)
+			length = float(np.linalg.norm(forward))
+			if not np.isfinite(length) or length <= 0.0:
+				raise NavigationRejected("camera direction cannot be mapped to Workspace millimeters")
+			forward = forward / length
+		workspace_per_camera_unit = np.linalg.solve(mapping, forward)
+		mm_per_camera_unit = float(np.linalg.norm(workspace_per_camera_unit))
+		if not np.isfinite(mm_per_camera_unit) or mm_per_camera_unit <= 0.0:
+			raise NavigationRejected("camera direction cannot be mapped to Workspace millimeters")
+		return self.near_plane_mm / mm_per_camera_unit
+
+	def set_near_plane_mm(self, value):
+		"""Set the preferred physical near-plane target in Workspace millimeters."""
+		value = float(value)
+		if not np.isfinite(value) or value <= 0.0:
+			raise ValueError("near plane target must be finite and positive")
+		self.near_plane_mm = value
+		self._update_observer_clipping()
+		self.update()
+		self._refresh_active_viewer_properties()
+
+	def set_display_unit(self, unit):
+		"""Change coordinate representation while preserving the rendered view."""
+		new_scale = millimeters_to_display_scale(unit)
+		old_scale = millimeters_to_display_scale(self.display_unit)
+		if new_scale == old_scale:
+			return
+		ratio = new_scale / old_scale
+		camera_pos = np.asarray(self._camera.pos, dtype=np.float64) * ratio
+		camera_dir = np.asarray(self._camera.dir, dtype=np.float64) * ratio
+		translation = np.asarray(self.transform.getTranslation(), dtype=np.float64) * ratio
+		lengths = np.asarray((self._near, self._far, self._dOrthoViewSize,
+		                      self.movement_scale, self._dCurrentViewSize,
+		                      self._dDefaultViewSize), dtype=np.float64) * ratio
+		if (not np.isfinite(ratio) or ratio <= 0.0 or
+				not np.isfinite(camera_pos).all() or not np.isfinite(camera_dir).all() or
+				not np.isfinite(translation).all() or not np.isfinite(lengths).all() or
+				lengths[0] <= 0.0 or lengths[1] <= lengths[0] or np.any(lengths[2:] <= 0.0)):
+			raise NavigationRejected("display-unit conversion exceeds the supported range")
+		self._camera.pos = camera_pos.tolist()
+		self._camera.dir = camera_dir.tolist()
+		self.transform.m_translation[:] = translation
+		self.transform.matrix[:3, 3] = translation
+		(self._near, self._far, self._dOrthoViewSize,
+		 self.movement_scale, self._dCurrentViewSize,
+		 self._dDefaultViewSize) = lengths.tolist()
+		self.display_unit = unit
+		self.recalcView()
+		self.update()
+		self._refresh_active_viewer_properties()
+
 	def setViewScale(self, size):
 		"""Dopasowuje widok kamery do sceny o podanym rozmiarze.
 
@@ -290,20 +402,563 @@ class GLViewer(QOpenGLWidget):
 		      • skan głowy (~250 mm)  → setViewScale(250)
 		      • próbka 10×10 mm       → setViewScale(10)
 		      • dane w skali [0,1]    → setViewScale(1)
+		Raises ValueError for nonfinite or nonpositive sizes.
 		"""
 		size = float(size)
+		if not np.isfinite(size) or size <= 0.0:
+			raise ValueError("view scale must be finite and positive")
 		self._dCurrentViewSize = size
-		self._camera.pos = [0.0, 0.0, size]          # kamera w odległości = size od środka
-		self._near       = max(0.001, size * 0.0005)  # 0.1   przy size=200
-		self._far        = size * 500.0               # 100000 przy size=200
-		self._dOrthoViewSize = max(1, round(size * 0.45))  # 90 przy size=200
-		self.recalcView()
+		if self.navigation_mode == GLViewer.NavigationMode.ORBIT:
+			self._camera.pos = [0.0, 0.0, size]
+			self.movement_scale = size
+		if self._fixed_orientation is not None:
+			eye, up = self._fixed_orientation
+			self._camera.pos = (np.asarray(eye, dtype=float) * size).tolist()
+			self._camera.dir = [0.0, 0.0, 0.0]
+			self._camera.up = list(up)
+		self._dOrthoViewSize = (float(np.clip(
+			size * 0.45, self.ORTHO_VIEW_SIZE_MIN, self.ORTHO_VIEW_SIZE_MAX))
+			if self._fixed_orientation is not None else max(1, round(size * 0.45)))
+		if self.navigation_mode == GLViewer.NavigationMode.LOOK_AROUND and self._fixed_orientation is None:
+			self.movement_scale = size
+			near, far = self._observer_clipping()
+			self._set_clipping(near, far)
+		else:
+			near = max(0.001, size * 0.0005)
+			self._set_clipping(near, max(size * 500.0, near * 2.0))
 		self.update()
 
 	def resetView(self):
-		"""Przywraca kamerę i transformację sceny do stanu domyślnego."""
+		"""Restore the viewer's default camera, mode, movement speed and transform."""
 		self.transform.reset()
+		self.navigation_mode = GLViewer.NavigationMode.ORBIT
+		self.movement_speed = 1.0
+		self.movement_scale = self._dDefaultViewSize
+		self._camera.dir = [0.0, 0.0, -1.0]
+		self._camera.up = [0.0, 1.0, 0.0]
 		self.setViewScale(self._dDefaultViewSize)
+		if self._fixed_center is not None:
+			self.transform.setTranslation(*(-self._fixed_center *
+				millimeters_to_display_scale(self.display_unit)))
+		self.update()
+
+	def set_navigation_mode(self, mode):
+		"""Change navigation policy without changing the rendered camera view."""
+		if isinstance(mode, str):
+			mode = GLViewer.NavigationMode(mode)
+		if mode == GLViewer.NavigationMode.LOOK_AROUND and self._fixed_orientation is not None:
+			raise NavigationRejected("observer navigation is unavailable in fixed orthographic views")
+		if mode not in tuple(GLViewer.NavigationMode):
+			raise NavigationRejected("unsupported navigation mode")
+		self.navigation_mode = mode
+		self.update()
+		self._refresh_active_viewer_properties()
+
+	def _move_observer(self, displacement):
+		"""Translate eye and target together, validating before either changes."""
+		displacement = np.asarray(displacement, dtype=np.float64)
+		pos = np.asarray(self._camera.pos, dtype=np.float64)
+		target = np.asarray(self._camera.dir, dtype=np.float64)
+		if (displacement.shape != (3,) or not np.isfinite(displacement).all() or
+				not np.isfinite(pos).all() or not np.isfinite(target).all()):
+			raise NavigationRejected("observer translation must be finite")
+		new_pos, new_target = pos + displacement, target + displacement
+		if not np.isfinite(new_pos).all() or not np.isfinite(new_target).all():
+			raise NavigationRejected("observer translation exceeds the supported range")
+		near, far = self._observer_clipping(new_pos, target - pos)
+		self._camera.pos = new_pos.tolist()
+		self._camera.dir = new_target.tolist()
+		self._set_clipping(near, far)
+
+	def _observer_clipping(self, eye=None, direction=None):
+		"""Compute clipping from cached bounds without querying scene geometry."""
+		eye = np.asarray(self._camera.pos if eye is None else eye, dtype=np.float64)
+		direction = np.asarray(
+			(np.asarray(self._camera.dir) - self._camera.pos) if direction is None else direction,
+			dtype=np.float64)
+		length = float(np.linalg.norm(direction))
+		if (eye.shape != (3,) or not np.isfinite(eye).all() or
+			direction.shape != (3,) or not np.isfinite(direction).all() or
+			not np.isfinite(length) or length <= 0.0):
+			raise NavigationRejected("observer clipping requires a valid camera direction")
+		forward = direction / length
+		near_target = self._near_plane_in_camera_units(forward)
+		corners = self._scene_workspace_corners
+		if corners is not None and len(corners):
+			matrix = self.transform.toNumPy()
+			linear = matrix[:3, :3] * millimeters_to_display_scale(self.display_unit)
+			camera_corners = corners @ linear.T + matrix[:3, 3]
+			center = (camera_corners.min(axis=0) + camera_corners.max(axis=0)) * 0.5
+			radius = float(np.max(np.linalg.norm(camera_corners - center, axis=1)))
+			if not np.isfinite(radius):
+				raise NavigationRejected("scene bounds exceed the supported clipping range")
+			near = min(near_target, max(radius * 0.002, near_target * 1e-6))
+			depth = (camera_corners - eye) @ forward
+			far = max(float(np.max(depth)) + max(radius * 0.05, near * 2.0), near * 2.0)
+		else:
+			scale = float(self.movement_scale)
+			if not np.isfinite(scale) or scale <= 0.0:
+				raise NavigationRejected("observer movement scale must be finite and positive")
+			near = near_target
+			far = max(float(self._far), scale * 100.0, near * 2.0)
+		if not np.isfinite((near, far)).all() or near <= 0.0 or far <= near:
+			raise NavigationRejected("observer clipping range exceeds the supported range")
+		return near, far
+
+	def _update_observer_clipping(self):
+		near, far = self._observer_clipping()
+		self._set_clipping(near, far)
+
+	def _update_orbit_clipping(self):
+		"""Refresh depth limits after orbit movement from the last cached bounds."""
+		if self._scene_workspace_corners is not None:
+			near, far = self._observer_clipping()
+			self._set_clipping(near, far)
+
+	def rotate_observer(self, dx, dy, dz=0.0):
+		"""Apply an unrestricted camera rotation while holding its eye fixed.
+
+		This general operation remains suitable for programmatic camera paths.
+		Interactive horizon constraints are applied only by
+		:meth:`rotate_observer_interactive`.
+		"""
+		if self.width() <= 0 or self.height() <= 0 or not np.isfinite((dx, dy, dz)).all():
+			raise NavigationRejected("observer rotation requires finite deltas and a nonempty viewport")
+		pos = np.asarray(self._camera.pos, dtype=np.float64)
+		target = np.asarray(self._camera.dir, dtype=np.float64)
+		up = np.asarray(self._camera.up, dtype=np.float64)
+		return self._rotate_observer_free(pos, target, up, dx, dy, dz)
+
+	def rotate_observer_interactive(self, dx, dy, dz=0.0):
+		"""Rotate from a Look around gesture under the selected horizon policy.
+
+		Changing reference-up or entering Look around does not align the camera;
+		alignment begins with the next yaw or pitch gesture. Explicit roll and
+		Free orientation retain the unrestricted camera-local operation.
+		"""
+		if self.width() <= 0 or self.height() <= 0 or not np.isfinite((dx, dy, dz)).all():
+			raise NavigationRejected("observer rotation requires finite deltas and a nonempty viewport")
+		if self.reference_up == GLViewer.ReferenceUp.FREE:
+			return self.rotate_observer(dx, dy, dz)
+		if dx == 0.0 and dy == 0.0:
+			return
+		pos = np.asarray(self._camera.pos, dtype=np.float64)
+		target = np.asarray(self._camera.dir, dtype=np.float64)
+		up = np.asarray(self._camera.up, dtype=np.float64)
+		if self.reference_up != GLViewer.ReferenceUp.FREE and (dx != 0.0 or dy != 0.0):
+			new_target, new_up = self._rotate_observer_horizon(pos, target, up, dx, dy)
+			self._commit_observer_rotation(pos, new_target, new_up)
+			return
+		return self._rotate_observer_free(pos, target, up, dx, dy, dz)
+
+	def _rotate_observer_free(self, pos, target, up, dx, dy, dz):
+		"""Apply the unrestricted camera-local yaw, pitch and roll operation."""
+		right, camera_up, forward, _ = self._camera_basis()
+		rotation = Rotation.identity()
+		with np.errstate(over="ignore", invalid="ignore"):
+			angles = ((-dy / self.height() * 180.0, right),
+			          (-dx / self.width() * 180.0, camera_up),
+			          (dz / self.width() * 180.0, forward))
+		for angle, axis in angles:
+			if not np.isfinite(angle) or abs(angle) > 1e6:
+				raise NavigationRejected("observer rotation exceeds the supported range")
+			if angle:
+				with np.errstate(over="ignore", invalid="ignore"):
+					rotvec = axis * np.radians(angle)
+				if not np.isfinite(rotvec).all():
+					raise NavigationRejected("observer rotation exceeds the supported range")
+				try:
+					step_rotation = Rotation.from_rotvec(rotvec)
+				except (ValueError, OverflowError) as error:
+					raise NavigationRejected("observer rotation is not representable") from error
+				rotation = step_rotation * rotation
+		new_target = pos + rotation.apply(target - pos)
+		new_up = rotation.apply(up)
+		self._commit_observer_rotation(pos, new_target, new_up)
+
+	def _reference_up_camera(self):
+		"""Map the selected Workspace axis through display and viewer transforms."""
+		axes = {
+			GLViewer.ReferenceUp.WORKSPACE_X: np.array([1.0, 0.0, 0.0]),
+			GLViewer.ReferenceUp.WORKSPACE_Y: np.array([0.0, 1.0, 0.0]),
+			GLViewer.ReferenceUp.WORKSPACE_Z: np.array([0.0, 0.0, 1.0]),
+			GLViewer.ReferenceUp.SCAN: self._scan_reference_up_workspace,
+		}
+		try:
+			axis = axes[self.reference_up]
+		except KeyError as error:
+			raise NavigationRejected("unsupported horizon reference-up axis") from error
+		mapping = self.transform.toNumPy()[:3, :3] * millimeters_to_display_scale(self.display_unit)
+		mapped = mapping @ axis
+		length = float(np.linalg.norm(mapped))
+		if not np.isfinite(length) or length <= 1e-12:
+			raise NavigationRejected("reference-up axis cannot be mapped into camera space")
+		return mapped / length
+
+	def _rotate_observer_horizon(self, pos, target, up, dx, dy):
+		"""Apply world-up yaw and pole-limited pitch, then remove ordinary roll."""
+		self._validate_observer_mapping()
+		ref_up = self._reference_up_camera()
+		forward = target - pos
+		forward /= np.linalg.norm(forward)
+		current_right, _, _, _ = self._camera_basis()
+		yaw = -dx / self.width() * 180.0
+		if not np.isfinite(yaw) or abs(yaw) > 1e6:
+			raise NavigationRejected("observer rotation exceeds the supported range")
+		if yaw:
+			forward = Rotation.from_rotvec(ref_up * np.radians(yaw)).apply(forward)
+		elevation = float(np.degrees(np.arcsin(np.clip(np.dot(forward, ref_up), -1.0, 1.0))))
+		pitch_request = -dy / self.height() * 180.0
+		if not np.isfinite(pitch_request) or abs(pitch_request) > 1e6:
+			raise NavigationRejected("observer rotation exceeds the supported range")
+		pitch_limit = 89.0
+		desired_elevation = float(np.clip(elevation + pitch_request, -pitch_limit, pitch_limit))
+		if dy:
+			right = np.cross(forward, ref_up)
+			right_length = float(np.linalg.norm(right))
+			if not np.isfinite(right_length) or right_length <= 1e-8:
+				# At a pole heading is undefined; retain the current screen-right
+				# direction as the deterministic pitch axis for this gesture.
+				right = current_right - np.dot(current_right, forward) * forward
+				right_length = float(np.linalg.norm(right))
+			if not np.isfinite(right_length) or right_length <= 1e-12:
+				raise NavigationRejected("camera right is undefined at the selected horizon pole")
+			right /= right_length
+			pitch = desired_elevation - elevation
+			forward = Rotation.from_rotvec(right * np.radians(pitch)).apply(forward)
+		if dx or dy:
+			new_up = ref_up - np.dot(ref_up, forward) * forward
+			up_length = float(np.linalg.norm(new_up))
+			if up_length <= 1e-8:
+				# A pure yaw at the exact pole has no defined horizon projection;
+				# leave the current roll unchanged until pitch leaves the pole.
+				new_up = up - np.dot(up, forward) * forward
+				up_length = float(np.linalg.norm(new_up))
+			if not np.isfinite(up_length) or up_length <= 1e-12:
+				raise NavigationRejected("horizon alignment is undefined at the selected pole")
+			new_up /= up_length
+		else:
+			new_up = up
+		return pos + forward * np.linalg.norm(target - pos), new_up
+
+	def _commit_observer_rotation(self, pos, new_target, new_up):
+		"""Validate and commit a fixed-eye camera rotation atomically."""
+		forward_new = new_target - pos
+		length = np.linalg.norm(forward_new)
+		if not np.isfinite(length) or length <= 1e-12:
+			raise NavigationRejected("observer rotation produced a degenerate sight line")
+		forward_new /= length
+		new_up -= np.dot(new_up, forward_new) * forward_new
+		up_length = np.linalg.norm(new_up)
+		if not np.isfinite(up_length) or up_length <= 1e-12:
+			raise NavigationRejected("observer rotation produced a degenerate up vector")
+		new_up /= up_length
+		if not np.isfinite(new_target).all() or not np.isfinite(new_up).all():
+			raise NavigationRejected("observer rotation produced non-finite camera state")
+		near, far = self._observer_clipping(pos, new_target - pos)
+		self._camera.dir = new_target.tolist()
+		self._camera.up = new_up.tolist()
+		self._set_clipping(near, far)
+		self.update()
+
+	def set_reference_up(self, reference_up):
+		"""Set the viewer-local horizon policy without reorienting the camera."""
+		if isinstance(reference_up, str):
+			try:
+				reference_up = GLViewer.ReferenceUp(reference_up.lower())
+			except ValueError:
+				raise NavigationRejected("unsupported horizon reference-up axis") from None
+		if reference_up not in tuple(GLViewer.ReferenceUp):
+			raise NavigationRejected("unsupported horizon reference-up axis")
+		self.reference_up = reference_up
+		self.update()
+		self._refresh_active_viewer_properties()
+
+	def invalidate_scene_bounds(self):
+		"""Drop stale Workspace bounds and keep depth coverage conservative.
+
+		Scene mutation paths call this through ``AP.updateAllViews``. Bounds are
+		rebuilt on explicit fit and viewpoint operations, never during mouse motion.
+		"""
+		self._scene_workspace_corners = None
+		if (np.isfinite(self.movement_scale) and self.movement_scale > 0.0 and
+				np.isfinite((self._near, self._far)).all()):
+			far = max(self._far, self.movement_scale * 100.0, self._near * 2.0)
+			if np.isfinite(far):
+				self._set_clipping(self._near, far)
+
+	def translate_observer(self, dx, dy, dz=0.0):
+		"""Translate camera-relatively at a target-distance-independent rate."""
+		if self.width() <= 0 or self.height() <= 0 or not np.isfinite((dx, dy, dz)).all():
+			raise NavigationRejected("observer translation requires finite deltas and a nonempty viewport")
+		if not np.isfinite(self.movement_scale) or self.movement_scale <= 0.0:
+			raise NavigationRejected("observer movement scale must be finite and positive")
+		if not np.isfinite(self.movement_speed) or self.movement_speed <= 0.0:
+			raise NavigationRejected("observer speed must be finite and positive")
+		self._validate_observer_mapping()
+		right, up, forward, _ = self._camera_basis()
+		step = self.movement_scale * self.movement_speed * 0.75
+		move = step * (dx / self.width() * right - dy / self.height() * up -
+		              dz / self.height() * forward)
+		self._move_observer(move)
+		self.update()
+
+	def _validate_observer_mapping(self):
+		"""Reject singular Workspace-to-camera mappings before changing the eye."""
+		try:
+			matrix = np.asarray(self.transform.toNumPy(), dtype=np.float64)
+			if (matrix.shape != (4, 4) or not np.isfinite(matrix).all() or
+					not np.allclose(matrix[3], (0.0, 0.0, 0.0, 1.0), rtol=0.0, atol=1e-12)):
+				raise ValueError("viewer transform must be finite and affine")
+			mapping = matrix[:3, :3] * millimeters_to_display_scale(self.display_unit)
+			condition = np.linalg.cond(mapping) if np.isfinite(mapping).all() else np.inf
+		except (TypeError, ValueError, np.linalg.LinAlgError) as error:
+			raise NavigationRejected(f"unsupported observer mapping: {error}") from error
+		if not np.isfinite(condition) or condition > 1e12:
+			raise NavigationRejected("observer mapping must be finite and invertible")
+
+	def _camera_workspace_pose(self):
+		"""Express camera eye and forward vector in Workspace millimeters."""
+		linear = self.transform.toNumPy()[:3, :3]
+		display_scale = millimeters_to_display_scale(self.display_unit)
+		try:
+			eye = np.linalg.solve(
+				linear, np.asarray(self._camera.pos, dtype=float) - self.transform.toNumPy()[:3, 3]
+			) / display_scale
+			forward = np.linalg.solve(
+				linear, np.asarray(self._camera.dir, dtype=float) - self._camera.pos
+			) / display_scale
+		except (ValueError, np.linalg.LinAlgError):
+			return None, None
+		if not np.isfinite(eye).all() or not np.isfinite(forward).all():
+			return None, None
+		return eye.tolist(), forward.tolist()
+
+	def _scene_camera_bounds(self):
+		"""Return scene AABB corners in camera-input coordinates, if nonempty."""
+		linear = self.transform.toNumPy()[:3, :3] * millimeters_to_display_scale(self.display_unit)
+		translation = self.transform.toNumPy()[:3, 3]
+		workspace_corners = []
+		for root in self.mainWindow.workspace.m_data:
+			if root is None:
+				continue
+			bb = root.getHierarchyBBInParentSpace()
+			if bb is None or not bb[0] or bb[1] is None or bb[2] is None:
+				continue
+			lo, hi = np.asarray(bb[1], dtype=float), np.asarray(bb[2], dtype=float)
+			if lo.shape != (3,) or hi.shape != (3,) or not np.isfinite((lo, hi)).all():
+				continue
+			for x in (lo[0], hi[0]):
+				for y in (lo[1], hi[1]):
+					for z in (lo[2], hi[2]):
+						workspace_corners.append((x, y, z))
+		self._scene_workspace_corners = (
+			np.asarray(workspace_corners, dtype=np.float64) if workspace_corners else None)
+		if self._scene_workspace_corners is None:
+			return np.empty((0, 3))
+		return self._scene_workspace_corners @ linear.T + translation
+
+	def fit_scene(self):
+		"""Fit cached Workspace bounds using the current perspective and aspect."""
+		if self._fixed_orientation is not None:
+			return False
+		corners = self._scene_camera_bounds()
+		if not len(corners):
+			return False
+		with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+			low, high = corners.min(axis=0), corners.max(axis=0)
+			center = low * 0.5 + high * 0.5
+			radius = float(np.max(np.linalg.norm(corners - center, axis=1)))
+			if not np.isfinite(radius):
+				return False
+			radius = max(radius, 1e-6)
+			fov = np.radians(float(self._dViewingAngle))
+			aspect = max(float(self._fAspect), 1e-6)
+			vertical_half = fov * 0.5
+			horizontal_half = np.arctan(np.tan(vertical_half) * max(1.0, aspect))
+			if aspect < 1.0:
+				vertical_half = np.arctan(np.tan(vertical_half) / aspect)
+			right, camera_up, _, backward = self._camera_basis()
+			ortho_size = self._dOrthoViewSize
+			if self._projection == GLViewer.Projection.ORTHOGONAL:
+				half_width = float(np.max(np.abs((corners - center) @ right)))
+				half_height = float(np.max(np.abs((corners - center) @ camera_up)))
+				ortho_size = max(
+					(half_height if aspect >= 1.0 else half_width),
+					(half_width / aspect if aspect >= 1.0 else half_height * aspect),
+					1e-6) * 1.05
+				distance = max(2.0 * radius, 1.0)
+			else:
+				distance = radius / max(np.sin(min(vertical_half, horizontal_half)), 1e-6) * 1.05
+			new_pos = center + backward * distance
+			movement_scale = max(2.0 * radius, 1e-6)
+			near = max(radius * 0.002, 1e-9)
+			far = max(distance + radius * 1.1, near * 2.0)
+		if (not np.isfinite(center).all() or not np.isfinite(new_pos).all() or
+				not np.isfinite((movement_scale, near, far, ortho_size)).all() or far <= near):
+			return False
+		self._camera.dir = center.tolist()
+		self._camera.pos = new_pos.tolist()
+		self._dOrthoViewSize = float(np.clip(
+			ortho_size, self.ORTHO_VIEW_SIZE_MIN, self.ORTHO_VIEW_SIZE_MAX))
+		self.movement_scale = movement_scale
+		self._dCurrentViewSize = self.movement_scale
+		self._update_observer_clipping()
+		self.update()
+		self._refresh_active_viewer_properties()
+		return True
+
+	def move_observer_to_workspace_origin(self):
+		"""Move the eye to Workspace origin while preserving camera orientation."""
+		if self._fixed_orientation is not None:
+			raise NavigationRejected("observer viewpoints are unavailable in fixed orthographic views")
+		self._camera_basis()
+		self._validate_observer_mapping()
+		self._scene_camera_bounds()
+		origin = self.transform.toNumPy() @ np.array([0.0, 0.0, 0.0, 1.0])
+		self._move_observer(origin[:3] - np.asarray(self._camera.pos, dtype=float))
+		self.update()
+
+	def move_observer_to_scan(self, obj=None):
+		"""Restore a deterministic inspection view at the scan acquisition origin.
+
+		SphereGrid's documented local frame uses +Z for elevation and +X for zero
+		azimuth. This defines a scan-relative frame, not physical gravity. E57
+		PointClouds without this angular frame use Workspace Z and +X as fallback.
+		"""
+		if self._fixed_orientation is not None:
+			raise NavigationRejected("observer viewpoints are unavailable in fixed orthographic views")
+		self._camera_basis()
+		self._validate_observer_mapping()
+		if obj is None:
+			selected = self.mainWindow.dock["workspace"].getSelectedObjects()
+			if len(selected) != 1:
+				raise NavigationRejected("select exactly one scan to use its viewpoint")
+			obj = selected[0]
+		from ..sphereGrid import SphereGrid
+		from ..pointCloud import PointCloud
+		if isinstance(obj, SphereGrid):
+			local_origin = np.asarray(obj.origin, dtype=float)
+		elif isinstance(obj, PointCloud) and getattr(obj, "e57_acquisition_origin_known", False):
+			local_origin = np.asarray(obj.e57_acquisition_origin, dtype=float)
+		else:
+			raise NavigationRejected("the selected object has no known scan viewpoint")
+		global_transform = np.asarray(obj.getGlobalTransformation(), dtype=float)
+		if (global_transform.shape != (4, 4) or not np.isfinite(global_transform).all() or
+				not np.allclose(global_transform[3], (0.0, 0.0, 0.0, 1.0), atol=1e-12, rtol=0.0)):
+			raise NavigationRejected("scan hierarchy transform must be finite and affine")
+		point = global_transform @ np.r_[local_origin, 1.0]
+		matrix = self.transform.toNumPy()
+		display_scale = millimeters_to_display_scale(self.display_unit)
+		display_point = matrix @ np.r_[point[:3] * display_scale, 1.0]
+		if not np.isfinite(display_point).all():
+			raise NavigationRejected("scan acquisition origin cannot be mapped into the active viewer")
+		viewer_mapping = matrix[:3, :3] * display_scale
+		if isinstance(obj, SphereGrid):
+			up_workspace = global_transform[:3, :3] @ np.array([0.0, 0.0, 1.0])
+			forward_workspace = global_transform[:3, :3] @ np.array([1.0, 0.0, 0.0])
+			up_length = float(np.linalg.norm(up_workspace))
+			forward_length = float(np.linalg.norm(forward_workspace))
+			if (not np.isfinite((up_length, forward_length)).all() or
+					up_length <= 1e-12 or forward_length <= 1e-12):
+				raise NavigationRejected("scan orientation cannot be mapped into Workspace")
+			up_workspace /= up_length
+			new_reference_up = GLViewer.ReferenceUp.SCAN
+			new_scan_up = up_workspace.copy()
+		else:
+			up_workspace = np.array([0.0, 0.0, 1.0])
+			forward_workspace = np.array([1.0, 0.0, 0.0])
+			new_reference_up = GLViewer.ReferenceUp.WORKSPACE_Z
+			new_scan_up = self._scan_reference_up_workspace
+		up_camera = viewer_mapping @ up_workspace
+		forward_camera = viewer_mapping @ forward_workspace
+		up_length = float(np.linalg.norm(up_camera))
+		forward_length = float(np.linalg.norm(forward_camera))
+		if (not np.isfinite((up_length, forward_length)).all() or
+				up_length <= 1e-12 or forward_length <= 1e-12):
+			raise NavigationRejected("scan frame cannot be mapped into the active viewer")
+		up_camera /= up_length
+		forward_camera /= forward_length
+		forward_camera -= np.dot(forward_camera, up_camera) * up_camera
+		forward_length = float(np.linalg.norm(forward_camera))
+		if not np.isfinite(forward_length) or forward_length <= 1e-12:
+			raise NavigationRejected("scan forward and reference-up directions are parallel")
+		forward_camera /= forward_length
+		camera_up = up_camera - np.dot(up_camera, forward_camera) * forward_camera
+		up_length = float(np.linalg.norm(camera_up))
+		if not np.isfinite(up_length) or up_length <= 1e-12:
+			raise NavigationRejected("scan reference-up cannot be made perpendicular to its view")
+		camera_up /= up_length
+		bounds = self._scene_camera_bounds()
+		if len(bounds):
+			center = (bounds.min(axis=0) + bounds.max(axis=0)) * 0.5
+			radius = float(np.max(np.linalg.norm(bounds - center, axis=1)))
+		else:
+			radius = 0.5
+		if not np.isfinite(radius):
+			raise NavigationRejected("scene bounds exceed the supported navigation range")
+		movement_scale = max(radius * 2.0, 1e-6)
+		camera_eye = display_point[:3]
+		camera_target = camera_eye + forward_camera * max(radius, 1.0)
+		if not np.isfinite(movement_scale) or not np.isfinite(camera_target).all():
+			raise NavigationRejected("scan viewpoint exceeds the supported navigation range")
+		near, far = self._observer_clipping(camera_eye, forward_camera)
+		self.reference_up = new_reference_up
+		self._scan_reference_up_workspace = np.array(new_scan_up, dtype=np.float64, copy=True)
+		self._camera.pos = camera_eye.tolist()
+		self._camera.dir = camera_target.tolist()
+		self._camera.up = camera_up.tolist()
+		self.navigation_mode = GLViewer.NavigationMode.LOOK_AROUND
+		self.movement_scale = movement_scale
+		self._dCurrentViewSize = movement_scale
+		self._set_clipping(near, far)
+		self.update()
+		self._refresh_active_viewer_properties()
+		update_toolbar = getattr(self.mainWindow, "updateNavigationToolbar", None)
+		if callable(update_toolbar):
+			update_toolbar()
+
+	@staticmethod
+	def can_use_scan_viewpoint(obj):
+		"""Return whether an object has a supported local acquisition origin."""
+		from ..sphereGrid import SphereGrid
+		from ..pointCloud import PointCloud
+		return isinstance(obj, SphereGrid) or (
+			isinstance(obj, PointCloud) and
+			getattr(obj, "e57_acquisition_origin_known", False))
+
+	def set_fixed_orientation(self, eye, up, size=200.0, center=None):
+		"""Lock this viewer to a workspace-aligned orthographic plane."""
+		self._dDefaultViewSize = float(size)
+		self._fixed_orientation = (tuple(eye), tuple(up))
+		self._fixed_center = np.asarray(center if center is not None else (0, 0, 0), dtype=float)
+		self._projection = GLViewer.Projection.ORTHOGONAL
+		self.setViewScale(size)
+		self.transform.reset()
+		self.transform.setTranslation(*(-self._fixed_center))
+		self.recalcView()
+		self.update()
+
+	def zoom_orthographic(self, wheel_delta):
+		"""Change apparent scale in a fixed view without moving scene objects."""
+		if not np.isfinite(wheel_delta):
+			return
+		factor = 0.9 ** (wheel_delta / 120.0)
+		self._dOrthoViewSize = float(np.clip(
+			self._dOrthoViewSize * factor, self.ORTHO_VIEW_SIZE_MIN, self.ORTHO_VIEW_SIZE_MAX))
+		self.recalcView()
+		self.update()
+		self._refresh_active_viewer_properties()
+
+	def _refresh_active_viewer_properties(self):
+		"""Refresh viewer controls without replacing a selected object's panel."""
+		window = self.mainWindow
+		if (window.workspace.m_currentObject is not None or
+				window.currentGLViewer() is not self):
+			return
+		properties = window.dock["properties"]
+		if properties.isShowingViewer(self):
+			properties.updateProperties()
 
 	def pan_to_bounding_box(self, bb_min, bb_max):
 		"""Przesuwa scenę (pan) tak by środek AABB znalazł się w punkcie [0,0,0]
@@ -322,6 +977,9 @@ class GLViewer(QOpenGLWidget):
 
 	def resizeGL( self, w, h):
 		QOpenGLWidget.resizeGL(self, w, h)
+		# Qt passes logical size here; GL viewport and widget FBO use device pixels.
+		dpr = self.devicePixelRatioF()
+		fb_w, fb_h = _framebuffer_pixels(w, h, dpr)
 	
 		glMatrixMode( GL_PROJECTION )
 		glLoadIdentity()
@@ -330,13 +988,13 @@ class GLViewer(QOpenGLWidget):
 		# sW=w;
 		# sH=h;
 	
-		glViewport( 0, 0, w, h )
-		self._render_viewport = (0, 0, int(w), int(h))
-		glScissor( 0, 0, w, h )
+		glViewport( 0, 0, fb_w, fb_h )
+		self._render_viewport = (0, 0, fb_w, fb_h)
+		glScissor( 0, 0, fb_w, fb_h )
 	
-		self._fAspect = float(w) / h
-	
-		self.recalcView()
+		if w > 0 and h > 0:
+			self._fAspect = float(w) / h
+			self.recalcView()
 	
 		glMatrixMode( GL_MODELVIEW )
 	
@@ -442,6 +1100,8 @@ class GLViewer(QOpenGLWidget):
 		self.update()
 
 	def applyProjection(self, projection=None):
+		if self._fixed_orientation is not None and projection not in (None, GLViewer.Projection.ORTHOGONAL):
+			return
 		if projection is not None:
 			self._projection = projection
 
@@ -453,33 +1113,77 @@ class GLViewer(QOpenGLWidget):
 
 
 	def rotate_object(self, obj:Transform, xAngle, yAngle, zAngle=0.0):
-		lck = obj.locked
-		# print('rotate_object: locked' if lck else 'rotate_object: unlocked')
-		if lck:
+		"""Rotate an object about its midpoint around screen axes.
+
+		The object stores a parent-space TRS. The orthogonality check determines
+		whether the step is a pure parent-space rotation while retaining the
+		object's scale. It does not test TRS decompositions with altered scale.
+		Unsupported steps are rejected before any object state changes.
+		"""
+		if obj.locked:
 			return
-		
-		midpoint = obj.getMidpoint()
-		p1 = obj.toNumPy().dot(np.array([*midpoint, 1.0]))[:3]
+		right, up, _, backward = self._camera_basis()
+		mapping = self._object_parent_to_camera_linear(obj)
+		steps = []
+		for angle, camera_axis in ((xAngle, right), (yAngle, up), (zAngle, backward)):
+			if not np.isfinite(angle):
+				raise NavigationRejected("rotation angle must be finite")
+			if angle == 0.0:
+				continue
+			rotvec = camera_axis * np.radians(angle)
+			if not np.isfinite(rotvec).all():
+				raise NavigationRejected("rotation angle must be finite")
+			camera_rotation = Rotation.from_rotvec(rotvec).as_matrix()
+			parent_rotation = np.linalg.solve(mapping, camera_rotation @ mapping)
+			if not np.allclose(parent_rotation.T @ parent_rotation, np.eye(3), atol=1e-10, rtol=0.0):
+				raise NavigationRejected("camera-relative rotation requires shear in the object parent space")
+			rotvec = Rotation.from_matrix(parent_rotation).as_rotvec()
+			magnitude = np.linalg.norm(rotvec)
+			if magnitude:
+				steps.append((np.degrees(magnitude), rotvec / magnitude))
+		pivot = obj.toNumPy() @ np.array([*obj.getMidpoint(), 1.0])
+		for angle, axis in steps:
+			obj.rotate(angle, axis, origin=pivot[:3])
 
-		inv_rot = self.transform.m_rotation.inv()
+	def _camera_basis(self):
+		"""Validate the look-at inputs before using camera axes for navigation."""
+		try:
+			return camera_basis(self._camera.pos, self._camera.dir, self._camera.up)
+		except ValueError as error:
+			raise NavigationRejected(str(error)) from error
 
-		# osie ekranu → world space
-		xAxis = inv_rot.apply([1.0, 0.0, 0.0])
-		yAxis = inv_rot.apply([0.0, 1.0, 0.0])
-		zAxis = inv_rot.apply([0.0, 0.0, 1.0])
-
-		obj.rotate(xAngle, xAxis, origin=p1)
-		obj.rotate(yAngle, yAxis, origin=p1)
-		obj.rotate(zAngle, zAxis, origin=p1)
+	def _object_parent_to_camera_linear(self, obj):
+		"""Map vectors in an object's parent frame into camera-input space."""
+		parent = obj.parent
+		parent_matrix = (np.eye(4) if parent is None
+		                 else np.asarray(parent.getGlobalTransformation(), dtype=float))
+		try:
+			display_scale = millimeters_to_display_scale(self.display_unit)
+		except ValueError as error:
+			raise NavigationRejected(str(error)) from error
+		mapping = self.transform.toNumPy()[:3, :3] @ (display_scale * parent_matrix[:3, :3])
+		condition = np.linalg.cond(mapping) if np.isfinite(mapping).all() else np.inf
+		if not np.isfinite(condition) or condition > 1e12:
+			raise NavigationRejected("object parent-to-camera mapping must be finite and invertible")
+		return mapping
 
 
 	def rotate_scene(self, xAngle, yAngle, zAngle=0.0):
-		self.transform.rotate(xAngle, [1.0, 0.0, 0.0])
-		self.transform.rotate(yAngle, [0.0, 1.0, 0.0])
-		self.transform.rotate(zAngle, [0.0, 0.0, 1.0])
+		"""Pre-multiply viewer rotations around camera right, up and backward."""
+		right, up, _, backward = self._camera_basis()
+		if not np.isfinite((xAngle, yAngle, zAngle)).all():
+			raise NavigationRejected("rotation angles must be finite")
+		for angle, axis in ((xAngle, right), (yAngle, up), (zAngle, backward)):
+			if angle:
+				self.transform.rotate(angle, axis)
 
 
 	def rotate(self, dx, dy, dz=0.0):
+		if self.navigation_mode == GLViewer.NavigationMode.LOOK_AROUND:
+			self.rotate_observer(dx, dy, dz)
+			return
+		if self.width() <= 0 or self.height() <= 0 or not np.isfinite((dx, dy, dz)).all():
+			raise NavigationRejected("rotation requires finite deltas and a nonempty viewport")
 		# przeliczenie pikseli na stopnie
 		xAngle = (dy / self.height()) * 180.0
 		yAngle = (dx / self.width())  * 180.0
@@ -494,6 +1198,8 @@ class GLViewer(QOpenGLWidget):
 			self.rotate_object(obj, xAngle, yAngle, zAngle)
 			self.transformChanged.emit(obj)
 		else:
+			if self._fixed_orientation is not None:
+				return
 			self.rotate_scene(xAngle, yAngle, zAngle)
 			self.transformChanged.emit(self)
 
@@ -501,40 +1207,45 @@ class GLViewer(QOpenGLWidget):
 		self.mainWindow.dock["properties"].updateProperties()
 
 	def translate(self, dx, dy, dz=0.0):
-		dist = np.linalg.norm(self._camera.pos)  # odległość kamery od środka sceny
+		"""Move the viewer or current object along camera right, up and forward."""
+		if self.navigation_mode == GLViewer.NavigationMode.LOOK_AROUND:
+			self.translate_observer(dx, dy, dz)
+			return
+		right, up, forward, _ = self._camera_basis()
+		if not np.isfinite((dx, dy, dz)).all() or self.width() <= 0 or self.height() <= 0:
+			raise NavigationRejected("translation requires finite deltas and a nonempty viewport")
+		dist = np.linalg.norm(np.asarray(self._camera.dir) - self._camera.pos)
 		scale = dist * 0.75                       # współczynnik czułości
-		stepX = scale * dx / self.width()
-		stepY = scale * dy / self.height()
+		if self._fixed_orientation is not None:
+			stepX = (self._right - self._left) * dx / self.width()
+			stepY = (self._top - self._bottom) * dy / self.height()
+		else:
+			stepX = scale * dx / self.width()
+			stepY = scale * dy / self.height()
 		stepZ = scale * dz / self.height()
-
-		# --- osie ekranu z kamery ---
-		forward = np.array(self._camera.dir, dtype=float)   # Z ekranu
-		forward /= np.linalg.norm(forward)
-
-		up = np.array(self._camera.up, dtype=float)         # Y ekranu
-		up /= np.linalg.norm(up)
-
-		right = np.cross(forward, up)                       # X ekranu
-		right /= np.linalg.norm(right)
+		if not np.isfinite((stepX, stepY, stepZ)).all():
+			raise NavigationRejected("translation step must be finite")
 
 		obj = self.mainWindow.workspace.m_currentObject
+		if self._fixed_orientation is not None and obj is None and dz != 0.0:
+			return
 
 		if obj is None:
 			# --- przesuwanie kamery ---
 			# używamy czystych osi kamery → typowy screen-space
 			move = stepX * right + stepY * up + stepZ * forward
+			if not np.isfinite(move).all():
+				raise NavigationRejected("viewer translation must be finite")
 			self.transform.translate(*move)
+			self._update_orbit_clipping()
 			self.transformChanged.emit(self)
 			#print("translacja KAMERY:", move)
 		elif isinstance(obj, Transform) and not obj.locked:
-			# --- przesuwanie obiektu ---
-			# osie kamery przekształcone do układu Workspace (uwzględniają obrót sceny)
-			inv_rot = self.transform.m_rotation.inv()
-			right_ws = inv_rot.apply(right)
-			up_ws = inv_rot.apply(up)
-			forward_ws = inv_rot.apply(forward)
-
-			move = stepX * right_ws + stepY * up_ws + stepZ * forward_ws
+			# Map the camera-space step through viewer, unit and parent transforms.
+			mapping = self._object_parent_to_camera_linear(obj)
+			move = np.linalg.solve(mapping, stepX * right + stepY * up + stepZ * forward)
+			if not np.isfinite(move).all():
+				raise NavigationRejected("object translation must be finite")
 			obj.translate(*move)
 			self.transformChanged.emit(obj)
 			#print("translacja OBIEKTU:", move)
@@ -555,6 +1266,34 @@ class GLViewer(QOpenGLWidget):
 				else:
 					painter.drawPoint(pos)
 			painter.end()
+
+	def _navigate_left_drag(self, dx, dy, modifiers):
+		"""Dispatch the existing left-drag gestures without handling their errors."""
+		vertical_delta = (dy if self.navigation_mode == GLViewer.NavigationMode.LOOK_AROUND
+		                  else -dy)
+		if modifiers == Qt.ShiftModifier:
+			self.translate(0.0, 0.0, vertical_delta)
+		elif modifiers == Qt.ControlModifier:
+			self.translate(dx, vertical_delta, 0.0)
+		elif modifiers == Qt.AltModifier:
+			if self.navigation_mode == GLViewer.NavigationMode.LOOK_AROUND:
+				self.rotate_observer_interactive(0.0, 0.0, dx)
+			else:
+				self.rotate(0.0, 0.0, dx)
+		else:
+			if self.navigation_mode == GLViewer.NavigationMode.LOOK_AROUND:
+				self.rotate_observer_interactive(dx, dy, 0.0)
+			else:
+				self.rotate(dx, dy, 0.0)
+
+	def _report_navigation_rejection(self, error):
+		"""Show at most one transient status message during a rejected gesture."""
+		if self._navigation_rejection_reported:
+			return
+		self._navigation_rejection_reported = True
+		status_bar = getattr(self.mainWindow, "statusBar", None)
+		if callable(status_bar):
+			status_bar().showMessage(str(error), 3000)
 				
 	def mouseMoveEvent(self, event):
 		# Zapisz pozycję kursora (dla rysowania kółka)
@@ -594,18 +1333,10 @@ class GLViewer(QOpenGLWidget):
 
 			if event.buttons() & Qt.MouseButton.LeftButton:
 				modifiers = QApplication.keyboardModifiers()
-				if modifiers == Qt.ShiftModifier:
-					# zoom (przód/tył wzdłuż osi kamery)
-					self.translate(0.0, 0.0, -dy)
-				elif modifiers == Qt.ControlModifier:
-					# przesuwanie w płaszczyźnie ekranu
-					self.translate(dx, -dy, 0.0)
-				elif modifiers == Qt.AltModifier:
-					# obrót "skrętny" wokół osi Z
-					self.rotate(0.0, 0.0, dx)
-				else:	
-					# obrót
-					self.rotate(dx, dy, 0.0)
+				try:
+					self._navigate_left_drag(dx, dy, modifiers)
+				except NavigationRejected as error:
+					self._report_navigation_rejection(error)
 
 			elif event.buttons() & Qt.MouseButton.RightButton:
 				obj = self.mainWindow.workspace.m_currentObject
@@ -618,6 +1349,7 @@ class GLViewer(QOpenGLWidget):
 		
 
 	def mousePressEvent(self, event ):
+		self._navigation_rejection_reported = False
 		if self.selection_mode and event.button() == Qt.MouseButton.LeftButton:
 			self._cancel_mouse_gesture(event)
 			self.is_drawing_selection = True
@@ -640,6 +1372,7 @@ class GLViewer(QOpenGLWidget):
 		self.mousePressedSignal.emit((self,event))
 
 	def mouseReleaseEvent(self, event ):
+		self._navigation_rejection_reported = False
 		if self._mouse_gesture_owner is not None:
 			if event.button() == self._mouse_gesture_button:
 				self._release_mouse_gesture(event)
@@ -723,9 +1456,11 @@ class GLViewer(QOpenGLWidget):
 
 	def closeEvent(self, event):
 		self._cancel_mouse_gesture(event)
+		self._release_wboit_with_current_context()
 		super().closeEvent(event)
 
 	def wheelEvent(self, event):
+		self._navigation_rejection_reported = False
 		if self.selection_mode:
 			# W trybie zaznaczania - zmień grubość pędzla
 			dy = float(event.angleDelta().y())
@@ -734,10 +1469,17 @@ class GLViewer(QOpenGLWidget):
 			else:
 				self.brush_size = max(self.brush_size - 1, 1)   # Minimalnie 1
 			self.update()
+		elif self._fixed_orientation is not None:
+			self.zoom_orthographic(float(event.angleDelta().y()))
 		else:
 			# Normalny zoom
 			dy = float(event.angleDelta().y())
-			self.translate( 0.0, 0.0, -dy )
+			try:
+				self.translate(0.0, 0.0, -dy)
+			except NavigationRejected as error:
+				if self.navigation_mode != GLViewer.NavigationMode.LOOK_AROUND:
+					raise
+				self._report_navigation_rejection(error)
 
 	def _drainGLAttribStack(self):
 		"""Opróżnia stos atrybutów GL w przypadku niesparowanych Push/Pop
@@ -850,13 +1592,7 @@ class GLViewer(QOpenGLWidget):
 		if s_mm != 1.0:
 			glScalef(s_mm, s_mm, s_mm)
 		try:
-			wboit_reinit = False
-			cam_pos = list(self._camera.pos)
-			view_dir = [
-				self._camera.dir[0] - self._camera.pos[0],
-				self._camera.dir[1] - self._camera.pos[1],
-				self._camera.dir[2] - self._camera.pos[2],
-			]
+			cam_pos, view_dir = self._camera_workspace_pose()
 			ws = self.mainWindow.workspace
 
 			# Pass 1: normalny render dla obiektów nieprzezroczystych.
@@ -866,15 +1602,19 @@ class GLViewer(QOpenGLWidget):
 			# Pass 2 (opcjonalnie): WBOIT dla przezroczystych obiektów.
 			# Uruchamiamy tylko jeśli scena ma przezroczyste obiekty.
 			if ws.has_transparent():
-				# Zainicjuj WBOIT resources jeśli potrzeba
-				w, h = self.width(), self.height()
-				if (getattr(self, '_wboit_fbo', None) is None or
-					getattr(self, '_wboit_w', 0) != w or
-					getattr(self, '_wboit_h', 0) != h):
+				# resizeGL records the full framebuffer, not a sub-viewport.
+				w, h = (self._render_viewport[2:] if self._render_viewport is not None
+					else _framebuffer_pixels(self.width(), self.height(),
+					                         self.devicePixelRatioF()))
+				if (not all((self._wboit_fbo, self._wboit_accum_tex,
+					self._wboit_reveal_tex, self._wboit_depth_rb,
+					self._wboit_composite_prog, self._wboit_empty_vao)) or
+					self._wboit_accum_loc is None or self._wboit_reveal_loc is None or
+					self._wboit_w != w or self._wboit_h != h):
 					self._init_wboit_resources(w, h)
-					wboit_reinit = True
 
-				if getattr(self, '_wboit_fbo', None) is not None:
+				if (self._wboit_fbo is not None and self._wboit_w == w and
+					self._wboit_h == h and self._wboit_composite_prog is not None):
 					# Zapamiętaj bieżący FBO (może być Qt-internal FBO, nie 0)
 					prev_fb = glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING)
 					prev_read_fb = glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING)
@@ -943,9 +1683,6 @@ class GLViewer(QOpenGLWidget):
 			glPopMatrix()
 			# Upewnij się że stos attribs jest czysty po renderowaniu obiektów
 			self._drainGLAttribStack()
-			if wboit_reinit and not getattr(self, '_wboit_refresh_pending', False):
-				self._wboit_refresh_pending = True
-				QTimer.singleShot(0, self._trigger_wboit_refresh)
 	
 		# //rysujGimbal();
 	
@@ -956,103 +1693,194 @@ class GLViewer(QOpenGLWidget):
 
 	# ---------- WBOIT helpers ----------
 
-	def _trigger_wboit_refresh(self):
-		self._wboit_refresh_pending = False
-		self.update()
+	def _wboit_context_matches(self):
+		"""Require the original live native context for viewer-local GL handles."""
+		context = self._wboit_context
+		current = QOpenGLContext.currentContext()
+		return (context is not None and current is not None and
+				not sip.isdeleted(context) and
+				int(sip.unwrapinstance(current)) == self._wboit_context_id and
+				current == context)
+
+	def _register_wboit_context_cleanup(self):
+		"""Own WBOIT handles for this widget's native context only."""
+		context = self.context()
+		context_id = int(sip.unwrapinstance(context))
+		if self._wboit_context is context:
+			return
+		# A lost context cannot be used to delete its handles.
+		self._clear_wboit_handles()
+		self._wboit_context = context
+		self._wboit_context_id = context_id
+		viewer_ref = weakref.ref(self)
+
+		def context_destroyed(context=context, viewer_ref=viewer_ref):
+			viewer = viewer_ref()
+			if viewer is not None and viewer._wboit_context is context:
+				viewer._release_wboit_with_current_context()
+				viewer._clear_wboit_handles()
+				viewer._wboit_context = None
+				viewer._wboit_context_id = None
+
+		context.aboutToBeDestroyed.connect(context_destroyed)
+
+	def _clear_wboit_handles(self, attachments_only=False):
+		"""Invalidate cached names even if the native context is unavailable."""
+		self._wboit_fbo = None
+		self._wboit_accum_tex = None
+		self._wboit_reveal_tex = None
+		self._wboit_depth_rb = None
+		self._wboit_w = self._wboit_h = 0
+		if not attachments_only:
+			self._wboit_composite_prog = None
+			self._wboit_empty_vao = None
+			self._wboit_accum_loc = None
+			self._wboit_reveal_loc = None
+
+	def _release_wboit_resources(self, attachments_only=False):
+		"""Delete this viewer's handles only in their originating GL context."""
+		allowed = self._wboit_context_matches()
+		handles = (self._wboit_fbo, self._wboit_accum_tex,
+				self._wboit_reveal_tex, self._wboit_depth_rb,
+				self._wboit_composite_prog, self._wboit_empty_vao)
+		self._clear_wboit_handles(attachments_only)
+		if not allowed:
+			return False
+		errors = []
+		for handle, delete in zip(handles, (glDeleteFramebuffers, glDeleteTextures,
+				glDeleteTextures, glDeleteRenderbuffers)):
+			if handle:
+				try:
+					delete(1, [handle])
+				except Exception as error:
+					errors.append(error)
+		if not attachments_only:
+			if handles[4]:
+				try:
+					glDeleteProgram(handles[4])
+				except Exception as error:
+					errors.append(error)
+			if handles[5]:
+				try:
+					glDeleteVertexArrays(1, [handles[5]])
+				except Exception as error:
+					errors.append(error)
+		if errors:
+			print(f'WBOIT cleanup errors: {errors!r}')
+		return not errors
+
+	def _release_wboit_with_current_context(self):
+		"""Make the owning widget current for close and Qt destruction signals."""
+		context = self._wboit_context
+		if context is None:
+			return
+		made_current = False
+		if not self._wboit_context_matches():
+			try:
+				if sip.isdeleted(context) or self.context() != context:
+					self._clear_wboit_handles()
+					return
+				self.makeCurrent()
+				made_current = True
+			except RuntimeError:
+				self._clear_wboit_handles()
+				return
+		try:
+			self._release_wboit_resources()
+		finally:
+			if made_current and self._wboit_context_matches():
+				self.doneCurrent()
 
 	def _init_wboit_resources(self, w, h):
-		"""Tworzy FBO + tekstury dla WBOIT i kompiluje shader composite."""
-		from ..shaders import load_and_compile_shader as _lcs
-		# Zwolnij stare zasoby (jeśli są)
-		if getattr(self, '_wboit_fbo', None) is not None:
-			glDeleteFramebuffers(1, [self._wboit_fbo])
-			glDeleteTextures(1, [self._wboit_accum_tex])
-			glDeleteTextures(1, [self._wboit_reveal_tex])
-			glDeleteRenderbuffers(1, [self._wboit_depth_rb])
-			self._wboit_fbo = None
-
+		"""Create a complete per-view WBOIT set; retain context objects on resize."""
+		from ..shaders import create_program
+		if w <= 0 or h <= 0:
+			return False
+		current = QOpenGLContext.currentContext()
+		if current is None:
+			return False
+		if self._wboit_context is not current:
+			self._register_wboit_context_cleanup()
+		if not self._wboit_context_matches():
+			return False
+		if (all((self._wboit_fbo, self._wboit_accum_tex,
+				self._wboit_reveal_tex, self._wboit_depth_rb,
+				self._wboit_composite_prog, self._wboit_empty_vao)) and
+				self._wboit_accum_loc is not None and self._wboit_reveal_loc is not None and
+				self._wboit_w == w and self._wboit_h == h):
+			return True
+		read_fb = int(glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING))
+		draw_fb = int(glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING))
+		texture = int(glGetIntegerv(GL_TEXTURE_BINDING_2D))
+		renderbuffer = int(glGetIntegerv(GL_RENDERBUFFER_BINDING))
+		# Decide restoration before deletion: GL may reuse a deleted numeric name.
+		old_fbo = self._wboit_fbo
+		old_textures = (self._wboit_accum_tex, self._wboit_reveal_tex)
+		old_renderbuffer = self._wboit_depth_rb
+		qt_fbo = int(self.defaultFramebufferObject()) if old_fbo else 0
+		restore_read_fb = qt_fbo if old_fbo and read_fb == old_fbo else read_fb
+		restore_draw_fb = qt_fbo if old_fbo and draw_fb == old_fbo else draw_fb
+		restore_texture = (0 if texture and texture in old_textures else texture)
+		restore_renderbuffer = (0 if old_renderbuffer and renderbuffer == old_renderbuffer
+			else renderbuffer)
+		if self._wboit_fbo:
+			self._release_wboit_resources(attachments_only=True)
 		try:
-			fbo = glGenFramebuffers(1)
-			glBindFramebuffer(GL_FRAMEBUFFER, fbo)
-
-			# Attachment 0: RGBA32F – akumulacja ważonych kolorów
-			accum_tex = glGenTextures(1)
-			glBindTexture(GL_TEXTURE_2D, accum_tex)
+			if not self._wboit_composite_prog:
+				self._wboit_composite_prog = create_program(
+					vertex_shader_name='wboit_composite.vert',
+					fragment_shader_name='wboit_composite.frag')
+				self._wboit_accum_loc = glGetUniformLocation(self._wboit_composite_prog, 'u_accum')
+				self._wboit_reveal_loc = glGetUniformLocation(self._wboit_composite_prog, 'u_reveal')
+				if self._wboit_accum_loc < 0 or self._wboit_reveal_loc < 0:
+					raise RuntimeError('WBOIT composite uniform is missing')
+			if not self._wboit_empty_vao:
+				self._wboit_empty_vao = glGenVertexArrays(1)
+			if not self._wboit_empty_vao:
+				raise RuntimeError('WBOIT VAO creation failed')
+			self._wboit_fbo = glGenFramebuffers(1)
+			if not self._wboit_fbo:
+				raise RuntimeError('WBOIT framebuffer creation failed')
+			glBindFramebuffer(GL_FRAMEBUFFER, self._wboit_fbo)
+			self._wboit_accum_tex = glGenTextures(1)
+			if not self._wboit_accum_tex:
+				raise RuntimeError('WBOIT accumulation texture creation failed')
+			glBindTexture(GL_TEXTURE_2D, self._wboit_accum_tex)
 			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, w, h, 0, GL_RGBA, GL_FLOAT, None)
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST)
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
-			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-			                       GL_TEXTURE_2D, accum_tex, 0)
-
-			# Attachment 1: RGBA8 – produkt (1-alpha)
-			reveal_tex = glGenTextures(1)
-			glBindTexture(GL_TEXTURE_2D, reveal_tex)
+			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+				self._wboit_accum_tex, 0)
+			self._wboit_reveal_tex = glGenTextures(1)
+			if not self._wboit_reveal_tex:
+				raise RuntimeError('WBOIT revealage texture creation failed')
+			glBindTexture(GL_TEXTURE_2D, self._wboit_reveal_tex)
 			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, None)
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST)
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
-			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1,
-			                       GL_TEXTURE_2D, reveal_tex, 0)
-
-			# Depth+stencil renderbuffer – musi być GL_DEPTH24_STENCIL8 aby format
-			# zgadzał się z Qt FBO (Qt ustawia stencilBufferSize=8), dzięki czemu
-			# glBlitFramebuffer dla depth nie generuje GL_INVALID_OPERATION.
-			depth_rb = glGenRenderbuffers(1)
-			glBindRenderbuffer(GL_RENDERBUFFER, depth_rb)
+			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D,
+				self._wboit_reveal_tex, 0)
+			self._wboit_depth_rb = glGenRenderbuffers(1)
+			if not self._wboit_depth_rb:
+				raise RuntimeError('WBOIT depth buffer creation failed')
+			glBindRenderbuffer(GL_RENDERBUFFER, self._wboit_depth_rb)
 			glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h)
 			glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
-			                          GL_RENDERBUFFER, depth_rb)
-
-			status = glCheckFramebufferStatus(GL_FRAMEBUFFER)
+				GL_RENDERBUFFER, self._wboit_depth_rb)
+			status = int(glCheckFramebufferStatus(GL_FRAMEBUFFER))
 			if status != GL_FRAMEBUFFER_COMPLETE:
-				print(f"WBOIT FBO niekompletny: 0x{status:X}")
-				glBindFramebuffer(GL_FRAMEBUFFER, 0)
-				glDeleteFramebuffers(1, [fbo])
-				glDeleteTextures(1, [accum_tex])
-				glDeleteTextures(1, [reveal_tex])
-				glDeleteRenderbuffers(1, [depth_rb])
-				self._wboit_fbo = None
-				return
-
-			self._wboit_fbo        = fbo
-			self._wboit_accum_tex  = accum_tex
-			self._wboit_reveal_tex = reveal_tex
-			self._wboit_depth_rb   = depth_rb
-			self._wboit_w          = w
-			self._wboit_h          = h
-			glBindFramebuffer(GL_FRAMEBUFFER, 0)
-			print(f"WBOIT FBO zainicjowany: {w}x{h}")
-
-		except Exception as e:
-			print(f"WBOIT FBO błąd inicjalizacji: {e}")
-			self._wboit_fbo = None
-			return
-
-		# Kompiluj shader composite (tylko raz)
-		if getattr(self, '_wboit_composite_prog', None) is None:
-			try:
-				vs   = _lcs('wboit_composite.vert', GL_VERTEX_SHADER)
-				fs   = _lcs('wboit_composite.frag', GL_FRAGMENT_SHADER)
-				prog = glCreateProgram()
-				glAttachShader(prog, vs)
-				glAttachShader(prog, fs)
-				glLinkProgram(prog)
-				if not glGetProgramiv(prog, GL_LINK_STATUS):
-					print(glGetProgramInfoLog(prog))
-					glDeleteProgram(prog)
-					self._wboit_composite_prog = None
-				else:
-					glDeleteShader(vs)
-					glDeleteShader(fs)
-					self._wboit_composite_prog  = prog
-					self._wboit_accum_loc  = glGetUniformLocation(prog, 'u_accum')
-					self._wboit_reveal_loc = glGetUniformLocation(prog, 'u_reveal')
-			except Exception as e:
-				print(f"WBOIT composite shader błąd: {e}")
-				self._wboit_composite_prog = None
-
-		# Pusty VAO dla fullscreen triangle (gl_VertexID trick)
-		if getattr(self, '_wboit_empty_vao', None) is None:
-			self._wboit_empty_vao = glGenVertexArrays(1)
+				raise RuntimeError(f'WBOIT framebuffer incomplete: 0x{status:X}')
+			self._wboit_w, self._wboit_h = w, h
+			return True
+		except Exception as error:
+			self._release_wboit_resources()
+			print(f'WBOIT unavailable; opaque objects remain visible: {error!r}')
+			return False
+		finally:
+			glBindFramebuffer(GL_READ_FRAMEBUFFER, restore_read_fb)
+			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, restore_draw_fb)
+			glBindTexture(GL_TEXTURE_2D, restore_texture)
+			glBindRenderbuffer(GL_RENDERBUFFER, restore_renderbuffer)
 
 	def _composite_wboit(self):
 		"""Rysuje fullscreen quad łącząc WBOIT accum+reveal z tłem opaque."""
@@ -1067,22 +1895,29 @@ class GLViewer(QOpenGLWidget):
 		glPushMatrix()
 		glLoadIdentity()
 
-		glUseProgram(self._wboit_composite_prog)
-
+		previous_unit = int(glGetIntegerv(GL_ACTIVE_TEXTURE))
 		glActiveTexture(GL_TEXTURE0)
-		glBindTexture(GL_TEXTURE_2D, self._wboit_accum_tex)
-		glUniform1i(self._wboit_accum_loc, 0)
-
+		previous_texture0 = int(glGetIntegerv(GL_TEXTURE_BINDING_2D))
 		glActiveTexture(GL_TEXTURE1)
-		glBindTexture(GL_TEXTURE_2D, self._wboit_reveal_tex)
-		glUniform1i(self._wboit_reveal_loc, 1)
-
-		glBindVertexArray(self._wboit_empty_vao)
-		glDrawArrays(GL_TRIANGLES, 0, 3)
-		glBindVertexArray(0)
-
-		glUseProgram(0)
-		glActiveTexture(GL_TEXTURE0)
+		previous_texture1 = int(glGetIntegerv(GL_TEXTURE_BINDING_2D))
+		try:
+			glUseProgram(self._wboit_composite_prog)
+			glActiveTexture(GL_TEXTURE0)
+			glBindTexture(GL_TEXTURE_2D, self._wboit_accum_tex)
+			glUniform1i(self._wboit_accum_loc, 0)
+			glActiveTexture(GL_TEXTURE1)
+			glBindTexture(GL_TEXTURE_2D, self._wboit_reveal_tex)
+			glUniform1i(self._wboit_reveal_loc, 1)
+			glBindVertexArray(self._wboit_empty_vao)
+			glDrawArrays(GL_TRIANGLES, 0, 3)
+		finally:
+			glBindVertexArray(0)
+			glUseProgram(0)
+			glActiveTexture(GL_TEXTURE0)
+			glBindTexture(GL_TEXTURE_2D, previous_texture0)
+			glActiveTexture(GL_TEXTURE1)
+			glBindTexture(GL_TEXTURE_2D, previous_texture1)
+			glActiveTexture(previous_unit)
 
 		# Przywróć macierze
 		glMatrixMode(GL_PROJECTION)
@@ -1324,40 +2159,7 @@ class GLViewer(QOpenGLWidget):
 		return np.dot(m, translation)
 
 	def get_mouse_ray(self, x, y):
-			w = self.width()
-			h = self.height()
-
-			win_x = float(x) / w
-			win_y = float(h - y) / h  # Inwersja osi Y
-
-			# Get the normalized device coordinates (NDC)
-			near_ndc = np.array([win_x * 2 - 1, win_y * 2 - 1, -1.0, 1.0], dtype=np.float32)
-			far_ndc = np.array([win_x * 2 - 1, win_y * 2 - 1,  1.0, 1.0], dtype=np.float32)
-
-			# Obliczenie macierzy modelview dla kamery
-			center = [0, 0, 0]  # Punkt patrzenia
-			view_matrix = self.look_at(self._camera.pos, center, self._camera.up)
-
-			model_matrix = self.transform.toNumPy()
-
-			# Obliczenie macierzy projekcji
-			if self._projection == GLViewer.Projection.PERSPECTIVE:
-				projection_matrix = self.calculate_frustum_matrix(self._left, self._right, self._bottom, self._top, self._near, self._far)
-			else:
-				projection_matrix = self.calculate_ortho_matrix(self._left, self._right, self._bottom, self._top, self._near, self._far)
-
-
-			# Calculate the combined MVP matrix
-			mvp_matrix = np.dot( np.dot( projection_matrix, view_matrix ), model_matrix )
-
-			mvp_inv = np.linalg.inv(mvp_matrix)
-
-			# Convert NDC to world space coordinates
-			near_ray = np.dot(mvp_inv, near_ndc)
-			far_ray = np.dot(mvp_inv, far_ndc)
-
-			# Normalize the rays
-			near_ray = near_ray / near_ray[3]
-			far_ray = far_ray / far_ray[3]
-
-			return near_ray, far_ray
+			"""Return near/far points from the same camera and scene transform used to render."""
+			from ..view_transform import unproject_segment
+			segment = unproject_segment(self.view_transform_snapshot(), (x, y))
+			return np.r_[segment.start, 1.0], np.r_[segment.end, 1.0]

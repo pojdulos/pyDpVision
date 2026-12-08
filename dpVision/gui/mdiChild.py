@@ -12,6 +12,7 @@ from enum import Enum
 from .gLViewer import GLViewer
 from .imageViewer import ImageViewer
 from .graphViewer import GraphViewer
+from .multiviewChild import MultiviewChild
 
 
 class ImageViewerChild(QWidget):
@@ -152,3 +153,16 @@ class MdiChild(QWidget):
                 subWindow.showNormal()
         subWindow.update()
         return subWindow
+
+    @staticmethod
+    def create_multiview(win, mdiArea):
+        """Open four GLViewers under one MDI subwindow."""
+        child = MultiviewChild(win, mdiArea)
+        child.setMinimumSize(400, 300)
+        child.setAttribute(Qt.WA_DeleteOnClose)
+        subwindow = mdiArea.addSubWindow(child)
+        subwindow.setAttribute(Qt.WA_DeleteOnClose)
+        subwindow.setWindowTitle("Workspace multiview")
+        subwindow.showNormal()
+        mdiArea.setActiveSubWindow(subwindow)
+        return subwindow

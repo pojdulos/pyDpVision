@@ -53,15 +53,15 @@ def look_at_matrix(eye, target, up):
 	forward = target - eye
 	forward_length = float(np.linalg.norm(forward))
 	up_length = float(np.linalg.norm(up))
-	if forward_length == 0.0:
+	if forward_length == 0.0 or not np.isfinite(forward_length):
 		raise ValueError("eye and target must be different")
-	if up_length == 0.0:
+	if up_length == 0.0 or not np.isfinite(up_length):
 		raise ValueError("up must be nonzero")
 	forward /= forward_length
 	up /= up_length
 	side = np.cross(forward, up)
 	side_length = float(np.linalg.norm(side))
-	if side_length <= 32.0 * np.finfo(np.float64).eps:
+	if not np.isfinite(side_length) or side_length <= 32.0 * np.finfo(np.float64).eps:
 		raise ValueError("up must not be parallel to the viewing direction")
 	side /= side_length
 	corrected_up = np.cross(side, forward)
@@ -69,6 +69,16 @@ def look_at_matrix(eye, target, up):
 	view[:3, :3] = np.vstack((side, corrected_up, -forward))
 	view[:3, 3] = -view[:3, :3] @ eye
 	return view
+
+
+def camera_basis(eye, target, up):
+	"""Return camera right, corrected up, forward and backward in input space.
+
+	The basis uses the same validation and orientation as ``look_at_matrix``.
+	Each returned vector is detached from the input and from the view matrix.
+	"""
+	basis = look_at_matrix(eye, target, up)[:3, :3]
+	return basis[0].copy(), basis[1].copy(), -basis[2].copy(), basis[2].copy()
 
 
 def perspective_frustum_matrix(left, right, bottom, top, near, far):

@@ -134,7 +134,7 @@ class _ParserSaveWorker(QObject):
 		targets = ()
 		try:
 			targets = parser_output_paths(self._parser_cls, self._obj, self._path) or ()
-			before = self._obj.content_fingerprint()
+			before = self._obj.external_content_fingerprint()
 			self.statusChanged.emit(f"Zapisywanie {self._parser_cls.descr}")
 			supports_progress = (hasattr(self._parser_cls, "supports_save_progress")
 				and self._parser_cls.supports_save_progress())

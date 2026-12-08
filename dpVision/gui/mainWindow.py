@@ -14,17 +14,21 @@ from .dockWidgetPluginList import DockWidgetPluginList
 from .dockWidgetPluginPanel import DockWidgetPluginPanel
 from .dockWidgetPythonConsole import DockWidgetPythonConsole
 from .mdiChild import MdiChild
+from .multiviewChild import MultiviewChild
 from .gLViewer import GLViewer
 from .graphViewer import GraphViewer
+from .externalSaveDialog import ExternalSaveConfirmationDialog
 from .taskManager import (
 	TaskManager, ParserLoadTaskRunner, ParserSaveTaskRunner,
 	WorkspaceLoadTaskRunner, _WORKSPACE_LOAD_CANCELLED,
 )
 import os
 import re
+import logging
 
 
 MAX_NUMBER_OF_RECENT_FILES = 10
+logger = logging.getLogger(__name__)
 
 
 def _default_shell_path(obj, context):
@@ -84,6 +88,10 @@ class MainWindow(QMainWindow):
 		self.actionNewGraphView = QAction("Scene graph", self)
 		self.menuNew.addAction(self.actionNewGraphView)
 		self.actionNewGraphView.triggered.connect(self.createGraphViewer)
+		self.actionNewMultiview = QAction("Workspace multiview (XY, XZ, YZ, 3D)", self)
+		self.menuNew.addAction(self.actionNewMultiview)
+		self.actionNewMultiview.triggered.connect(self.createMultiview)
+		self._build_navigation_toolbar()
 		self.action_File_SaveAs.triggered.connect(self.fileSave)
 		self.actionSaveWorkspace.triggered.connect(self.saveWorkspace)
 		self.actionOpenWorkspace.triggered.connect(self.openWorkspace)
@@ -169,12 +177,16 @@ class MainWindow(QMainWindow):
 		if not pending:
 			event.accept()
 			return
-		reply = QMessageBox.question(
-			self, "Unsaved external data",
-			f"{len(pending)} external object(s) are new, modified, or unverified. Save them before exiting?",
-			QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
-			QMessageBox.Save,
-		)
+		rows = MainWindow._external_save_confirmation_rows(self, pending)
+		for obj, state, reason, _hierarchy, source in rows:
+			logger.info(
+				"Pending external object label=%r type=%s id=%#x state=%s source=%r",
+				getattr(obj, "label", ""), type(obj).__name__, id(obj), state.value, source)
+			if reason:
+				logger.debug("External object id=%#x state=%s reason=%s", id(obj), state.value, reason)
+		dialog_parent = self if isinstance(self, QWidget) else None
+		dialog = ExternalSaveConfirmationDialog(rows, dialog_parent)
+		reply = dialog.exec_()
 		if reply == QMessageBox.Cancel:
 			event.ignore()
 			return
@@ -275,6 +287,8 @@ class MainWindow(QMainWindow):
 
 	@pyqtSlot(QMdiSubWindow)
 	def onSubWindowActivated(self, subWindow):
+		self.updateSelectionActions()
+		self.updateNavigationToolbar()
 		if not subWindow is None:
 			child = subWindow.widget()
 			if not child is None:
@@ -282,13 +296,171 @@ class MainWindow(QMainWindow):
 				# Without this guard, regaining window focus would overwrite the active
 				# object's property panel with the viewer properties.
 				if self.workspace.m_currentObject is None:
-					if not isinstance(child.m_widget, GraphViewer):
+					if isinstance(child, MultiviewChild):
+						if child.active_viewer is not None:
+							if not self.dock["properties"].isShowingViewer(child.active_viewer):
+								self.dock["properties"].selectionChanged(child.active_viewer)
+					elif not isinstance(child.m_widget, GraphViewer):
 						self.dock["properties"].selectionChanged(child.m_widget)
+
+	def updateSelectionActions(self):
+		"""Reflect the active GLViewer's local selection mode in shared actions."""
+		viewer = self.currentGLViewer()
+		available = viewer is not None
+		self.action_select_Vertex.setEnabled(available)
+		self.action_select_None.setEnabled(available)
+		if available:
+			self.action_select_Vertex.setChecked(bool(viewer.selection_mode))
+			self.action_select_None.setChecked(not viewer.selection_mode)
+		else:
+			self.action_select_Vertex.setChecked(False)
+			self.action_select_None.setChecked(True)
+
+	def _build_navigation_toolbar(self):
+		"""Expose active-view navigation and viewpoint actions in the main window."""
+		bar = QToolBar("View navigation", self)
+		bar.setObjectName("toolBarViewNavigation")
+		self.addToolBar(Qt.TopToolBarArea, bar)
+		self.navigationModeControl = QComboBox(bar)
+		self.navigationModeControl.addItem("Orbit", GLViewer.NavigationMode.ORBIT)
+		self.navigationModeControl.addItem("Look around", GLViewer.NavigationMode.LOOK_AROUND)
+		self.navigationModeControl.setToolTip("Active viewer navigation mode")
+		bar.addWidget(self.navigationModeControl)
+		self.referenceUpControl = QComboBox(bar)
+		for label, value in (("Up: X", GLViewer.ReferenceUp.WORKSPACE_X),
+		                     ("Up: Y", GLViewer.ReferenceUp.WORKSPACE_Y),
+		                     ("Up: Z", GLViewer.ReferenceUp.WORKSPACE_Z),
+		                     ("Up: Scan", GLViewer.ReferenceUp.SCAN),
+		                     ("Up: Free", GLViewer.ReferenceUp.FREE)):
+			self.referenceUpControl.addItem(label, value)
+		self.referenceUpControl.setToolTip(
+			"Interactive horizon alignment starts on the next yaw or pitch. Scan uses a documented acquisition axis when available; this does not assert physical level. Free retains unrestricted rotation.")
+		bar.addWidget(self.referenceUpControl)
+		self.navigationSpeedControl = QDoubleSpinBox(bar)
+		self.navigationSpeedControl.setRange(0.05, 20.0)
+		self.navigationSpeedControl.setSingleStep(0.25)
+		self.navigationSpeedControl.setDecimals(2)
+		self.navigationSpeedControl.setPrefix("Speed ")
+		bar.addWidget(self.navigationSpeedControl)
+		self.actionFitScene = bar.addAction("Fit scene")
+		self.actionWorkspaceOrigin = bar.addAction("Workspace origin")
+		self.actionScanViewpoint = bar.addAction("Scan viewpoint")
+		self.actionScanViewpoint.setToolTip(
+			"Reset to the selected scan's local acquisition origin and inspection direction. A SphereGrid origin is not necessarily a measured scanner position or physical gravity direction.")
+		self.actionResetViewer = bar.addAction("Reset view")
+		self.navigationModeControl.currentIndexChanged.connect(self._changeNavigationMode)
+		self.referenceUpControl.currentIndexChanged.connect(self._changeReferenceUp)
+		self.navigationSpeedControl.valueChanged.connect(self._changeNavigationSpeed)
+		self.actionFitScene.triggered.connect(self._fitActiveScene)
+		self.actionWorkspaceOrigin.triggered.connect(self._moveActiveViewerToOrigin)
+		self.actionScanViewpoint.triggered.connect(self._moveActiveViewerToScan)
+		self.actionResetViewer.triggered.connect(self._resetActiveViewer)
+		self.updateNavigationToolbar()
+
+	def updateNavigationToolbar(self):
+		"""Synchronize toolbar state with the currently active viewer and selection."""
+		if not hasattr(self, "navigationModeControl"):
+			return
+		viewer = self.currentGLViewer()
+		controls = (self.navigationModeControl, self.referenceUpControl,
+		            self.navigationSpeedControl)
+		for control in controls:
+			control.blockSignals(True)
+		available = viewer is not None
+		if available:
+			idx = self.navigationModeControl.findData(viewer.navigation_mode)
+			if idx >= 0:
+				self.navigationModeControl.setCurrentIndex(idx)
+			idx = self.referenceUpControl.findData(viewer.reference_up)
+			if idx >= 0:
+				self.referenceUpControl.setCurrentIndex(idx)
+			self.navigationSpeedControl.setValue(viewer.movement_speed)
+			fixed = viewer._fixed_orientation is not None
+			self.navigationModeControl.setEnabled(not fixed)
+			self.referenceUpControl.setEnabled(not fixed and
+			                                   viewer.navigation_mode == GLViewer.NavigationMode.LOOK_AROUND)
+			self.navigationSpeedControl.setEnabled(
+				not fixed and viewer.navigation_mode == GLViewer.NavigationMode.LOOK_AROUND)
+			self.actionFitScene.setEnabled(bool(viewer.mainWindow.workspace.m_data) and not fixed)
+			self.actionWorkspaceOrigin.setEnabled(not fixed)
+			try:
+				selected = self.dock["workspace"].getSelectedObjects()
+			except (AttributeError, RuntimeError):
+				selected = []
+			self.actionScanViewpoint.setEnabled(
+				not fixed and len(selected) == 1 and viewer.can_use_scan_viewpoint(selected[0]))
+		else:
+			self.navigationModeControl.setEnabled(False)
+			self.referenceUpControl.setEnabled(False)
+			self.navigationSpeedControl.setEnabled(False)
+			self.actionFitScene.setEnabled(False)
+			self.actionWorkspaceOrigin.setEnabled(False)
+			self.actionScanViewpoint.setEnabled(False)
+		self.actionResetViewer.setEnabled(available)
+		for control in controls:
+			control.blockSignals(False)
+
+	def _changeNavigationMode(self, _index):
+		viewer = self.currentGLViewer()
+		if viewer is None:
+			return
+		try:
+			viewer.set_navigation_mode(self.navigationModeControl.currentData())
+		except ValueError as error:
+			viewer._report_navigation_rejection(error)
+		self.updateNavigationToolbar()
+		self.dock["properties"].updateProperties()
+
+	def _changeReferenceUp(self, _index):
+		viewer = self.currentGLViewer()
+		if viewer is not None:
+			viewer.set_reference_up(self.referenceUpControl.currentData())
+		self.updateNavigationToolbar()
+
+	def _changeNavigationSpeed(self, value):
+		viewer = self.currentGLViewer()
+		if viewer is not None:
+			viewer.movement_speed = float(value)
+			self.dock["properties"].updateProperties()
+
+	def _fitActiveScene(self):
+		viewer = self.currentGLViewer()
+		if viewer is not None:
+			viewer.fit_scene()
+			self.updateNavigationToolbar()
+
+	def _moveActiveViewerToOrigin(self):
+		viewer = self.currentGLViewer()
+		if viewer is not None:
+			try:
+				viewer.move_observer_to_workspace_origin()
+			except ValueError as error:
+				viewer._report_navigation_rejection(error)
+
+	def _moveActiveViewerToScan(self):
+		viewer = self.currentGLViewer()
+		if viewer is not None:
+			try:
+				viewer.move_observer_to_scan()
+			except ValueError as error:
+				viewer._report_navigation_rejection(error)
+
+	def _resetActiveViewer(self):
+		viewer = self.currentGLViewer()
+		if viewer is not None:
+			viewer.resetView()
+			self.updateNavigationToolbar()
+			self.dock["properties"].updateProperties()
 
 	@pyqtSlot()
 	def createGLViewer(self):
 		# MdiChild.create(MdiChild::Type::GL, ui.mdiArea, MdiChild::Show::Normal);
 		MdiChild.create(self, self.mdiArea)
+
+	@pyqtSlot()
+	def createMultiview(self):
+		"""Open a shared-workspace four-panel MDI window."""
+		return MdiChild.create_multiview(self, self.mdiArea)
 
 	@pyqtSlot()
 	def createGraphViewer(self):
@@ -298,7 +470,9 @@ class MainWindow(QMainWindow):
 		win = self.mdiArea.activeSubWindow()
 		if not win is None:
 			child = win.widget()
-			if not child is None and type(child.m_widget) is GLViewer:
+			if isinstance(child, MultiviewChild):
+				return child.active_viewer
+			if child is not None and type(child.m_widget) is GLViewer:
 				return child.m_widget
 		return None
 
@@ -306,7 +480,9 @@ class MainWindow(QMainWindow):
 		result = []
 		for win in self.mdiArea.subWindowList():
 			child = win.widget()
-			if type(child.m_widget) is GLViewer:
+			if isinstance(child, MultiviewChild):
+				result.extend(child.viewers.values())
+			elif child is not None and type(child.m_widget) is GLViewer:
 				result.append(child.m_widget)
 		return result
 
@@ -314,6 +490,10 @@ class MainWindow(QMainWindow):
 	@pyqtSlot(QObject)	
 	def onCurrentObjectUpdated( self, obj ):
 		sender = self.sender()
+		if isinstance(sender, GLViewer) and obj is sender:
+			if self.currentGLViewer() is sender and self.workspace.m_currentObject is None:
+				self.dock["properties"].updateProperties()
+			return
 		#print('MainWindow.onCurrentObjectUpdated(obj)', sender)
 
 		# if type(sender) is not DockWidgetWorkspace:
@@ -339,6 +519,7 @@ class MainWindow(QMainWindow):
 		if type(sender) is not DockWidgetProperties:
 			self.dock["properties"].selectionChanged(obj)
 		AP.updateAllViews()
+		self.updateNavigationToolbar()
 
 
 	@pyqtSlot()
@@ -724,6 +905,7 @@ class MainWindow(QMainWindow):
 			# Upewnij się, że akcja jest zaznaczona
 			self.action_select_Vertex.setChecked(True)
 			self.action_select_None.setChecked(False)
+		self.updateSelectionActions()
 
 	@pyqtSlot()
 	def actionSelectFace(self):
@@ -738,6 +920,7 @@ class MainWindow(QMainWindow):
 			# Upewnij się, że akcja jest zaznaczona
 			self.action_select_None.setChecked(True)
 			self.action_select_Vertex.setChecked(False)
+		self.updateSelectionActions()
 
 	def saveWorkspace(self):
 		if getattr(self, "_save_operation_active", lambda: False)():
@@ -823,17 +1006,81 @@ class MainWindow(QMainWindow):
 		return ok
 
 	def _external_objects_needing_save(self):
-		from ..fingerprint import SavedContentState
+		from ..fingerprint import SavedContentState, saved_content_diagnostic
 		objects = []
+		diagnostics = {}
 		def visit(node):
-			if WriterATMDL.requires_external_representation(node) and node.saved_content_state(kind="external") is not SavedContentState.CLEAN:
-				objects.append(node)
+			if WriterATMDL.requires_external_representation(node):
+				from ..baseObject import BaseObject
+				state_method = getattr(node, "saved_content_state", None)
+				if getattr(state_method, "__func__", None) is BaseObject.saved_content_state:
+					state, reason = saved_content_diagnostic(node, kind="external")
+				else:
+					state = state_method(kind="external") if callable(state_method) else SavedContentState.UNKNOWN
+					reason = (None if state is SavedContentState.CLEAN
+						else "Object-specific saved-content state reports this representation as pending.")
+				if state is not SavedContentState.CLEAN:
+					objects.append(node)
+					diagnostics[id(node)] = (state, reason)
 			for child in node.children():
 				visit(child)
 		for root in self.workspace.m_data:
 			if root is not None:
 				visit(root)
+		self._external_save_diagnostics = diagnostics
 		return objects
+
+	def _external_save_confirmation_rows(self, pending):
+		"""Build dialog rows using the already evaluated state when available."""
+		from ..fingerprint import saved_content_diagnostic
+		from ..parser import Parser
+		cached = getattr(self, "_external_save_diagnostics", {})
+		paths = {}
+		def visit(node, parent_path):
+			label = str(getattr(node, "label", "") or type(node).__name__)
+			part = f"{label} [{type(node).__name__}]"
+			current = f"{parent_path} / {part}" if parent_path else part
+			paths[id(node)] = current
+			for child in node.children():
+				visit(child, current)
+		for root in getattr(getattr(self, "workspace", None), "m_data", ()):
+			if root is not None:
+				visit(root, "")
+		rows = []
+		for obj in pending:
+			state, reason = cached.get(id(obj), (None, None))
+			if state is None:
+				state, reason = saved_content_diagnostic(obj, kind="external")
+			reference = Parser.get_source_reference(obj)
+			if reference and reference.get("kind") == "file":
+				source = reference.get("path", "")
+			elif reference and reference.get("kind") == "dicom_series":
+				files = tuple(reference.get("files", ()))
+				if len(files) <= 2:
+					source = "\n".join(files)
+				elif files:
+					source = (f"DICOM series ({len(files)} files)\n"
+						f"First: {files[0]}\nLast: {files[-1]}")
+				else:
+					source = ""
+			else:
+				source = ""
+			hierarchy = paths.get(id(obj),
+				f"{getattr(obj, 'label', type(obj).__name__)} [{type(obj).__name__}]")
+			rows.append((obj, state, reason, hierarchy, source))
+		# Sibling objects may have identical labels and therefore identical
+		# hierarchy text. Add the existing in-process object identity only for
+		# collisions so each pending row can be traced to its object.
+		counts = {}
+		for _obj, _state, _reason, hierarchy, _source in rows:
+			counts[hierarchy] = counts.get(hierarchy, 0) + 1
+		rows = [
+			(obj, state, reason,
+			 f"{hierarchy} (object {id(obj):#x})" if counts[hierarchy] > 1 else hierarchy,
+			 source)
+			for obj, state, reason, hierarchy, source in rows
+		]
+		return rows
 
 	def _confirm_save_options(self, obj, parser_cls):
 		"""Ask for format-specific lossy-export approval shared by save workflows."""
@@ -933,7 +1180,7 @@ class MainWindow(QMainWindow):
 			QMessageBox.warning(
 				self, "Save warning", "\n\n".join(save_warnings))
 		if not verified:
-			QMessageBox.warning(self, "Export not accepted", "The object changed during saving or its content could not be fingerprinted. Save again before using this representation.")
+			QMessageBox.warning(self, "Export not accepted", "The object changed during saving, its content could not be fingerprinted, or the writer reported a potentially lossy representation. Save again before using this representation.")
 			return False
 		return True
 

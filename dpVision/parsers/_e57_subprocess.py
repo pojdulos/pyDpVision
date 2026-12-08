@@ -452,6 +452,10 @@ def main():
             pose_4x4[:3, :3] = R_pose
             pose_4x4[:3, 3] = t_pose
             meta['pose_matrix'] = pose_4x4.flatten().tolist()
+            try:
+                meta['pose_present'] = bool(header.has_pose())
+            except Exception:
+                meta['pose_present'] = False
 
         if meta is not None and meta.get('type') == 'sphere_grid':
             rows_m = meta['rows']

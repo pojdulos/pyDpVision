@@ -8,6 +8,23 @@ import sys
 from dpVision.parsers.parserNRRD import ParserNRRD
 
 
+def test_nrrd_load_registers_external_baseline_and_tracks_voxel_edits(tmp_path):
+	"""A NRRD load is clean before scene use and detects direct voxel edits."""
+	from dpVision import Parser, SavedContentState
+
+	data = np.arange(24, dtype=np.int16).reshape(2, 3, 4)
+	path = tmp_path / "saved-state.nrrd"
+	sitk.WriteImage(sitk.GetImageFromArray(data), str(path))
+	volume = Parser.load(str(path))
+
+	assert volume is not None
+	assert volume.saved_content_state(kind="external") is SavedContentState.CLEAN
+	volume.m_minDisplWin += 1.0
+	assert volume.saved_content_state(kind="external") is SavedContentState.CLEAN
+	volume.m_volume[0, 0, 0] += 1
+	assert volume.saved_content_state(kind="external") is SavedContentState.MODIFIED
+
+
 @pytest.mark.parametrize("extension", [".nii.gz", ".nrrd"])
 @pytest.mark.parametrize("geometry", [
 	("identity", [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),

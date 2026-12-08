@@ -21,6 +21,7 @@ def Face(a,b,c):
 class Mesh(PointCloud):
 	_FINGERPRINT_EXCLUSIONS = frozenset({
 		"_triangle_to_polygon", "_source_triangle_count", "_source_quad_count",
+		"_last_is_transparent",
 		"t_vbo", "ebo", "vao", "texture", "uniform_locs", "wboit_shader",
 		"wboit_uniform_locs", "_edge_program", "_edge_uniforms", "_edge_vbo",
 		"_edge_ebo", "_edge_vao", "_edge_indices", "_edge_topology_key",

@@ -18,6 +18,13 @@ from dpVision.parsers.parserPLY import ParserPLY
 from dpVision.parsers.parserOBJ import ParserOBJ
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _qt_application():
+    from PyQt5.QtWidgets import QApplication
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    return QApplication.instance() or QApplication([])
+
+
 def test_obj_output_paths_include_primary_file_and_generated_mtl_for_mesh(tmp_path):
     from dpVision import Mesh
     cloud = PointCloud()
@@ -444,7 +451,8 @@ def test_close_unsaved_external_data_cancel_and_discard(monkeypatch, choice, acc
 
     selected = (main_window_module.QMessageBox.Cancel if choice == "cancel"
                 else main_window_module.QMessageBox.Discard)
-    monkeypatch.setattr(main_window_module.QMessageBox, "question", lambda *_args: selected)
+    monkeypatch.setattr(
+        main_window_module.ExternalSaveConfirmationDialog, "exec_", lambda _self: selected)
     event = Event()
     MainWindow.closeEvent(Window(), event)
     assert event.accepted is accepted
@@ -461,8 +469,9 @@ def test_close_save_failure_keeps_window_open(monkeypatch):
         def _external_objects_needing_save(self): return [object()]
         def _save_external_interactively(self, _obj, **_kwargs): return False
 
-    monkeypatch.setattr(main_window_module.QMessageBox, "question",
-                        lambda *_args: main_window_module.QMessageBox.Save)
+    monkeypatch.setattr(
+        main_window_module.ExternalSaveConfirmationDialog, "exec_",
+        lambda _self: main_window_module.QMessageBox.Save)
     event = Event()
     MainWindow.closeEvent(Window(), event)
     assert event.accepted is False
@@ -603,8 +612,9 @@ def test_close_save_success_accepts_close(monkeypatch):
         _close_decision_pending = False
         def _external_objects_needing_save(self): return [object()]
         def _save_external_interactively(self, _obj, **_kwargs): return True
-    monkeypatch.setattr(main_window_module.QMessageBox, "question",
-                        lambda *_args: main_window_module.QMessageBox.Save)
+    monkeypatch.setattr(
+        main_window_module.ExternalSaveConfirmationDialog, "exec_",
+        lambda _self: main_window_module.QMessageBox.Save)
     event = Event()
     MainWindow.closeEvent(Window(), event)
     assert event.accepted is True
@@ -652,6 +662,111 @@ def test_workspace_shell_baseline_is_established_after_scene_properties(tmp_path
     assert loaded.saved_content_state(kind="external") is SavedContentState.CLEAN
     reloaded = Parser.load_document(str(scene), strict=True)[0]
     assert reloaded.saved_content_state(kind="external") is SavedContentState.CLEAN
+
+
+def test_obj_baseline_inspects_representation_once(tmp_path, monkeypatch):
+    from dpVision import Mesh
+    mesh = Mesh()
+    mesh.m_vertices = np.asarray([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
+    mesh.m_faces = np.asarray([[0, 1, 2]], dtype=np.uint32)
+    path = tmp_path / "mesh.obj"
+    assert ParserOBJ.save(mesh, str(path))
+    loaded = ParserOBJ.load(str(path))
+    Parser.mark_loaded_from_path(loaded, str(path))
+
+    calls = []
+    inspect = ParserOBJ._inspect_representation_paths
+    monkeypatch.setattr(ParserOBJ, "_inspect_representation_paths",
+                        classmethod(lambda cls, obj, source: (
+                            calls.append(source), inspect(obj, source))[1]))
+
+    assert record_loaded_external_baseline(loaded)
+    assert len(calls) == 1
+    assert loaded.saved_content_state(kind="external") is SavedContentState.CLEAN
+
+
+def _write_translucent_obj(path):
+    path.with_suffix(".mtl").write_text(
+        "newmtl glass\nKd 0.4 0.5 0.6\nd 0.5\n", encoding="utf-8")
+    path.write_text(
+        f'mtllib "{path.with_suffix(".mtl").name}"\n'
+        "usemtl glass\n"
+        "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n",
+        encoding="utf-8")
+
+
+def test_render_state_after_direct_obj_load_does_not_prompt_external_save(tmp_path):
+    from dpVision import Mesh
+    geometry = tmp_path / "direct.obj"
+    _write_translucent_obj(geometry)
+    loaded = Parser.load(str(geometry))
+
+    assert isinstance(loaded, Mesh)
+    assert loaded.saved_content_state(kind="external") is SavedContentState.CLEAN
+    assert loaded.is_transparent is True
+    assert loaded.saved_content_state(kind="external") is SavedContentState.CLEAN
+
+    fake = type("Window", (), {
+        "workspace": type("Workspace", (), {"m_data": [loaded]})(),
+    })()
+    assert MainWindow._external_objects_needing_save(fake) == []
+
+    loaded.materials[loaded.currentMaterial].diffuse[0] = 0.25
+    assert loaded.saved_content_state(kind="external") is SavedContentState.MODIFIED
+    assert MainWindow._external_objects_needing_save(fake) == [loaded]
+
+
+def test_workspace_obj_shell_stays_clean_after_render_state_initialization(tmp_path):
+    from dpVision import Mesh
+    geometry = tmp_path / "workspace-asset.obj"
+    _write_translucent_obj(geometry)
+    workspace_path = tmp_path / "scene.dpw"
+    workspace_path.write_text(
+        'shell {\n file "workspace-asset.obj"\n label "shell mesh"\n'
+        ' descr "authored shell description"\n}\n', encoding="utf-8")
+
+    loaded_root = Parser.load(str(workspace_path))
+    mesh = next(node for node in loaded_root.children() if isinstance(node, Mesh))
+    assert mesh.label == "shell mesh"
+    assert mesh.description == "authored shell description"
+    assert mesh.saved_content_state(kind="external") is SavedContentState.CLEAN
+    assert mesh.is_transparent is True
+    assert mesh.saved_content_state(kind="external") is SavedContentState.CLEAN
+    assert mesh.saved_content_state(kind="external") is SavedContentState.CLEAN
+
+    fake = type("Window", (), {
+        "workspace": type("Workspace", (), {"m_data": [loaded_root]})(),
+    })()
+    assert MainWindow._external_objects_needing_save(fake) == []
+
+    mesh.m_vertices[0, 0] = 0.125
+    assert mesh.saved_content_state(kind="external") is SavedContentState.MODIFIED
+    assert MainWindow._external_objects_needing_save(fake) == [mesh]
+
+
+def test_nested_external_baseline_waits_for_workspace_shell_properties(
+        tmp_path, monkeypatch):
+    from dpVision import Mesh
+    import dpVision.externalPersistence as persistence
+
+    mesh = Mesh()
+    mesh.m_vertices = np.asarray([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
+    mesh.m_faces = np.asarray([[0, 1, 2]], dtype=np.uint32)
+    geometry = tmp_path / "asset.obj"
+    assert ParserOBJ.save(mesh, str(geometry))
+    scene = tmp_path / "scene.atmdl"
+    scene.write_text('shell {\n file "asset.obj"\n label "workspace label"\n}\n',
+                     encoding="utf-8")
+
+    calls = []
+    record = persistence.record_loaded_external_baseline
+    monkeypatch.setattr(persistence, "record_loaded_external_baseline",
+                        lambda obj: (calls.append(obj), record(obj))[1])
+    loaded = Parser.load_document(str(scene), strict=True)[0]
+
+    assert len(calls) == 1
+    assert loaded.label == "workspace label"
+    assert loaded.saved_content_state(kind="external") is SavedContentState.CLEAN
 
 
 def test_async_parser_load_records_baseline_at_completed_runner_result(tmp_path, monkeypatch):
@@ -749,7 +864,10 @@ def test_close_event_calls_real_interactive_save_and_records_baseline(tmp_path, 
     output = tmp_path / "exit-cloud.ply"
     monkeypatch.setattr(main_window_module.QFileDialog, "getSaveFileName",
                         lambda *_args: (str(output), "PLY (*.ply)"))
-    responses = iter([main_window_module.QMessageBox.Save, main_window_module.QMessageBox.Yes])
+    monkeypatch.setattr(
+        main_window_module.ExternalSaveConfirmationDialog, "exec_",
+        lambda _self: main_window_module.QMessageBox.Save)
+    responses = iter([main_window_module.QMessageBox.Yes])
     monkeypatch.setattr(main_window_module.QMessageBox, "question",
                         lambda *_args: next(responses))
     save_errors = []
@@ -785,9 +903,9 @@ def test_exit_refuses_shared_destination_through_real_save_helper(tmp_path, monk
     app, window = _real_save_window(workspace)
     choices = iter([(str(source), "PLY (*.ply)"), ("", "")])
     monkeypatch.setattr(main_window_module.QFileDialog, "getSaveFileName", lambda *_args: next(choices))
-    responses = iter([main_window_module.QMessageBox.Save])
-    monkeypatch.setattr(main_window_module.QMessageBox, "question",
-                        lambda *_args: next(responses))
+    monkeypatch.setattr(
+        main_window_module.ExternalSaveConfirmationDialog, "exec_",
+        lambda _self: main_window_module.QMessageBox.Save)
     monkeypatch.setattr(main_window_module.QMessageBox, "warning", lambda *_args: None)
     class Event:
         accepted = False
@@ -907,6 +1025,45 @@ def test_parser_save_failure_preserves_reference_and_invalidates_overwritten_evi
     assert Parser.save(loaded, str(path)) is False
     assert Parser.get_source_reference(loaded) == old_reference
     assert loaded.saved_content_state(kind="external") is SavedContentState.UNKNOWN
+
+
+def test_failed_loaded_baseline_registration_logs_reason_without_content(caplog, tmp_path):
+    import logging
+    from dpVision.externalPersistence import record_loaded_external_baseline
+
+    cloud = PointCloud()
+    cloud.label = "Missing source"
+    cloud.source_reference = {"kind": "file", "path": str(tmp_path / "absent.ply")}
+    with caplog.at_level(logging.DEBUG, logger="dpVision.externalPersistence"):
+        assert record_loaded_external_baseline(cloud) is False
+    assert "External baseline registration failed" in caplog.text
+    assert "file evidence could not be registered" in caplog.text
+    assert "absent.ply" in caplog.text
+    assert "m_vertices" not in caplog.text
+
+
+def test_exit_confirmation_uses_cached_state_without_second_fingerprint(tmp_path, monkeypatch):
+    cloud_path = tmp_path / "counted.ply"
+    source = PointCloud()
+    source.m_vertices = np.asarray([[0, 0, 0]], dtype=np.float32)
+    assert ParserPLY.save(source, str(cloud_path))
+    cloud = Parser.load(str(cloud_path))
+    cloud.m_vertices[0, 0] = 1.0
+    calls = []
+    import dpVision.fingerprint as fingerprint_module
+    original = fingerprint_module.external_content_fingerprint
+    def counted(obj):
+        if obj is cloud:
+            calls.append(True)
+        return original(obj)
+    monkeypatch.setattr(fingerprint_module, "external_content_fingerprint", counted)
+    fake = type("Window", (), {"workspace": type("Workspace", (), {"m_data": [cloud]})()})()
+
+    assert MainWindow._external_objects_needing_save(fake) == [cloud]
+    assert len(calls) == 1
+    rows = MainWindow._external_save_confirmation_rows(fake, [cloud])
+    assert rows[0][1] is SavedContentState.MODIFIED
+    assert len(calls) == 1
 
 
 def test_parser_save_collection_still_writes_atmdl_roots(tmp_path):

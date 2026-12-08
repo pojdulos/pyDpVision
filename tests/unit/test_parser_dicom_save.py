@@ -2,6 +2,7 @@ from pathlib import Path
 
 import numpy as np
 import pydicom
+import pytest
 from pydicom.dataset import FileDataset, FileMetaDataset
 
 from dpVision import Parser, SliceMetadata, Volumetric
@@ -267,6 +268,148 @@ def test_parser_dicom_save_without_rescale_warning_for_lossless_roundtrip(tmp_pa
 
 	assert Parser.save(vol, str(tmp_path / "lossless_copy.dcm")) is True
 	assert Parser.consume_save_warnings(vol) == []
+
+
+def test_loaded_dicom_volume_registers_stable_external_baseline(tmp_path):
+	"""DICOM metadata and file handles have deterministic fingerprint semantics."""
+	from dpVision import SavedContentState
+	from dpVision.fingerprint import FingerprintStatus
+	from dpVision.externalPersistence import record_loaded_external_baseline
+
+	paths = _write_source_series(tmp_path / "source")
+	volume = Parser.load(str(paths[0]))
+	assert volume is not None
+	assert volume.content_fingerprint().status is FingerprintStatus.SUPPORTED
+	assert volume.saved_content_state(kind="external") is SavedContentState.CLEAN
+	assert volume.m_volume.dtype == np.float64
+
+	full_before = volume.content_fingerprint().digest
+	external_before = volume.external_content_fingerprint().digest
+	volume.m_minDisplWin += 1.0
+	assert volume.content_fingerprint().digest != full_before
+	assert volume.external_content_fingerprint().digest == external_before
+	assert volume.saved_content_state(kind="external") is SavedContentState.CLEAN
+	volume.m_volume[0, 0, 0] += 1
+	assert volume.saved_content_state(kind="external") is SavedContentState.MODIFIED
+	assert record_loaded_external_baseline(volume)
+	volume._dicom_original_datasets[0].PatientID = "UPDATED-ID"
+	assert volume.saved_content_state(kind="external") is SavedContentState.MODIFIED
+
+
+def test_volumetric_projection_ignores_regenerated_dicom_fields_only(tmp_path):
+	"""Volumetric export omits writer-owned tags while retaining source metadata."""
+	paths = _write_source_series(tmp_path / "source")
+	volume = Parser.load(str(paths[0]))
+	baseline = volume.external_content_fingerprint().digest
+	from dpVision.fingerprint import fingerprint_value
+	dataset = volume._dicom_original_datasets[0]
+	standalone_baseline = fingerprint_value(dataset).digest
+	volume._dicom_original_datasets[0].ImagePositionPatient = [99.0, 98.0, 97.0]
+	volume._dicom_original_datasets[0].PixelData = b"different bytes"
+	assert volume.external_content_fingerprint().digest == baseline
+	assert fingerprint_value(dataset).digest != standalone_baseline
+	volume._dicom_original_datasets[0].PatientID = "CHANGED"
+	assert volume.external_content_fingerprint().digest != baseline
+
+
+def test_dicom_export_registers_baseline_after_regenerated_identifiers(tmp_path):
+	"""Writer-generated UIDs and source pixel bytes do not destabilize saves."""
+	from dpVision import SavedContentState
+
+	paths = _write_source_series(tmp_path / "source")
+	volume = Parser.load(str(paths[0]))
+	succeeded, accepted = Parser.save_with_result(
+		volume, str(tmp_path / "saved" / "series.dcm"))
+	assert succeeded is True
+	assert accepted is True
+	assert volume.saved_content_state(kind="external") is SavedContentState.CLEAN
+
+
+@pytest.mark.parametrize("edit", ["voxels", "geometry", "metadata"])
+def test_dicom_save_with_result_accepts_faithful_edits_and_reloads(tmp_path, edit):
+	"""Faithful DICOM writes update source evidence and establish a clean baseline."""
+	from dpVision import SavedContentState
+
+	source_paths = _write_source_series(tmp_path / "source")
+	volume = Parser.load(str(source_paths[0]))
+	if edit == "voxels":
+		volume.m_volume[0, 0, 0] += 10.0
+	elif edit == "geometry":
+		volume.set_position(100.0, 200.0, 300.0)
+	else:
+		volume.set_dicom_metadata_overrides({"PatientName": "Saved^Override"})
+
+	output = tmp_path / f"saved_{edit}" / "series.dcm"
+	succeeded, accepted = Parser.save_with_result(volume, str(output))
+	assert succeeded is True
+	assert accepted is True
+	assert Parser.get_source_reference(volume)["kind"] == "dicom_series"
+	assert volume.saved_content_state(kind="external") is SavedContentState.CLEAN
+
+	saved_paths = sorted(output.with_suffix("").glob("*.dcm"))
+	reloaded = ParserDICOM.load(str(saved_paths[0]))
+	if edit == "voxels":
+		assert float(reloaded.m_volume[0, 0, 0]) == float(volume.m_volume[0, 0, 0])
+	elif edit == "geometry":
+		saved_dataset = pydicom.dcmread(str(saved_paths[0]), force=True)
+		np.testing.assert_allclose(
+			[float(value) for value in saved_dataset.ImagePositionPatient],
+			volume.metadata[0].image_position_patient)
+	else:
+		assert str(reloaded._dicom_original_datasets[0].PatientName) == "Saved^Override"
+
+
+def test_generated_dicom_save_with_result_accepts_lossless_volume(tmp_path):
+	"""Generated volumes can establish a baseline without source templates."""
+	from dpVision import SavedContentState
+
+	volume = _make_generated_volume([[[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]]])
+	output = tmp_path / "generated" / "series.dcm"
+	succeeded, accepted = Parser.save_with_result(volume, str(output))
+	assert succeeded is True
+	assert accepted is True
+	assert Parser.get_source_reference(volume)["kind"] == "dicom_series"
+	assert volume.saved_content_state(kind="external") is SavedContentState.CLEAN
+	assert Parser.consume_save_warnings(volume) == []
+	reloaded = ParserDICOM.load(str(sorted(output.with_suffix("").glob("*.dcm"))[0]))
+	np.testing.assert_allclose(reloaded.m_volume, volume.m_volume)
+
+
+def test_generated_dicom_async_save_establishes_clean_baseline(tmp_path):
+	"""The existing worker save path applies the same verified DICOM baseline."""
+	from dpVision import SavedContentState
+	from dpVision.gui.taskManager import _ParserSaveWorker
+
+	volume = _make_generated_volume([[[1.0, 2.0], [3.0, 4.0]]])
+	output = tmp_path / "async_generated" / "series.dcm"
+	results = []
+	worker = _ParserSaveWorker(ParserDICOM, volume, str(output))
+	worker.finished.connect(results.append)
+	worker.run()
+	assert results == [(str(output), True)]
+	assert volume.saved_content_state(kind="external") is SavedContentState.CLEAN
+
+
+def test_lossy_dicom_save_does_not_register_exact_clean_baseline(tmp_path):
+	"""A precision warning keeps a lossy write from claiming exact CLEAN state."""
+	from dpVision import SavedContentState
+
+	source_paths = _write_source_series(tmp_path / "source")
+	volume = Parser.load(str(source_paths[0]))
+	volume.m_volume = np.asarray(volume.m_volume, dtype=np.float32)
+	volume.m_volume[0, 0, 0] = 80000.25
+	succeeded, accepted = Parser.save_with_result(
+		volume, str(tmp_path / "lossy" / "series.dcm"))
+	assert succeeded is True
+	assert accepted is False
+	warnings = Parser.consume_save_warnings(volume)
+	assert len(warnings) == 1 and "precyzji" in warnings[0]
+	assert volume.saved_content_state(kind="external") is SavedContentState.MODIFIED
+	assert Parser.get_source_reference(volume)["files"] == [str(path) for path in source_paths]
+	saved_path = tmp_path / "lossy" / "series" / "series_0000.dcm"
+	saved_dataset = pydicom.dcmread(str(saved_path), force=True)
+	decoded = float(ParserDICOM.convert_to_HU(saved_dataset)[0, 0])
+	assert abs(decoded - 80000.25) <= float(saved_dataset.RescaleSlope)
 
 
 def test_parser_dicom_save_sets_utf8_charset_for_non_ascii_metadata(tmp_path):

@@ -2,6 +2,13 @@
 
 Public version numbering continues from the original 1.0.0 baseline.
 
+## [1.83.0] - Optimize volumetric sampling, projections and memory usage
+
+- Prepare cubic spline coefficients once per resampling operation and reuse them across output layers, preserving existing interpolation semantics.
+- Avoid full-volume float32 copies for supported nearest/linear interpolation, ordinary slab and oblique sampling, and unwindowed max/min projections. Retain the existing conversion for sum/mean reductions and unsupported sampling types.
+- Reduce temporary allocations during integer drawing promotion while retaining lossless conversion checks, including bounded checks for 64-bit integer inputs.
+- Add numerical regression tests for interpolation, projections and integer promotion. The accepted development comparison found numerical equality across 120 small-case operation outputs and one large cubic resampling result; no unconditional bitwise-equivalence guarantee is claimed.
+
 ## [1.82.0] - Optimize lossless volumetric storage and DICOM import
 
 - Preserve compact lossless DICOM storage and reduce import memory without changing the existing Volumetric API.
@@ -80,4 +87,5 @@ Public version numbering continues from the original 1.0.0 baseline.
 
 ## [1.0.0] - Initial public baseline
 
-- Original publicly available pyDpVision application and the AnnotationPoints follow-up, retained unchanged.
+- Original publicly available pyDpVision application (tag v1.0.0).
+- The subsequent AnnotationPoints commit is retained as a separate development step.

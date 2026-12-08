@@ -12,7 +12,7 @@ from OpenGL.GL import *
 import numpy as np
 import matplotlib.pyplot as plt
 import cv2
-from scipy.ndimage import map_coordinates
+from scipy.ndimage import map_coordinates, spline_filter
 from tqdm import tqdm
 
 from .globals import AP
@@ -788,7 +788,15 @@ class Volumetric(Object):
 
 	def get_projection_array(self, plane="XY", use_display_window=False, projection_mode="mean", xray_gain=0.03):
 		"""Return a projection image for the selected plane."""
-		volume = self._volume_array().astype(np.float32, copy=False)
+		source = self._volume_array()
+		reduction_mode = str(projection_mode).lower()
+		# Max/min commute with the monotonic float32 conversion. Keep the
+		# conversion-before-reduction path for sum/mean, whose rounding depends
+		# on the source values and reduction axis.
+		if reduction_mode in ("max", "min") and not use_display_window:
+			volume = source
+		else:
+			volume = source.astype(np.float32, copy=False)
 		if volume.ndim != 3:
 			raise ValueError("Volumetric data must be a 3D array.")
 
@@ -895,10 +903,13 @@ class Volumetric(Object):
 		if slab_samples == 1 or slab_thickness_mm <= 0.0:
 			return self.get_slice_array(index=index, plane=plane)
 
-		volume = self._volume_array().astype(np.float32, copy=False)
+		volume = self._volume_array()
 		slab_mode = str(slab_mode).lower()
 		if slab_mode == "xray":
 			volume = self._map_to_xray_attenuation(volume, use_display_window=use_display_window)
+		elif not (volume.dtype == np.float32 or
+		          (volume.dtype.kind in "iu" and volume.dtype.itemsize <= 2)):
+			volume = volume.astype(np.float32, copy=False)
 		origin, basis, spacing = self.get_volume_geometry()
 		offsets = self._slab_offsets(slab_thickness_mm=slab_thickness_mm, slab_samples=slab_samples)
 		step_mm = float(abs(offsets[1] - offsets[0])) if len(offsets) > 1 else float(spacing[0] if plane == "YZ" else spacing[1] if plane == "ZX" else spacing[2])
@@ -961,6 +972,7 @@ class Volumetric(Object):
 				order=1,
 				mode='constant',
 				cval=0.0 if slab_mode == "xray" else float(self.m_min),
+				output=np.float32,
 			).reshape(height, width)
 			sampled_images.append(sampled.astype(np.float32, copy=False))
 
@@ -1174,8 +1186,8 @@ class Volumetric(Object):
 	                     interpolation="linear", fill_value=None, label_suffix="resampled",
 	                     source_world_from_target_world=None, return_valid_mask=False):
 		"""Resample the volume into a new world-space voxel grid and return a new Volumetric object."""
-		volume = self._volume_array().astype(np.float32, copy=False)
-		if volume.ndim != 3:
+		source = self._volume_array()
+		if source.ndim != 3:
 			raise ValueError("Volumetric data must be a 3D array.")
 
 		target_origin_world = np.asarray(target_origin_world, dtype=np.float32)
@@ -1201,6 +1213,12 @@ class Volumetric(Object):
 		}
 		if interpolation not in order_by_interpolation:
 			raise ValueError("interpolation must be one of: nearest, linear, cubic.")
+		if (interpolation != "cubic" and
+		        (source.dtype == np.float32 or
+		         (source.dtype.kind in "iu" and source.dtype.itemsize <= 2))):
+			volume = source
+		else:
+			volume = source.astype(np.float32, copy=False)
 
 		if fill_value is None:
 			fill_value = float(self.m_min)
@@ -1219,6 +1237,8 @@ class Volumetric(Object):
 		grid_x, grid_y = np.meshgrid(x_coords, y_coords)
 		output_volume = np.empty((layers, rows, columns), dtype=np.float32)
 		valid_volume = np.zeros((layers, rows, columns), dtype=bool) if return_valid_mask else None
+		coefficients = (spline_filter(volume, order=3, output=np.float64, mode="constant")
+		                if interpolation == "cubic" else None)
 
 		for layer_idx in range(layers):
 			slice_origin_world = target_origin_world + target_basis_world[:, 2] * (float(layer_idx) * target_spacing_xyz[2])
@@ -1235,7 +1255,7 @@ class Volumetric(Object):
 			if return_valid_mask:
 				valid_volume[layer_idx] = self._valid_voxel_mask(points_voxel, volume.shape)
 			sampled_slice = map_coordinates(
-				volume,
+				coefficients if coefficients is not None else volume,
 				[
 					points_voxel[:, :, 2].ravel(),
 					points_voxel[:, :, 1].ravel(),
@@ -1244,6 +1264,8 @@ class Volumetric(Object):
 				order=order_by_interpolation[interpolation],
 				mode='constant',
 				cval=fill_value,
+				output=np.float32,
+				prefilter=False,
 			).reshape(rows, columns)
 			output_volume[layer_idx] = sampled_slice.astype(np.float32, copy=False)
 
@@ -1616,10 +1638,13 @@ class Volumetric(Object):
 	                            use_display_window=False, xray_gain=0.03):
 		"""Sample an oblique slice around the given voxel-space center in world coordinates."""
 
-		volume = self._volume_array().astype(np.float32, copy=False)
+		volume = self._volume_array()
 		slab_mode = str(slab_mode).lower()
 		if slab_mode == "xray":
 			volume = self._map_to_xray_attenuation(volume, use_display_window=use_display_window)
+		elif not (volume.dtype == np.float32 or
+		          (volume.dtype.kind in "iu" and volume.dtype.itemsize <= 2)):
+			volume = volume.astype(np.float32, copy=False)
 		if volume.ndim != 3:
 			raise ValueError("Volumetric data must be a 3D array.")
 
@@ -1682,6 +1707,7 @@ class Volumetric(Object):
 				order=1,
 				mode='constant',
 				cval=0.0 if slab_mode == "xray" else float(self.m_min),
+				output=np.float32,
 			).reshape(height, width)
 			sampled_images.append(sampled.astype(np.float32, copy=False))
 
@@ -3738,15 +3764,28 @@ class Volumetric(Object):
 				return
 		except (OverflowError, TypeError, ValueError):
 			pass
+		if isinstance(color, (int, np.integer)):
+			try:
+				representable_in_float64 = int(float(value)) == value
+			except (OverflowError, ValueError):
+				representable_in_float64 = False
+			if not representable_in_float64:
+				raise OverflowError(
+					"Cannot represent the requested drawing value in float64.")
 		# DICOM's established decoded values are float64 expressions. Promote only
 		# when this requested edit cannot be stored exactly by the current integer
 		# dtype, preserving compact storage for ordinary in-range edits.
+		if self.m_volume.dtype.itemsize > 4:
+			chunk_size = 1_000_000
+			with np.errstate(over='ignore', invalid='ignore'):
+				for start in range(0, self.m_volume.size, chunk_size):
+					chunk = self.m_volume.flat[start:start + chunk_size]
+					if not np.array_equal(
+						chunk.astype(np.float64).astype(self.m_volume.dtype), chunk
+					):
+						raise OverflowError(
+							"Cannot promote this integer volume for drawing without losing voxel values.")
 		promoted = self.m_volume.astype(np.float64)
-		with np.errstate(over='ignore', invalid='ignore'):
-			restored = promoted.astype(self.m_volume.dtype)
-		if not np.array_equal(restored, self.m_volume):
-			raise OverflowError(
-				"Cannot promote this integer volume for drawing without losing voxel values.")
 		self.m_volume = promoted
 
 	def set_pixel_size(self, image_x=1.0, image_y=1.0, slice_thickness=1.0):

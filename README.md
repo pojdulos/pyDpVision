@@ -8,7 +8,7 @@ pyDpVision is a Python-based research application for interactive scientific and
 - Mesh topology inspection, spatial queries, intersections, clipping, patching, subdivision and repair operations.
 - DICOM, NRRD, NIfTI, OBJ, PLY, STL and E57 workflows, with support varying by format and data representation.
 - Interactive single-view and multiview visualization, orthographic and perspective cameras, scan viewpoints, splat rendering and weighted blended order-independent transparency.
-- Volume preview, volume-of-interest selection and copying, surface extraction and compact lossless volumetric storage where supported.
+- Volume preview, volume-of-interest selection and copying, surface extraction, compact lossless volumetric storage and memory-efficient sampling where supported.
 - Organized Cartesian E57 import with in-memory and temporary disk-backed representations.
 - Workspace persistence, external asset change detection, integrated Python console and plugin support.
 
@@ -49,7 +49,7 @@ docs/              user and format documentation
 tests/             unit and regression tests
 ```
 
-Run the host tests from the prepared environment with `python -m pytest`. Native GUI and OpenGL behavior also requires testing on a suitable desktop. The current development baseline includes a known Python Console minimum-width test failure; not all GPU/driver combinations have been verified.
+Run the host tests from the prepared environment with `python -m pytest`. Native GUI and OpenGL behavior also requires testing on a suitable desktop. The accepted development baseline has known minimum-width test failures in Python Console and SphereGrid Properties, and an intermittent Image fingerprint subprocess failure on Windows. The publication snapshot has not been independently retested; not all GPU/driver combinations have been verified.
 
 ## Status and limitations
 

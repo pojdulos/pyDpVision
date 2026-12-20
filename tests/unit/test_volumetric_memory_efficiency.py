@@ -5,6 +5,7 @@ import pytest
 from scipy.ndimage import map_coordinates as scipy_map_coordinates
 
 from dpVision import Volumetric
+from dpVision.volumeGeometry import GeometryProvenance, RegularGridGeometry
 import dpVision.volumetric as volumetric_module
 
 
@@ -12,6 +13,13 @@ def _volume(values):
 	volume = Volumetric()
 	volume.m_volume = values
 	volume.shape = values.shape
+	volume.replace_geometry(RegularGridGeometry(
+		shape_zyx=values.shape,
+		origin_xyz=np.zeros(3, dtype=np.float64),
+		matrix_xyz=np.eye(3, dtype=np.float64),
+		coordinate_convention="unit-grid test fixture",
+		provenance=GeometryProvenance.DECLARED,
+	))
 	volume.m_min = float(np.nanmin(values))
 	volume.m_max = float(np.nanmax(values))
 	volume.m_minDisplWin = volume.m_min

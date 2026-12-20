@@ -1,0 +1,14 @@
+NRRD0004
+# Complete NRRD file format specification at:
+# http://teem.sourceforge.net/nrrd/format.html
+type: short
+dimension: 3
+space: left-posterior-superior
+sizes: 7 6 5
+space directions: (0,0.80000000000000004,0) (-1.3,0,0) (0,0,1.7)
+kinds: domain domain domain
+endian: little
+encoding: raw
+space origin: (3.25,-4.5,7)
+
+ü ü(ü!ü)ü1ü*ü-ü&ü.ü6ü/ü7ü?ü3ü;ü4ü<üDü=üEü9üAüIüBüJüRüKüNüGüOüWüPüXü`üTü\üUü]üeü^üfüBüJüCüKüSüLüTüHüPüXüQüYüaüZü]üVü^üfü_ügüoücüküdülütümüuüiüqüyürüzü‚ü{ü~üwüü‡ü€üˆüülüeümüuünüvü~ürüzüsü{üƒü|ü„üxü€üˆüü‰ü‘üŠüü†üŽü–üü—üŸü“ü›ü”üœü¤üü¥ü™ü¡ü©ü¢üªü²ü«ü‡üü—üü˜ü ü™üœü•üü¥üžü¦ü®ü¢üªü£ü«ü³ü¬ü´ü¨ü°ü¸ü±ü¹üÁüºü½ü¶ü¾üÆü¿üÇüÏüÃüËüÄüÌüÔüÍüÕü±ü¹ü²üºüÂü»üÃü·ü¿üÇüÀüÈüÐüÉüÌüÅüÍüÕüÎüÖüÞüÒüÚüÓüÛüãüÜüäüØüàüèüáüéüñüêüíüæüîüöüïü÷üÿü

@@ -574,13 +574,14 @@ class ContextMenu(QMenu):
 		if dlg.exec():
 			nfeatures, nOctaveLayers, contrastThreshold, edgeThreshold, sigma, factor = dlg.get_fields()
 
-			cloud = self.m_obj.sift_cloud(
-				nfeatures=nfeatures, 
-				nOctaveLayers=nOctaveLayers, 
-				contrastThreshold=contrastThreshold, 
-				edgeThreshold=edgeThreshold, 
-				sigma=sigma, 
-				factor=factor )
+			try:
+				cloud = self.m_obj.sift_cloud(
+					nfeatures=nfeatures, nOctaveLayers=nOctaveLayers,
+					contrastThreshold=contrastThreshold, edgeThreshold=edgeThreshold,
+					sigma=sigma, factor=factor)
+			except (ValueError, TypeError) as error:
+				QMessageBox.warning(AP.mainWin, "SIFT geometry unavailable", str(error))
+				return
 
 			AP.addObject(cloud, self.m_obj)
 			AP.updateAllViews()

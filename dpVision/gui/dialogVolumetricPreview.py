@@ -22,6 +22,7 @@ from PyQt5.QtWidgets import (
 	QVBoxLayout,
 	QWidget,
 )
+from ..volumeGeometry import GeometryError
 from ..globals import AP
 from .volumetricVoiControls import VolumetricVoiControls
 
@@ -895,7 +896,14 @@ class DialogVolumetricPreview(QDialog):
 		try:
 			self._update_position_label()
 			for plane in visible_planes:
-				self._update_view_widget(plane)
+				try:
+					self._update_view_widget(plane)
+				except GeometryError as exc:
+					widgets = self._view_widgets[plane]
+					widgets["label"].clear()
+					widgets["label"].setText("Physical preview unavailable")
+					widgets["group"].setTitle(f"{plane}  unsupported geometry")
+					widgets["group"].setToolTip(str(exc))
 		finally:
 			QApplication.restoreOverrideCursor()
 

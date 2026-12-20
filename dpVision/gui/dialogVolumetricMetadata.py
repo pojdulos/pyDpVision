@@ -1,5 +1,7 @@
 from PyQt5.QtCore import *
 from PyQt5.QtWidgets import *
+import numpy as np
+from ..volumeGeometry import GeometryError, GeometryKind, RegularGridGeometry
 
 
 class DialogVolumetricMetadata(QDialog):
@@ -23,10 +25,30 @@ class DialogVolumetricMetadata(QDialog):
 		self.volum = volum
 		self.setWindowTitle("Volumetric Metadata")
 
-		origin = self.volum.metadata[0].image_position_patient
+		geometry = self.volum.volume_geometry
+		if isinstance(geometry, RegularGridGeometry):
+			origin = geometry.origin_xyz
+		else:
+			origin = (geometry.origins_xyz[0] if geometry is not None and geometry.shape_zyx[0]
+				else (0.0, 0.0, 0.0))
 		vsizeX, vsizeY, vsizeZ = self._current_voxel_spacing()
 
 		geometry_group = self.create_geometry_group(origin, vsizeX, vsizeY, vsizeZ)
+		self._geometry_editable = (isinstance(geometry, RegularGridGeometry)
+			and geometry.kind in (GeometryKind.G1, GeometryKind.G2))
+		self.geometry_notice = None
+		if not isinstance(geometry, RegularGridGeometry):
+			geometry_group.hide()
+			self.geometry_notice = QLabel(
+				"Per-slice physical geometry; scalar grid fields are unavailable."
+				if geometry is not None else "Physical geometry is unknown or incomplete.", self)
+			self.geometry_notice.setWordWrap(True)
+		for widget in (self.origin_x, self.origin_y, self.origin_z,
+				self.spacing_x, self.spacing_y, self.spacing_z):
+			widget.setEnabled(self._geometry_editable)
+			if not self._geometry_editable:
+				widget.setToolTip("Geometry editing is unavailable for this volume geometry; descriptive metadata can still be edited.")
+		self._geometry_initial_controls = self._geometry_control_values()
 		study_group = self.create_dicom_metadata_group()
 
 		okButton = QPushButton("OK", self)
@@ -40,46 +62,51 @@ class DialogVolumetricMetadata(QDialog):
 		button_layout.addWidget(cancelButton)
 
 		shape = self.volum.m_shape
-		crl = (
-			f"Volume size: {shape[2]} x {shape[1]} x {shape[0]} "
-			f"({vsizeX * shape[2]}mm x {vsizeY * shape[1]}mm x {vsizeZ * shape[0]}mm)"
-		)
+		crl = f"Volume size: {shape[2]} x {shape[1]} x {shape[0]} voxels"
+		if isinstance(geometry, RegularGridGeometry):
+			physical = (geometry.step_lengths * np.maximum(np.asarray(shape[::-1]) - 1, 0)).tolist()
+			crl += f" ({physical[0]:g}mm x {physical[1]:g}mm x {physical[2]:g}mm between outer voxel centers)"
 
 		layout = QVBoxLayout()
 		layout.addWidget(QLabel(crl))
 		layout.addWidget(geometry_group)
+		if self.geometry_notice is not None:
+			layout.addWidget(self.geometry_notice)
 		layout.addWidget(study_group)
 		layout.addLayout(button_layout)
 		self.setLayout(layout)
 
 	def _current_voxel_spacing(self):
 		"""Return one representative voxel spacing triple for the current volume."""
-		if len(self.volum.metadata) > 1:
-			return (
-				self.volum.metadata[1].pixel_spacing[0],
-				self.volum.metadata[1].pixel_spacing[1],
-				self.volum.metadata[1].slice_distance,
-			)
-		if self.volum.metadata:
-			meta = self.volum.metadata[0]
-			return meta.pixel_spacing[0], meta.pixel_spacing[1], meta.slice_distance
+		geometry = self.volum.volume_geometry
+		if isinstance(geometry, RegularGridGeometry):
+			return tuple(float(value) for value in geometry.step_lengths)
+		if geometry is not None and geometry.shape_zyx[0]:
+			slice_geometry = geometry.slice_geometry(0)
+			return (float(np.linalg.norm(slice_geometry.step_x_xyz)),
+				float(np.linalg.norm(slice_geometry.step_y_xyz)), 1.0)
 		return 1.0, 1.0, 1.0
+
+	def _geometry_control_values(self):
+		return tuple(widget.value() for widget in (
+			self.origin_x, self.origin_y, self.origin_z,
+			self.spacing_x, self.spacing_y, self.spacing_z))
 
 	def create_geometry_group(self, origin, vsizeX, vsizeY, vsizeZ):
 		self.origin_x = QDoubleSpinBox(self)
 		self.origin_y = QDoubleSpinBox(self)
 		self.origin_z = QDoubleSpinBox(self)
 		for widget, value in zip((self.origin_x, self.origin_y, self.origin_z), origin):
-			widget.setRange(-1e6, 1e6)
-			widget.setDecimals(6)
+			widget.setRange(-1e12, 1e12)
+			widget.setDecimals(10)
 			widget.setValue(value)
 
 		self.spacing_x = QDoubleSpinBox(self)
 		self.spacing_y = QDoubleSpinBox(self)
 		self.spacing_z = QDoubleSpinBox(self)
 		for widget, value in zip((self.spacing_x, self.spacing_y, self.spacing_z), (vsizeX, vsizeY, vsizeZ)):
-			widget.setRange(0.0, 1e6)
-			widget.setDecimals(6)
+			widget.setRange(0.0, 1e9)
+			widget.setDecimals(10)
 			widget.setValue(value)
 
 		form = QFormLayout()
@@ -179,46 +206,6 @@ class DialogVolumetricMetadata(QDialog):
 
 	def on_ok_button(self):
 		"""Apply edited geometry and selected DICOM metadata overrides to the volume."""
-		posX = self.origin_x.value()
-		posY = self.origin_y.value()
-		posZ = self.origin_z.value()
-		vsizeX = self.spacing_x.value()
-		vsizeY = self.spacing_y.value()
-		vsizeZ = self.spacing_z.value()
-		geometry_changed = False
-
-		for i in range(len(self.volum.metadata)):
-			metadata = self.volum.metadata[i]
-			old_values = (
-				float(metadata.image_position_patient[0]),
-				float(metadata.image_position_patient[1]),
-				float(metadata.image_position_patient[2]),
-				float(metadata.pixel_spacing[0]),
-				float(metadata.pixel_spacing[1]),
-				float(metadata.slice_distance),
-				float(metadata.slice_thickness),
-			)
-			self.volum.metadata[i].image_position_patient[0] = posX
-			self.volum.metadata[i].image_position_patient[1] = posY
-			self.volum.metadata[i].image_position_patient[2] = posZ + vsizeZ * i
-			self.volum.metadata[i].slice_location = self.volum.metadata[i].image_position_patient[2]
-			self.volum.metadata[i].pixel_spacing[0] = vsizeX
-			self.volum.metadata[i].pixel_spacing[1] = vsizeY
-			self.volum.metadata[i].voxel_spacing = [vsizeX, vsizeY, vsizeZ]
-			self.volum.metadata[i].slice_distance = vsizeZ
-			self.volum.metadata[i].slice_thickness = vsizeZ
-			new_values = (
-				float(self.volum.metadata[i].image_position_patient[0]),
-				float(self.volum.metadata[i].image_position_patient[1]),
-				float(self.volum.metadata[i].image_position_patient[2]),
-				float(self.volum.metadata[i].pixel_spacing[0]),
-				float(self.volum.metadata[i].pixel_spacing[1]),
-				float(self.volum.metadata[i].slice_distance),
-				float(self.volum.metadata[i].slice_thickness),
-			)
-			if new_values != old_values:
-				geometry_changed = True
-
 		try:
 			overrides = {}
 			for tag_name, widget in self.dicom_text_inputs.items():
@@ -231,7 +218,32 @@ class DialogVolumetricMetadata(QDialog):
 			QMessageBox.warning(self, "Invalid DICOM metadata", str(exc))
 			return
 
-		if geometry_changed:
-			self.volum.mark_dicom_geometry_modified()
+		candidate = None
+		if self._geometry_editable and self._geometry_control_values() != self._geometry_initial_controls:
+			geometry = self.volum.volume_geometry
+			try:
+				values = self._geometry_control_values()
+				initial = self._geometry_initial_controls
+				origin = geometry.origin_xyz.copy()
+				for axis in range(3):
+					if values[axis] != initial[axis]:
+						origin[axis] = values[axis]
+				spacing = geometry.step_lengths.copy()
+				for axis in range(3):
+					if values[axis + 3] != initial[axis + 3]:
+						spacing[axis] = values[axis + 3]
+				if not np.isfinite(origin).all() or not np.isfinite(spacing).all() or np.any(spacing <= 0.0):
+					raise GeometryError("Origin and voxel center-step lengths must be finite; spacings must be positive.")
+				old_spacing = geometry.step_lengths
+				matrix = geometry.matrix_xyz * (spacing / old_spacing)[None, :]
+				candidate = RegularGridGeometry(geometry.shape_zyx, origin, matrix,
+					geometry.acquisition_slice_thickness_mm, geometry.frame_of_reference,
+					geometry.coordinate_convention, geometry.provenance)
+			except (ValueError, TypeError) as exc:
+				QMessageBox.warning(self, "Invalid volume geometry", str(exc))
+				return
+
+		if candidate is not None:
+			self.volum.replace_geometry(candidate)
 		self.volum.set_dicom_metadata_overrides(overrides)
 		self.accept()

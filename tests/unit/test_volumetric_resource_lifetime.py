@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from PyQt5.QtCore import QObject, pyqtSignal
 from PyQt5.QtGui import QOpenGLContext
+import numpy as np
 
 import dpVision.volumetric as volumetric_module
 from dpVision.volumetric import Volumetric
@@ -264,6 +265,9 @@ def test_leaving_hq_mode_releases_large_buffer_once(monkeypatch):
 	from dpVision.globals import AP
 
 	volume = Volumetric()
+	volume.m_volume = np.zeros((1, 1, 1), dtype="uint8")
+	volume.shape = volume.m_volume.shape
+	volume.metadata = volume._build_metadata_for_grid([0, 0, 0], np.eye(3), [1, 1, 1], volume.shape)
 	volume.splat_hq_vbo = 42
 	volume.m_renderSplats = False
 	volume.m_splat_hq_sort = True

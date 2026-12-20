@@ -21,12 +21,17 @@ from .. import (
     AnnotationPoint,
     AnnotationSphere,
     AnnotationTriangle,
+    BinaryVolume,
     Mesh,
     Parser,
     PointCloud,
     Transform,
 )
 from .parserOBJ import ParserOBJ
+
+
+_DPVB_HEADER = struct.Struct("<8sH3Q15dQ")
+_DPVB_MAGIC = b"DPV BIN1"
 
 
 class ParserDPV(Parser):
@@ -82,6 +87,7 @@ class ParserDPV(Parser):
                 AnnotationElipsoide,
                 AnnotationSphere,
                 AnnotationTriangle,
+                BinaryVolume,
             ),
         )
 
@@ -268,6 +274,53 @@ class ParserDPV(Parser):
         if descr:
             descr_elem = ET.SubElement(elem, "descr")
             descr_elem.text = descr
+        for name, value in (("checked", obj.checked), ("show_self", obj.m_showSelf),
+                            ("show_kids", obj.m_showKids), ("show_bounds", obj.m_showBB),
+                            ("locked", obj.locked)):
+            elem.set(name, "1" if value else "0")
+
+    @staticmethod
+    def _write_binary_volume_sidecar(volume, path):
+        """Write versioned grid metadata followed by the unchanged packed bytes."""
+        shape = volume.shape_zyx
+        geometry = (*volume.origin_xyz, *volume.spacing_xyz,
+                    *(value for row in volume.basis_xyz for value in row))
+        packed = volume._packed
+        with open(path, "wb") as stream:
+            stream.write(_DPVB_HEADER.pack(
+                _DPVB_MAGIC, 1, *shape, *geometry, packed.nbytes))
+            packed.tofile(stream)
+
+    @staticmethod
+    def _read_binary_volume_sidecar(path):
+        """Read and validate a packed BinaryVolume sidecar without unpacking it."""
+        file_size = os.path.getsize(path)
+        with open(path, "rb") as stream:
+            raw = stream.read(_DPVB_HEADER.size)
+            if len(raw) != _DPVB_HEADER.size:
+                raise ValueError("Truncated DPVB header")
+            values = _DPVB_HEADER.unpack(raw)
+            magic, version = values[:2]
+            shape = tuple(values[2:5])
+            geometry = values[5:20]
+            payload_length = values[20]
+            if magic != _DPVB_MAGIC or version != 1:
+                raise ValueError("Unsupported DPVB format or version")
+            if any(dimension > np.iinfo(np.intp).max for dimension in shape):
+                raise ValueError("DPVB shape exceeds this platform's array limits")
+            row_bytes = (shape[2] + 7) // 8
+            expected = math.prod((shape[0], shape[1], row_bytes))
+            if payload_length != expected or file_size != _DPVB_HEADER.size + expected:
+                raise ValueError("DPVB payload length does not match its shape")
+            payload = np.fromfile(stream, dtype=np.uint8, count=expected)
+            if payload.size != expected:
+                raise ValueError("Truncated DPVB payload")
+        payload.shape = (shape[0], shape[1], row_bytes)
+        packed = payload
+        origin, spacing = geometry[:3], geometry[3:6]
+        basis = np.asarray(geometry[6:], dtype=np.float64).reshape(3, 3)
+        return BinaryVolume._from_packed_payload(
+            shape, packed, origin_xyz=origin, spacing_xyz=spacing, basis_xyz=basis)
 
     @staticmethod
     def _copy_material(material):
@@ -556,7 +609,17 @@ class ParserDPV(Parser):
                     obj = None
 
                     if obj_class == "object":
-                        if obj_type == "transformation":
+                        if obj_type == "binary_volume":
+                            file_elem = elem.find("file")
+                            if file_elem is None or file_elem.get("format") != "dpvb":
+                                raise ValueError("DPV BinaryVolume reference is missing or malformed")
+                            if file_elem.get("version") != "1":
+                                raise ValueError("Unsupported DPV BinaryVolume version")
+                            rel_dir = elem.get("path", "")
+                            obj_dir = cls._safe_member_path(temp_dir, rel_dir.rstrip("/")) if rel_dir else Path(temp_dir)
+                            sidecar_path = cls._safe_member_path(obj_dir, file_elem.get("data", ""))
+                            obj = cls._read_binary_volume_sidecar(sidecar_path)
+                        elif obj_type == "transformation":
                             obj = Transform()
                             matrix_text = elem.findtext("matrix", "")
                             if matrix_text.strip():
@@ -594,6 +657,51 @@ class ParserDPV(Parser):
 
                     obj.label = elem.get("label", obj.label)
                     obj.description = elem.findtext("descr", "")
+                    if isinstance(obj, BinaryVolume):
+                        keywords_elem = elem.find("keywords")
+                        if keywords_elem is not None:
+                            obj.keywords = {
+                                item.text for item in keywords_elem.findall("keyword")
+                                if item.text
+                            }
+                    for field, attr in (("checked", "checked"), ("show_self", "m_showSelf"),
+                                        ("show_kids", "m_showKids"), ("show_bounds", "m_showBB"),
+                                        ("locked", "locked")):
+                        value = elem.get(field)
+                        if value is not None:
+                            if value not in ("0", "1"):
+                                raise ValueError(f"Invalid DPV scene flag: {field}")
+                            setattr(obj, attr, value == "1")
+                    if isinstance(obj, BinaryVolume):
+                        enabled = elem.get("surface_display_enabled")
+                        if enabled is not None:
+                            if enabled not in ("0", "1"):
+                                raise ValueError("Invalid BinaryVolume surface display flag")
+                            obj.surface_display_enabled = enabled == "1"
+                        lighting = elem.get("surface_lighting_enabled")
+                        if lighting is not None:
+                            if lighting not in ("0", "1"):
+                                raise ValueError("Invalid BinaryVolume surface lighting flag")
+                            obj.surface_lighting_enabled = lighting == "1"
+                        color = elem.get("surface_color")
+                        if color is not None:
+                            values = tuple(float(item) for item in color.split())
+                            if (len(values) != 3 or not all(np.isfinite(values))
+                                    or any(value < 0 or value > 1 for value in values)):
+                                raise ValueError("Invalid BinaryVolume surface color")
+                            obj.surface_color = values
+                        scale = elem.get("surface_scale")
+                        budget = elem.get("surface_budget_mib")
+                        if scale is not None:
+                            value = float(scale)
+                            if not np.isfinite(value) or value <= 0:
+                                raise ValueError("Invalid BinaryVolume surface scale")
+                            obj.surface_scale = value
+                        if budget is not None:
+                            value = int(budget)
+                            if value < 4 or value > 1024:
+                                raise ValueError("Invalid BinaryVolume surface GPU budget")
+                            obj.surface_budget_mib = value
                     records[obj_id] = {"obj": obj, "parent_id": parent_id}
 
                 roots = []
@@ -661,6 +769,26 @@ class ParserDPV(Parser):
                 elem.set("type", "transformation")
                 matrix_elem = ET.SubElement(elem, "matrix")
                 matrix_elem.text = cls._vec_to_text(node.toNumPy().reshape(-1))
+            elif isinstance(node, BinaryVolume):
+                elem.set("type", "binary_volume")
+                elem.set("surface_display_enabled", "1" if node.surface_display_enabled else "0")
+                elem.set("surface_lighting_enabled", "1" if node.surface_lighting_enabled else "0")
+                elem.set("surface_color", " ".join(format(value, ".17g") for value in node.surface_color))
+                elem.set("surface_scale", format(node.surface_scale, ".17g"))
+                elem.set("surface_budget_mib", str(node.surface_budget_mib))
+                keywords = getattr(node, "keywords", None)
+                if keywords:
+                    keyword_elem = ET.SubElement(elem, "keywords")
+                    for value in sorted(str(item) for item in keywords):
+                        item_elem = ET.SubElement(keyword_elem, "keyword")
+                        item_elem.text = value
+                file_elem = ET.SubElement(elem, "file")
+                file_elem.set("format", "dpvb")
+                file_elem.set("version", "1")
+                file_elem.set("data", f"{obj_id}.dpvb")
+                node_dir = Path(temp_dir, rel_dir)
+                node_dir.mkdir(parents=True, exist_ok=True)
+                cls._write_binary_volume_sidecar(node, node_dir / f"{obj_id}.dpvb")
             elif isinstance(node, (Mesh, PointCloud)):
                 elem.set("type", "mesh")
                 file_elem = ET.SubElement(elem, "file")

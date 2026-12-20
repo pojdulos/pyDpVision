@@ -8,18 +8,21 @@ from pydicom.dataset import FileDataset, FileMetaDataset
 
 from dpVision import Parser, SliceMetadata, Volumetric
 from dpVision.parsers.parserDICOM import ParserDICOM
+from dpVision.volumeInterop import binary_from_threshold, mask_volumetric
+from dpVision.volumeGeometry import GeometryError, RegularGridGeometry
 
 
-def _write_source_series(base_dir: Path) -> list[Path]:
+def _write_source_series(base_dir: Path, slice_count=2) -> list[Path]:
 	"""Create a small two-slice DICOM series used by save/load tests."""
 	base_dir.mkdir(parents=True, exist_ok=True)
 	series_uid = pydicom.uid.generate_uid()
 	study_uid = pydicom.uid.generate_uid()
+	frame_uid = pydicom.uid.generate_uid()
 	orientation = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
 	pixel_spacing = [0.7, 0.8]
 	paths = []
 
-	for idx in range(2):
+	for idx in range(slice_count):
 		file_path = base_dir / f"source_{idx:04d}.dcm"
 		file_meta = FileMetaDataset()
 		file_meta.MediaStorageSOPClassUID = pydicom.uid.CTImageStorage
@@ -31,6 +34,7 @@ def _write_source_series(base_dir: Path) -> list[Path]:
 		ds.SOPClassUID = file_meta.MediaStorageSOPClassUID
 		ds.SOPInstanceUID = file_meta.MediaStorageSOPInstanceUID
 		ds.StudyInstanceUID = study_uid
+		ds.FrameOfReferenceUID = frame_uid
 		ds.SeriesInstanceUID = series_uid
 		ds.PatientName = "Test^Patient"
 		ds.PatientID = "P001"
@@ -90,10 +94,16 @@ def _make_generated_volume(values):
 		metadata = SliceMetadata()
 		metadata.image_position_patient = [0.0, 0.0, float(idx) * 2.0]
 		metadata.pixel_spacing = [0.8, 0.7]
+		metadata.axis_x = [1.0, 0.0, 0.0]
+		metadata.axis_y = [0.0, 1.0, 0.0]
+		metadata.axis_z = [0.0, 0.0, 1.0]
+		metadata.voxel_spacing = [0.7, 0.8, 2.0]
 		metadata.slice_thickness = 2.0
 		metadata.slice_distance = 2.0
 		metadata.slice_location = metadata.image_position_patient[2]
+		metadata.geometry_declared = True
 		vol.metadata.append(metadata)
+	vol.finalize_geometry()
 	return vol
 
 
@@ -111,8 +121,151 @@ def test_parser_dicom_save_cropped_voi(tmp_path):
 	assert str(ds.PatientName) == 'Test^Patient'
 	assert list(ds.ImageType) == ['DERIVED', 'SECONDARY']
 	assert ds.SeriesInstanceUID != vol.get_original_dicom_datasets()[0].SeriesInstanceUID
+	assert ds.FrameOfReferenceUID == vol.volume_geometry.frame_of_reference
 	np.testing.assert_allclose(ds.ImagePositionPatient, crop.metadata[0].image_position_patient)
 	np.testing.assert_allclose(ParserDICOM.convert_to_HU(ds), vol.m_volume[1][1:3, 1:3])
+
+
+def test_dicom_center_spacing_is_distinct_from_slice_thickness(tmp_path):
+	paths = _write_source_series(tmp_path / "different_spacing")
+	for path in paths:
+		dataset = pydicom.dcmread(str(path), force=True)
+		dataset.SliceThickness = 3.0
+		dataset.SpacingBetweenSlices = 1.5
+		dataset.save_as(str(path), enforce_file_format=True)
+	volume = ParserDICOM.load(str(paths[0]))
+	assert [metadata.slice_thickness for metadata in volume.metadata] == [3.0, 3.0]
+	assert [metadata.slice_distance for metadata in volume.metadata] == [1.5, 1.5]
+	assert [metadata.voxel_spacing[2] for metadata in volume.metadata] == [1.5, 1.5]
+	assert [tuple(metadata.pixel_spacing) for metadata in volume.metadata] == [(0.8, 0.7), (0.8, 0.7)]
+
+
+def test_dicom_export_rejects_unknown_geometry_before_creating_output(tmp_path):
+	volume = Volumetric()
+	volume.m_volume = np.zeros((2, 3, 4), dtype=np.int16)
+	volume.shape = volume.m_volume.shape
+	volume.metadata = [SliceMetadata(), SliceMetadata()]
+	output = tmp_path / "must_not_exist"
+	with pytest.raises(ValueError, match="explicitly declared slice geometry"):
+		ParserDICOM.export_series(volume, str(output))
+	assert not output.exists()
+
+
+def test_nominal_isotropic_288_dicom_conversion_selects_edt_without_geometry_change(tmp_path, monkeypatch):
+	from dpVision.volumeops import _packed
+	from dpVision.volumeops.morphology import _apply
+
+	paths = _write_source_series(tmp_path / "nominal_isotropic", slice_count=18)
+	for path in paths:
+		dataset = pydicom.dcmread(str(path), force=True)
+		dataset.Rows = 20
+		dataset.Columns = 20
+		dataset.PixelSpacing = [0.288, 0.288]
+		dataset.SliceThickness = 0.288
+		dataset.SpacingBetweenSlices = 0.288
+		dataset.RescaleIntercept = 0.0
+		index = int(path.stem.rsplit("_", 1)[1])
+		dataset.ImagePositionPatient = [0.0, 0.0, 30.0 + 0.288 * index]
+		dataset.PixelData = (np.arange(400, dtype=np.uint16).reshape(20, 20) + index).tobytes()
+		dataset.save_as(str(path), enforce_file_format=True)
+
+	volume = ParserDICOM.load(str(paths[0]))
+	spacing_before = tuple(volume.metadata[0].voxel_spacing)
+	mask = binary_from_threshold(volume, 10, 200)
+	assert tuple(volume.metadata[0].voxel_spacing) == spacing_before
+	assert mask.spacing_xyz == spacing_before
+	assert spacing_before[:2] == (0.288, 0.288)
+	assert spacing_before[2] == pytest.approx(0.288, abs=1e-15)
+	assert spacing_before[2] != 0.288
+	assert _packed._edt_eligible(mask.shape_zyx, mask.spacing_xyz, 6.0) is not None
+	calls = []
+	original = _packed._edt_morph
+	def tracked(*args, **kwargs):
+		calls.append(args[3])
+		return original(*args, **kwargs)
+	monkeypatch.setattr(_packed, "_edt_morph", tracked)
+	result = _apply(mask, 6.0, "dilation")
+	assert calls == ["dilation"]
+	assert result.spacing_xyz == spacing_before
+
+
+def test_masked_dicom_result_exports_as_derived_with_header_provenance(tmp_path):
+	paths = _write_source_series(tmp_path / "source")
+	volume = ParserDICOM.load(str(paths[0]))
+	mask = binary_from_threshold(volume, -20, -10)
+	result = mask_volumetric(volume, mask, -1024)
+	assert result.has_dicom_pixel_data_modifications()
+	assert result.get_dicom_metadata_value("PatientID") == "P001"
+	assert Parser.get_source_reference(result)["kind"] == "dicom_series"
+	assert all("PixelData" not in dataset for dataset in result.get_original_dicom_datasets())
+	assert result.metadata is not volume.metadata
+	assert not np.shares_memory(result.m_volume, volume.m_volume)
+	assert Parser.save(result, str(tmp_path / "derived" / "series.dcm"))
+	saved_path = sorted((tmp_path / "derived" / "series").glob("*.dcm"))[0]
+	saved = pydicom.dcmread(str(saved_path), force=True)
+	assert list(saved.ImageType) == ["DERIVED", "SECONDARY"]
+	assert str(saved.PatientID) == "P001"
+	np.testing.assert_array_equal(ParserDICOM.convert_to_HU(saved), result.m_volume[0])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_dicom_rotated_and_reversed_regular_stacks_load(tmp_path, reverse):
+	paths = _write_source_series(tmp_path / ("reversed" if reverse else "rotated"))
+	for index, path in enumerate(paths):
+		dataset = pydicom.dcmread(str(path), force=True)
+		dataset.ImageOrientationPatient = ([0.0, 1.0, 0.0, 1.0, 0.0, 0.0]
+			if reverse else [0.0, 1.0, 0.0, -1.0, 0.0, 0.0])
+		dataset.ImagePositionPatient = [0.0, 0.0, 30.0 + 1.5 * index]
+		dataset.SliceThickness = 0.5
+		dataset.save_as(str(path), enforce_file_format=True)
+	volume = ParserDICOM.load(str(paths[0]))
+	assert volume.m_volume.shape == (2, 3, 4)
+	assert np.isclose(volume.metadata[0].voxel_spacing[2], 1.5)
+	assert np.isclose(abs(volume.metadata[0].axis_z[2]), 1.0)
+	assert np.isclose(abs(np.linalg.det(np.column_stack((volume.metadata[0].axis_x,
+		volume.metadata[0].axis_y, volume.metadata[0].axis_z)))), 1.0)
+
+
+def test_dicom_irregular_and_tilted_stacks_remain_scalar_importable_but_not_interoperable(tmp_path):
+	for scenario in ("irregular", "tilted"):
+		paths = _write_source_series(tmp_path / scenario, slice_count=3)
+		for index, path in enumerate(paths):
+			dataset = pydicom.dcmread(str(path), force=True)
+			z = 33.5 if scenario == "irregular" and index == 2 else 30.0 + 1.5 * index
+			x = 10.0 + (0.1 * index if scenario == "tilted" else 0.0)
+			dataset.ImagePositionPatient = [x, 20.0, z]
+			dataset.save_as(str(path), enforce_file_format=True)
+		volume = ParserDICOM.load(str(paths[0]))
+		assert volume.m_volume.shape == (3, 3, 4)
+		with pytest.raises(ValueError, match="irregular|tilted|sheared"):
+			binary_from_threshold(volume, -1024, 1000)
+
+
+def test_dicom_import_preserves_large_ipp_iop_and_xy_spacing_without_tilt_correction(tmp_path):
+	paths = _write_source_series(tmp_path / "large_coordinates")
+	for index, path in enumerate(paths):
+		dataset = pydicom.dcmread(str(path), force=True)
+		dataset.ImagePositionPatient = [1200.25, -900.5, 800.0 + index * 1.5]
+		dataset.GantryDetectorTilt = 12.0
+		dataset.save_as(str(path), enforce_file_format=True)
+	volume = ParserDICOM.load(str(paths[0]))
+	first = pydicom.dcmread(str(paths[0]), stop_before_pixels=True, force=True)
+	meta = volume.metadata[0]
+	assert list(meta.image_position_patient) == pytest.approx(first.ImagePositionPatient)
+	assert list(meta.axis_x) == pytest.approx(first.ImageOrientationPatient[:3])
+	assert list(meta.axis_y) == pytest.approx(first.ImageOrientationPatient[3:])
+	assert tuple(meta.pixel_spacing) == pytest.approx((0.8, 0.7))
+	assert meta.gantry_detector_tilt == pytest.approx(12.0)
+	assert volume.volume_geometry.frame_of_reference == first.FrameOfReferenceUID
+
+
+def test_dicom_import_rejects_mixed_frame_identity(tmp_path):
+	paths = _write_source_series(tmp_path / "mixed_frames")
+	dataset = pydicom.dcmread(str(paths[1]), force=True)
+	dataset.FrameOfReferenceUID = pydicom.uid.generate_uid()
+	dataset.save_as(str(paths[1]), enforce_file_format=True)
+	with pytest.raises(ValueError, match="mixed study or frame identity"):
+		ParserDICOM.load(str(paths[0]))
 
 
 def test_parser_dicom_save_preserves_original_headers_for_unmodified_volume(tmp_path):
@@ -132,6 +285,7 @@ def test_parser_dicom_save_preserves_original_headers_for_unmodified_volume(tmp_
 	assert saved_ds.Modality == source_ds.Modality
 	assert float(saved_ds.RescaleIntercept) == float(source_ds.RescaleIntercept)
 	assert saved_ds.PixelData == source_ds.PixelData
+	assert list(saved_ds.PixelSpacing) == pytest.approx([0.7, 0.8])
 
 
 def test_parser_dicom_save_preserves_original_headers_for_geometry_modified_volume(tmp_path):
@@ -216,6 +370,55 @@ def test_parser_dicom_geometry_change_requires_derived_export(tmp_path):
 
 	assert vol.has_dicom_geometry_modifications() is True
 	assert vol.requires_derived_dicom_export() is True
+
+
+@pytest.mark.parametrize("tag,value", [
+	("ImagePositionPatient", [9.0, 8.0, 7.0]),
+	("ImageOrientationPatient", [0.0] * 6),
+	("PixelSpacing", [9.0, 9.0]),
+	("FrameOfReferenceUID", pydicom.uid.generate_uid()),
+])
+def test_descriptive_dicom_override_api_rejects_spatial_and_structural_tags(tag, value):
+	volume = _make_generated_volume([[[1, 2], [3, 4]], [[5, 6], [7, 8]]])
+	with pytest.raises(GeometryError, match="not descriptive or is writer-owned"):
+		volume.set_dicom_metadata_overrides({tag: value})
+
+
+def test_persisted_spatial_override_fails_before_output_directory_creation(tmp_path):
+	volume = _make_generated_volume([[[1, 2], [3, 4]], [[5, 6], [7, 8]]])
+	volume._dicom_metadata_overrides["ImagePositionPatient"] = [9.0, 8.0, 7.0]
+	output = tmp_path / "must_not_exist"
+	with pytest.raises(GeometryError, match="not descriptive or is writer-owned"):
+		ParserDICOM.export_series(volume, str(output))
+	assert not output.exists()
+
+
+def test_source_template_position_matching_and_safe_header_reuse_after_geometry_edit(tmp_path):
+	paths = _write_source_series(tmp_path / "source")
+	volume = ParserDICOM.load(str(paths[0]))
+	templates = volume.get_original_dicom_datasets()
+	assert ParserDICOM._source_templates_match_geometry(volume, templates)
+	templates[0].ImagePositionPatient = [100.0, 200.0, 300.0]
+	assert not ParserDICOM._source_templates_match_geometry(volume, templates)
+	volume.set_position(100.0, 200.0, 300.0)
+	assert Parser.save(volume, str(tmp_path / "geometry_edit" / "series.dcm"))
+	saved = pydicom.dcmread(str(sorted((tmp_path / "geometry_edit" / "series").glob("*.dcm"))[0]))
+	assert str(saved.PatientName) == "Test^Patient"
+	assert saved.FrameOfReferenceUID == volume.volume_geometry.frame_of_reference
+	assert list(saved.ImagePositionPatient) == pytest.approx(volume.metadata[0].image_position_patient)
+
+
+def test_descending_regular_grid_export_keeps_signed_slice_step_and_authoritative_frame(tmp_path):
+	volume = _make_generated_volume([[[1, 2], [3, 4]], [[5, 6], [7, 8]]])
+	volume.replace_geometry(RegularGridGeometry(volume.shape, [10, 20, 30],
+		np.diag([0.7, 0.8, -1.5]), frame_of_reference=pydicom.uid.generate_uid()))
+	assert volume.metadata[0].axis_z == pytest.approx([0.0, 0.0, -1.0])
+	assert volume.metadata[0].slice_distance == pytest.approx(1.5)
+	assert Parser.save(volume, str(tmp_path / "descending" / "series.dcm"))
+	saved = [pydicom.dcmread(path) for path in sorted((tmp_path / "descending" / "series").glob("*.dcm"))]
+	assert [float(ds.ImagePositionPatient[2]) for ds in saved] == pytest.approx([30.0, 28.5])
+	assert [float(ds.SpacingBetweenSlices) for ds in saved] == pytest.approx([1.5, 1.5])
+	assert all(str(ds.FrameOfReferenceUID) == volume.volume_geometry.frame_of_reference for ds in saved)
 
 
 def test_parser_dicom_pixel_change_requires_derived_export(tmp_path):

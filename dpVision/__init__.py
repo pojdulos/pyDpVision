@@ -9,6 +9,7 @@ from .annotationPoint import AnnotationPoint
 from .annotationSphere import AnnotationSphere
 from .annotationTriangle import AnnotationTriangle
 from .baseObject import BaseObject
+from .binaryVolume import BinaryVolume
 from .fingerprint import (
 	FINGERPRINT_ENCODING_VERSION, FingerprintResult, FingerprintStatus,
 	SavedContentKind, SavedContentState, content_fingerprint,
@@ -39,6 +40,13 @@ from .transform import Transform
 from .virtualTransform import VirtualTransform
 # VirtualXRay and the RTG backend now live in plugins/virtRTG.
 from .volumetric import Volumetric, SliceMetadata
+from .volumeInterop import binary_from_threshold, mask_volumetric
+from .volumeGeometry import (
+	GeometryError, UnsupportedGeometryError, GeometryKind, GeometryProvenance,
+	SliceGeometry, RegularGridGeometry, SliceStackGeometry,
+	SliceStackClassification, VolumeGeometry, classify_slice_stack,
+	grids_congruent, compose_intrinsic_affine,
+)
 from .workspace import Workspace, move_sibling
 # Legacy direct RTG exports stay disabled here because plugin loading owns that integration.
 # from .xrayProjection import (
@@ -71,6 +79,7 @@ __all__ = [
 			"Annotation", #"AnnotationEdge",
 			"AnnotationElipsoide", "AnnotationPath", "AnnotationPlane", "AnnotationPoint", "AnnotationSphere", "AnnotationTriangle",
 		    "BaseObject",
+		    "BinaryVolume",
 		    "FINGERPRINT_ENCODING_VERSION", "FingerprintResult", "FingerprintStatus",
 		    "SavedContentKind", "SavedContentState", "content_fingerprint",
 		    "fingerprint_value", "projected_fingerprint",
@@ -94,6 +103,11 @@ __all__ = [
 			"VirtualTransform",
 			# "VirtualXRay" is provided by plugins/virtRTG/pluginMain.py at runtime.
 			"Volumetric", "SliceMetadata",
+			"binary_from_threshold", "mask_volumetric",
+			"GeometryError", "UnsupportedGeometryError", "GeometryKind", "GeometryProvenance",
+			"SliceGeometry", "RegularGridGeometry", "SliceStackGeometry",
+			"SliceStackClassification", "VolumeGeometry", "classify_slice_stack",
+			"grids_congruent", "compose_intrinsic_affine",
 			"Workspace",
 			"move_sibling",
 			# "XRayProjectionGeometry", "XRayPhysicsModel", "XRayProjectionQualityProfile", "XRayProjectionConfig", "XRayProjectionStats", "ProjectedTrianglePixelStack",

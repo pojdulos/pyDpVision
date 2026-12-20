@@ -19,6 +19,48 @@ from .propBaseObject import PropBaseObject
 import weakref
 from .volumetricVoiControls import VolumetricVoiControls
 
+
+def _collect_binary_volume_choices(root):
+	"""Return uniquely numbered labels paired with scene BinaryVolume identities."""
+	from ..binaryVolume import BinaryVolume
+	from ..workspace import Workspace
+	choices = []
+	seen = set()
+	# Workspace owns its roots in m_data; scene objects expose children().
+	pending = list(reversed(root.m_data)) if isinstance(root, Workspace) else [root]
+	while pending:
+		current = pending.pop()
+		if current is None or id(current) in seen:
+			continue
+		seen.add(id(current))
+		if isinstance(current, BinaryVolume):
+			choices.append(current)
+		child_getter = getattr(current, "children", None)
+		child_items = child_getter() if callable(child_getter) else getattr(current, "m_data", ())
+		pending.extend(reversed(child_items))
+	return [(f"{index}. {volume.label} ({volume.shape_zyx[2]} x {volume.shape_zyx[1]} x {volume.shape_zyx[0]})", volume)
+		for index, volume in enumerate(choices, start=1)]
+
+
+def _selected_binary_volume(combo, mask_by_identity):
+	"""Resolve a combo-box identity token without relying on possibly duplicate labels."""
+	return mask_by_identity.get(combo.currentData())
+
+
+def _numeric_storage_dtype(storage):
+	"""Return scalar storage dtype without materializing slice-backed volumes."""
+	if isinstance(storage, np.ndarray):
+		return storage.dtype
+	return np.asarray(storage[0]).dtype if len(storage) else np.dtype(np.float64)
+
+
+def _parse_numeric_text(text, integer_only):
+	"""Parse GUI numeric input without routing integers through binary64."""
+	value = int(text.strip(), 10) if integer_only else float(text.strip())
+	if not integer_only and not np.isfinite(value):
+		raise ValueError("Enter a finite number.")
+	return value
+
 class PropVolumetric(PropWidget):
 	def __init__(self, _obj, parent=None):
 		super( PropVolumetric, self ).__init__( parent )
@@ -36,6 +78,10 @@ class PropVolumetric(PropWidget):
 		self.voi_controls = VolumetricVoiControls(
 			_obj, self, show_preview_button=True, update_views=False)
 		self.volTK.layout().insertWidget(1, self.voi_controls)
+		self.geometryRenderNotice = QLabel(self)
+		self.geometryRenderNotice.setWordWrap(True)
+		self.geometryRenderNotice.setStyleSheet("color: #9a5b00")
+		self.volTK.layout().insertWidget(2, self.geometryRenderNotice)
 		self.surfaceSplatCheckBox = QCheckBox("SPLAT-SURFACE (opaque boundary)", self)
 		self.surfaceSplatCheckBox.setChecked(_obj.m_renderSurfaceSplats)
 		self.surfaceSplatCheckBox.toggled.connect(self.on_surface_splats_toggled)
@@ -49,10 +95,16 @@ class PropVolumetric(PropWidget):
 		self.surfaceSplatLightingCheckBox.toggled.connect(self.on_surface_splat_lighting_toggled)
 		self.refreshSurfaceSplatButton = QPushButton("Refresh surface after direct data edits", self)
 		self.refreshSurfaceSplatButton.clicked.connect(self.on_refresh_surface_splats)
+		self.binaryThresholdButton = QPushButton("Create BinaryVolume from threshold...", self)
+		self.binaryThresholdButton.clicked.connect(self._create_binary_threshold)
+		self.binaryMaskButton = QPushButton("Apply BinaryVolume mask...", self)
+		self.binaryMaskButton.clicked.connect(self._apply_binary_mask)
 		self.volTK.layout().insertWidget(4, self.surfaceSplatCheckBox)
 		self.volTK.layout().insertWidget(5, self.surfaceSplatSizeSpin)
 		self.volTK.layout().insertWidget(6, self.surfaceSplatLightingCheckBox)
 		self.volTK.layout().insertWidget(7, self.refreshSurfaceSplatButton)
+		self.volTK.layout().insertWidget(8, self.binaryThresholdButton)
+		self.volTK.layout().insertWidget(9, self.binaryMaskButton)
 		_obj.voiChanged.connect(self._voi_changed)
 
 		self.f_check = [self.f0CheckBox, self.f1CheckBox, self.f2CheckBox, self.f3CheckBox, self.f4CheckBox, self.f5CheckBox, self.f6CheckBox]
@@ -65,6 +117,86 @@ class PropVolumetric(PropWidget):
 	@staticmethod
 	def create(m, parent = 0):
 		return PropWidget.build( [ PropBaseObject(m), PropVolumetric(m) ], parent )
+
+	def _create_binary_threshold(self):
+		"""Create and add a same-grid mask using an inclusive intensity interval."""
+		obj = self.obj_ref()
+		if obj is None:
+			return
+		integer_source = _numeric_storage_dtype(obj.m_volume).kind in "iu"
+		low, ok = self._get_exact_numeric_text("BinaryVolume threshold",
+			"Inclusive lower integer intensity:" if integer_source else "Inclusive lower intensity:",
+			getattr(obj, "m_min", 0), integer_source)
+		if not ok:
+			return
+		high, ok = self._get_exact_numeric_text("BinaryVolume threshold",
+			"Inclusive upper integer intensity:" if integer_source else "Inclusive upper intensity:",
+			getattr(obj, "m_max", 1), integer_source)
+		if not ok:
+			return
+		try:
+			from ..volumeInterop import binary_from_threshold
+			AP.addObject(binary_from_threshold(obj, low, high), parent=obj.parent)
+		except (TypeError, ValueError, OverflowError) as error:
+			QMessageBox.warning(self, "BinaryVolume conversion failed", str(error))
+
+	def _get_exact_numeric_text(self, title, prompt, default, integer_only):
+		"""Read integer text exactly or a finite Python binary-float value."""
+		text, accepted = QInputDialog.getText(self, title, prompt, text=str(default))
+		if not accepted:
+			return None, False
+		try:
+			value = _parse_numeric_text(text, integer_only)
+		except (TypeError, ValueError, OverflowError):
+			QMessageBox.warning(self, title, "Enter a valid integer." if integer_only else "Enter a valid number.")
+			return None, False
+		return value, True
+
+	def _apply_binary_mask(self):
+		"""Apply a selected scene BinaryVolume to this scalar volume."""
+		obj = self.obj_ref()
+		if obj is None or AP.mainWin is None:
+			return
+		choices = _collect_binary_volume_choices(AP.mainWin.workspace)
+		if not choices:
+			QMessageBox.information(self, "Apply BinaryVolume mask", "No BinaryVolume is present in the scene.")
+			return
+		dialog = QDialog(self)
+		dialog.setWindowTitle("Apply BinaryVolume mask")
+		layout = QVBoxLayout(dialog)
+		layout.addWidget(QLabel("Select mask:", dialog))
+		combo = QComboBox(dialog)
+		mask_by_identity = {}
+		for label, mask in choices:
+			identity = id(mask)
+			combo.addItem(label, identity)
+			mask_by_identity[identity] = mask
+		layout.addWidget(combo)
+		buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dialog)
+		buttons.accepted.connect(dialog.accept)
+		buttons.rejected.connect(dialog.reject)
+		layout.addWidget(buttons)
+		if dialog.exec_() != QDialog.Accepted:
+			return
+		mask = _selected_binary_volume(combo, mask_by_identity)
+		if mask is None:
+			return
+		directions = ["Keep values inside mask", "Keep values outside mask"]
+		direction, ok = QInputDialog.getItem(self, "Apply BinaryVolume mask", "Operation:", directions, 0, False)
+		if not ok:
+			return
+		integer_source = _numeric_storage_dtype(obj.m_volume).kind in "iu"
+		value, ok = self._get_exact_numeric_text("Apply BinaryVolume mask",
+			"Integer replacement value:" if integer_source else "Replacement value:", 0, integer_source)
+		if not ok:
+			return
+		try:
+			from ..volumeInterop import mask_volumetric
+			result = mask_volumetric(obj, mask, value, inside=direction == directions[0])
+			result.label = f"{obj.label} masked by {mask.label}"
+			AP.addObject(result, parent=obj.parent)
+		except (TypeError, ValueError, OverflowError) as error:
+			QMessageBox.warning(self, "BinaryVolume masking failed", str(error))
 
 	def blockAll(self, b):
 		for w in {self.spinWinMin, self.spinWinMax,
@@ -141,8 +273,28 @@ class PropVolumetric(PropWidget):
 		self.splatScaleSpin.setEnabled(obj.m_renderSplats)
 		self._update_splat_color_button()
 		self.splatColorButton.setEnabled(obj.m_renderSplats)
+		self._update_geometry_render_notice(obj)
 
 		self.blockAll(False)
+
+	def _update_geometry_render_notice(self, obj=None):
+		"""Show valid alternatives only while unsupported legacy rendering is selected."""
+		obj = obj or self.obj_ref()
+		unsupported = (obj is not None
+			and not obj.m_renderSurfaceSplats
+			and getattr(getattr(obj, "geometry_status", None), "value", None) == "G1"
+			and not obj._has_supported_legacy_render_geometry())
+		if unsupported:
+			alternatives = []
+			if obj._has_supported_surface_render_geometry():
+				alternatives.append("Surface Splats is available as a 3D alternative")
+			alternatives.append("the voxel-index preview is also available")
+			text = ("Legacy 3D rendering supports axis-aligned positive X/Y placement; "
+				+ "; ".join(alternatives) + ".")
+		else:
+			text = ""
+		self.geometryRenderNotice.setText(text)
+		self.geometryRenderNotice.setVisible(bool(text))
 
 	def _workspace_update_token(self):
 		"""Identify the current workspace and root collection for pending redraws."""
@@ -260,6 +412,7 @@ class PropVolumetric(PropWidget):
 		self.splatAdditiveCheckBox.setEnabled(b and not obj.m_splat_transparent)
 		self.splatScaleSpin.setEnabled(b)
 		self.splatColorButton.setEnabled(b)
+		self._update_geometry_render_notice(obj)
 		AP.updateAllViews()
 
 	@pyqtSlot(bool)
@@ -468,6 +621,7 @@ class PropVolumetric(PropWidget):
 		for widget in (self.splatTransparentCheckBox, self.splatHQSortCheckBox,
 			self.splatAdditiveCheckBox, self.splatScaleSpin, self.splatColorButton):
 			widget.setEnabled(obj.m_renderSplats)
+		self._update_geometry_render_notice(obj)
 		AP.updateAllViews()
 
 	def on_surface_splat_size_changed(self, value):

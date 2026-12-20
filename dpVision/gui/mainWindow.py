@@ -1,5 +1,4 @@
 import dpVision.gui.dpVision_rc
-from ..version import __version__
 
 from PyQt5.QtWidgets import *
 from PyQt5.QtCore import Qt, QObject, QFileInfo, pyqtSlot
@@ -263,7 +262,7 @@ class MainWindow(QMainWindow):
 			logger.debug("APP_SESSION %s", {
 				"session_id": self._performance_session_id,
 				"revision_or_version": os.environ.get(
-					"PYDPVISION_REVISION", __version__),
+					"PYDPVISION_REVISION", "0.75.0-R06"),
 				"process_id": os.getpid(),
 				"log_path": str(log_path.resolve()),
 				"debug_enabled": True,
@@ -1491,10 +1490,7 @@ class MainWindow(QMainWindow):
 
 	@pyqtSlot()
 	def helpAbout(self):
-		dialog = QDialog(self)
-		AP.loadUi('aboutDialog.ui', dialog)
-		dialog.label_2.setText(dialog.label_2.text().replace('{version}', __version__))
-		dialog.exec()
+		uic.loadUi('dpVision/gui/forms/aboutDialog.ui').exec()
 
 	def resetAllTransformations(self):
 		pass

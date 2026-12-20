@@ -1,5 +1,6 @@
 
 from .. import Parser, AP, Volumetric, SliceMetadata
+from ..volumeGeometry import GeometryKind, RegularGridGeometry, SliceStackGeometry
 
 import numpy as np
 from math import *
@@ -12,6 +13,7 @@ from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
 
 
 class ParserDICOM(Parser):
+	REGULAR_AFFINE_ADOPTION_TOLERANCE_MM = 1e-4
 	@classmethod
 	def get_output_paths(cls, obj, path):
 		volume = getattr(obj, "m_volume", None)
@@ -41,7 +43,7 @@ class ParserDICOM(Parser):
 	def _get_image_orientation_normal(dcm):
 		"""Return the normalized slice normal derived from ImageOrientationPatient."""
 		image_orientation = getattr(dcm, 'ImageOrientationPatient', None)
-		if image_orientation is None or len(image_orientation) < 6:
+		if image_orientation is None or len(image_orientation) != 6:
 			return None
 
 		try:
@@ -50,6 +52,11 @@ class ParserDICOM(Parser):
 		except Exception:
 			return None
 
+		if (not np.isfinite(row_vector).all() or not np.isfinite(column_vector).all()
+				or not np.isclose(np.linalg.norm(row_vector), 1.0, atol=1e-4, rtol=0.0)
+				or not np.isclose(np.linalg.norm(column_vector), 1.0, atol=1e-4, rtol=0.0)
+				or not np.isclose(float(row_vector @ column_vector), 0.0, atol=1e-4, rtol=0.0)):
+			return None
 		normal_vector = np.cross(row_vector, column_vector)
 		norm = np.linalg.norm(normal_vector)
 		if norm <= 0.0:
@@ -75,7 +82,57 @@ class ParserDICOM(Parser):
 		if norm_x <= 0.0 or norm_y <= 0.0:
 			return None, None
 
+		if (not np.isfinite(axis_x).all() or not np.isfinite(axis_y).all()
+				or not np.isclose(norm_x, 1.0, atol=1e-4, rtol=0.0)
+				or not np.isclose(norm_y, 1.0, atol=1e-4, rtol=0.0)
+				or not np.isclose(float(axis_x @ axis_y), 0.0, atol=1e-4, rtol=0.0)):
+			return None, None
 		return axis_x / norm_x, axis_y / norm_y
+
+	@staticmethod
+	def _validated_position(dcm):
+		"""Return finite DICOM ImagePositionPatient or None when absent."""
+		value = getattr(dcm, "ImagePositionPatient", None)
+		if value is None:
+			return None
+		try:
+			position = np.asarray([float(component) for component in value], dtype=np.float64)
+		except (TypeError, ValueError, OverflowError) as error:
+			raise ValueError("DICOM ImagePositionPatient is malformed") from error
+		if position.shape != (3,) or not np.isfinite(position).all():
+			raise ValueError("DICOM ImagePositionPatient must contain three finite coordinates")
+		return position
+
+	@staticmethod
+	def _order_dicom_items(dicom_items):
+		"""Order by one validated common normal, or by unique InstanceNumber for G4."""
+		positions = [ParserDICOM._validated_position(item[0]) for item in dicom_items]
+		orientations = [ParserDICOM._get_image_orientation_normal(item[0]) for item in dicom_items]
+		for item, orientation in zip(dicom_items, orientations):
+			if getattr(item[0], "ImageOrientationPatient", None) is not None and orientation is None:
+				raise ValueError("DICOM ImageOrientationPatient is invalid or non-orthonormal")
+		common_position = all(position is not None for position in positions)
+		common_normal = all(normal is not None for normal in orientations)
+		if common_normal:
+			reference = orientations[0]
+			common_normal = all(float(reference @ normal) >= 1.0 - 1e-6 for normal in orientations[1:])
+		if common_position and common_normal:
+			projected = np.asarray([float(position @ orientations[0]) for position in positions])
+			order = np.argsort(projected, kind="stable")
+			ordered = projected[order]
+			if len(ordered) > 1 and np.any(np.diff(ordered) <= 1e-8):
+				raise ValueError("DICOM slices have duplicate or ambiguous projected positions")
+			return [dicom_items[int(index)] for index in order]
+		instance_numbers = []
+		for dataset, _path in dicom_items:
+			value = getattr(dataset, "InstanceNumber", None)
+			try:
+				instance_numbers.append(int(value))
+			except (TypeError, ValueError, OverflowError):
+				instance_numbers.append(None)
+		if any(value is None for value in instance_numbers) or len(set(instance_numbers)) != len(instance_numbers):
+			raise ValueError("DICOM source order is ambiguous: no common normal or unique InstanceNumber")
+		return [item for _, item in sorted(zip(instance_numbers, dicom_items), key=lambda pair: pair[0])]
 
 	@staticmethod
 	def _get_slice_position(dcm, fallback_idx=0.0):
@@ -113,28 +170,32 @@ class ParserDICOM(Parser):
 		return ParserDICOM._get_slice_position(dcm, fallback_idx)
 
 	@staticmethod
-	def _get_slice_thickness(dcm, default_value=1.0):
+	def _get_slice_thickness(dcm, default_value=None):
 		"""Return physical slice thickness when it is available in the dataset."""
-		for attr_name in ('SliceThickness', 'SpacingBetweenSlices'):
-			attr_value = getattr(dcm, attr_name, None)
-			if attr_value not in (None, ''):
-				try:
-					return abs(float(attr_value))
-				except Exception:
-					pass
-		return float(default_value)
+		attr_value = getattr(dcm, 'SliceThickness', None)
+		if attr_value not in (None, ''):
+			try:
+				return abs(float(attr_value))
+			except Exception:
+				pass
+		return None
 
 	@staticmethod
 	def _get_slice_distance(current_dcm, previous_dcm):
 		"""Return spacing between neighboring slices in millimeters."""
-		if previous_dcm is not None:
-			current_position = ParserDICOM._get_slice_position(current_dcm)
-			previous_position = ParserDICOM._get_slice_position(previous_dcm)
-			slice_distance = abs(current_position - previous_position)
-			if slice_distance > 0.0:
-				return slice_distance
-
-		return ParserDICOM._get_slice_thickness(current_dcm)
+		if previous_dcm is None:
+			return 0.0
+		current_ipp = getattr(current_dcm, 'ImagePositionPatient', None)
+		previous_ipp = getattr(previous_dcm, 'ImagePositionPatient', None)
+		normal = ParserDICOM._get_image_orientation_normal(current_dcm)
+		previous_normal = ParserDICOM._get_image_orientation_normal(previous_dcm)
+		if current_ipp is None or previous_ipp is None or normal is None or previous_normal is None:
+			return 0.0
+		if not np.allclose(normal, previous_normal, rtol=0.0, atol=1e-8):
+			return 0.0
+		return abs(float(np.dot(
+			np.asarray(current_ipp, dtype=np.float64) - np.asarray(previous_ipp, dtype=np.float64),
+			normal)))
 	
 	@staticmethod	
 	def convert_to_HU(dcm, b=None, m=None):
@@ -275,14 +336,30 @@ class ParserDICOM(Parser):
 		current_dir = os.path.dirname(path)
 		with ParserDICOM._relaxed_pydicom_validation():
 			reference_file = pydicom.dcmread(path, stop_before_pixels=True, force=True)
+		reference_series = getattr(reference_file, 'SeriesInstanceUID', None)
+		reference_study = getattr(reference_file, 'StudyInstanceUID', None)
+		if reference_study is not None:
+			reference_study = str(reference_study)
+		reference_frame = getattr(reference_file, 'FrameOfReferenceUID', None)
+		if reference_frame is not None:
+			reference_frame = str(reference_frame)
 		
 		dicom_items = ParserDICOM.read_dir(
 			current_dir,
 			current_ext,
-			series_uid=getattr(reference_file, 'SeriesInstanceUID', None),
+			series_uid=reference_series,
 		)
+		study_ids = {None if getattr(item[0], 'StudyInstanceUID', None) is None else str(item[0].StudyInstanceUID)
+			for item in dicom_items}
+		frame_ids = {None if getattr(item[0], 'FrameOfReferenceUID', None) is None else str(item[0].FrameOfReferenceUID)
+			for item in dicom_items}
+		if len(study_ids) > 1 or len(frame_ids) > 1:
+			raise ValueError("DICOM source directory contains mixed study or frame identity")
+		if ((reference_study is not None and study_ids != {reference_study})
+				or (reference_frame is not None and frame_ids != {reference_frame})):
+			raise ValueError("DICOM source directory identity differs from the selected instance")
 
-		dicom_items.sort(key=lambda x: ParserDICOM._slice_sort_key(x[0]))
+		dicom_items = ParserDICOM._order_dicom_items(dicom_items)
 		dicom_files = [item[0] for item in dicom_items]
 		dicom_paths = [Parser._normalize_path(item[1]) for item in dicom_items]
 
@@ -311,12 +388,28 @@ class ParserDICOM(Parser):
 
 		for idx, file in enumerate(dicom_files):
 			slice_metadata = SliceMetadata()
-			slice_metadata.image_position_patient = [float(x) for x in getattr(file, 'ImagePositionPatient', [0.0, 0.0, idx])]
-			raw_pixel_spacing = [float(x) for x in getattr(file, 'PixelSpacing', [1.0, 1.0])]
-			slice_metadata.pixel_spacing = raw_pixel_spacing
+			position = ParserDICOM._validated_position(file)
+			has_position = position is not None
+			if has_position:
+				slice_metadata.image_position_patient = position.tolist()
+			raw_spacing = getattr(file, 'PixelSpacing', None)
+			has_spacing = raw_spacing is not None
+			if has_spacing:
+				try:
+					raw_pixel_spacing_yx = np.asarray([float(x) for x in raw_spacing], dtype=np.float64)
+				except (TypeError, ValueError, OverflowError) as error:
+					raise ValueError("DICOM PixelSpacing is malformed") from error
+				if (raw_pixel_spacing_yx.shape != (2,) or not np.isfinite(raw_pixel_spacing_yx).all()
+						or np.any(raw_pixel_spacing_yx <= 0.0)):
+					raise ValueError("DICOM PixelSpacing must contain two positive finite values")
+			else:
+				raw_pixel_spacing_yx = np.ones(2, dtype=np.float64)
 			
 			rows, cols = getattr(file, 'Rows'), getattr(file, 'Columns')
 			axis_x, axis_y = ParserDICOM._get_image_orientation_axes(file)
+			has_orientation = axis_x is not None and axis_y is not None
+			if getattr(file, 'ImageOrientationPatient', None) is not None and not has_orientation:
+				raise ValueError("DICOM ImageOrientationPatient is invalid or non-orthonormal")
 			if axis_x is not None:
 				slice_metadata.axis_x = axis_x.tolist()
 			if axis_y is not None:
@@ -324,35 +417,70 @@ class ParserDICOM(Parser):
 			
 			slice_metadata.gantry_detector_tilt = float(getattr(file, 'GantryDetectorTilt', 0.0))
 			
-			# Correct X/Y only when the file likely stores pixel indices instead of millimeters.
-			if abs(slice_metadata.image_position_patient[0]) >= cols/2 or abs(slice_metadata.image_position_patient[1]) >= rows/2:
-				for i in range(2):
-					slice_metadata.image_position_patient[i] = slice_metadata.pixel_spacing[i] * slice_metadata.image_position_patient[i]
-
-			if slice_metadata.gantry_detector_tilt != 0.0:
-				slice_tilt_radians = radians(slice_metadata.gantry_detector_tilt)
-				dy = slice_metadata.image_position_patient[2] * tan(slice_tilt_radians)
-				slice_metadata.image_position_patient[1] = slice_metadata.image_position_patient[1] + dy
+			# DICOM PixelSpacing is [row, column]; internal X/Y is [column, row].
+			slice_metadata.pixel_spacing = [raw_pixel_spacing_yx[1], raw_pixel_spacing_yx[0]]
 
 			slice_metadata.slice_thickness = ParserDICOM._get_slice_thickness(file)
 			slice_metadata.slice_location = ParserDICOM._get_slice_position(file, idx)
+			explicit_center_step = getattr(file, 'SpacingBetweenSlices', None)
 			
 			if idx > 0:
 				slice_metadata.slice_distance = ParserDICOM._get_slice_distance(file, dicom_files[idx-1])
 			else:
-				slice_metadata.slice_distance = 0.0
+				slice_metadata.slice_distance = abs(float(explicit_center_step)) if explicit_center_step not in (None, '') else 0.0
 
 			normal_vector = ParserDICOM._get_image_orientation_normal(file)
 			if normal_vector is not None:
 				slice_metadata.axis_z = normal_vector.tolist()
 
-			column_spacing = raw_pixel_spacing[1] if len(raw_pixel_spacing) > 1 else raw_pixel_spacing[0]
-			row_spacing = raw_pixel_spacing[0] if len(raw_pixel_spacing) > 0 else 1.0
-			slice_spacing = slice_metadata.slice_distance if slice_metadata.slice_distance > 0.0 else slice_metadata.slice_thickness
+			column_spacing, row_spacing = slice_metadata.pixel_spacing
+			slice_spacing = slice_metadata.slice_distance
 			slice_metadata.voxel_spacing = [float(column_spacing), float(row_spacing), float(slice_spacing)]
+			if not has_position or not has_orientation or not has_spacing:
+				slice_metadata.geometry_error = "missing required ImagePositionPatient, ImageOrientationPatient or PixelSpacing"
+			slice_metadata.geometry_declared = bool(has_position and has_orientation and has_spacing
+				and (len(dicom_files) > 1 or explicit_center_step not in (None, '')))
+			slice_metadata.frame_of_reference = reference_frame
 
 			# print(f"file {idx}: {slice_metadata}")
 			volum.metadata.append(slice_metadata)
+
+		# SliceThickness describes slab thickness, not center spacing. Correct the
+		# stored Z spacing only when the complete stack fits one regular orthogonal
+		# grid. Irregular or tilted scalar series remain importable; interoperability
+		# consumers perform strict grid validation before combining voxel data.
+		if len(volum.metadata) > 1:
+			positions = np.asarray([m.image_position_patient for m in volum.metadata], dtype=np.float64)
+			indices = np.arange(len(positions), dtype=np.float64)
+			centered = indices - indices.mean()
+			step = np.sum(centered[:, None] * positions, axis=0) / np.dot(centered, centered)
+			step_length = float(np.linalg.norm(step))
+			step_axis = step / step_length if step_length > 0 else step
+			first_axes = np.column_stack((volum.metadata[0].axis_x,
+				volum.metadata[0].axis_y, volum.metadata[0].axis_z))
+			regular = (np.isfinite(step_length) and step_length > 1e-4
+				and np.allclose(first_axes.T @ first_axes, np.eye(3), rtol=0.0, atol=1e-6)
+				and np.isclose(abs(np.linalg.det(first_axes)), 1.0, rtol=0.0, atol=1e-6)
+				and np.isclose(abs(float(np.dot(step_axis, first_axes[:, 2]))), 1.0,
+					rtol=0.0, atol=1e-6)
+				and np.allclose(positions, positions[0] + indices[:, None] * step,
+					rtol=0.0, atol=1e-4))
+			if regular:
+				for metadata in volum.metadata:
+					axes = np.column_stack((metadata.axis_x, metadata.axis_y, metadata.axis_z))
+					if not np.allclose(axes, first_axes, rtol=0.0, atol=1e-6):
+						regular = False
+						break
+			if regular:
+				for metadata in volum.metadata:
+					metadata.slice_distance = step_length
+					metadata.voxel_spacing[2] = step_length
+					metadata.axis_z = step_axis.tolist()
+		# Import adopts only fits within 1e-4 mm at every source center and sample
+		# corner; exact source positions remain retained as a separate stack.
+		volum.finalize_geometry(frame_of_reference=reference_frame, adopt_regular_fit=True,
+			regular_fit_tolerance_mm=ParserDICOM.REGULAR_AFFINE_ADOPTION_TOLERANCE_MM,
+			regular_fit_corner_tolerance_mm=ParserDICOM.REGULAR_AFFINE_ADOPTION_TOLERANCE_MM)
 
 		volum.adjustMinMax()
 
@@ -485,11 +613,17 @@ class ParserDICOM(Parser):
 		ds.InstanceNumber = int(instance_number)
 		ds.ImagePositionPatient = [float(v) for v in metadata.image_position_patient]
 		ds.ImageOrientationPatient = ParserDICOM._orientation_from_metadata(metadata)
-		ds.PixelSpacing = [float(v) for v in metadata.pixel_spacing[:2]]
-		ds.SliceThickness = float(metadata.slice_thickness)
-		ds.SpacingBetweenSlices = float(
-			metadata.slice_distance if metadata.slice_distance > 0.0 else metadata.slice_thickness
-		)
+		ds.PixelSpacing = [float(metadata.pixel_spacing[1]), float(metadata.pixel_spacing[0])]
+		if metadata.slice_thickness is not None and float(metadata.slice_thickness) > 0.0:
+			ds.SliceThickness = float(metadata.slice_thickness)
+		else:
+			ds.pop('SliceThickness', None)
+		if metadata.slice_distance is not None and abs(float(metadata.slice_distance)) > 0.0:
+			# CT Image Plane spacing is a nonnegative center-to-center distance;
+			# signed traversal direction remains encoded by successive IPP values.
+			ds.SpacingBetweenSlices = abs(float(metadata.slice_distance))
+		else:
+			ds.pop('SpacingBetweenSlices', None)
 		ds.SliceLocation = float(metadata.slice_location)
 		if abs(float(metadata.gantry_detector_tilt)) > 0.0:
 			ds.GantryDetectorTilt = float(metadata.gantry_detector_tilt)
@@ -497,7 +631,9 @@ class ParserDICOM(Parser):
 	@staticmethod
 	def _apply_metadata_overrides(ds, volumetric):
 		"""Apply user-edited per-series metadata fields to the dataset."""
-		for tag_name, value in volumetric.get_dicom_metadata_overrides().items():
+		overrides = volumetric.get_dicom_metadata_overrides()
+		volumetric.validate_dicom_metadata_overrides(overrides)
+		for tag_name, value in overrides.items():
 			setattr(ds, tag_name, value)
 		if ParserDICOM._dataset_requires_utf8(ds):
 			ds.SpecificCharacterSet = "ISO_IR 192"
@@ -564,6 +700,7 @@ class ParserDICOM(Parser):
 		)
 		ParserDICOM._apply_geometry_tags(ds, volumetric.metadata[layer_idx], instance_number)
 		ParserDICOM._apply_metadata_overrides(ds, volumetric)
+		ParserDICOM._apply_frame_of_reference(ds, volumetric)
 		if volumetric.requires_derived_dicom_export() or bool(series_rescale[2]):
 			ParserDICOM._mark_dataset_as_derived_ct(ds)
 
@@ -576,6 +713,113 @@ class ParserDICOM(Parser):
 			file_meta, "ImplementationClassUID", pydicom.uid.PYDICOM_IMPLEMENTATION_UID
 		)
 		return ds
+
+	@staticmethod
+	def _validate_export_geometry(volumetric, volume):
+		"""Validate the explicitly supported DICOM geometry subset before IO."""
+		volumetric._validate_volume_storage()
+		geometry = volumetric.volume_geometry
+		metadata = volumetric.metadata
+		if geometry is None or len(metadata) != volume.shape[0]:
+			raise ValueError("DICOM export requires explicitly declared slice geometry for every slice")
+		if any(not getattr(item, "geometry_declared", False) for item in metadata):
+			raise ValueError("DICOM export rejects unknown, incomplete or undeclared geometry")
+		if isinstance(geometry, RegularGridGeometry):
+			if geometry.kind not in (GeometryKind.G1, GeometryKind.G2):
+				raise ValueError("DICOM export requires a regular G1/G2 affine")
+			for index in range(geometry.shape_zyx[0]):
+				slice_geometry = geometry.slice_geometry(index)
+				x = slice_geometry.step_x_xyz / np.linalg.norm(slice_geometry.step_x_xyz)
+				y = slice_geometry.step_y_xyz / np.linalg.norm(slice_geometry.step_y_xyz)
+				if abs(float(x @ y)) > 1e-6:
+					raise ValueError("DICOM IOP cannot represent nonorthogonal in-plane axes")
+		elif isinstance(geometry, SliceStackGeometry):
+			classification = volumetric.geometry_classification
+			if (classification is None or volumetric.geometry_status is not classification.kind
+					or classification.kind not in (GeometryKind.G1, GeometryKind.G2, GeometryKind.G3)):
+				raise ValueError("DICOM export rejects incomplete, invalid, ambiguous and G4 slice stacks")
+			normals = [geometry.slice_geometry(k).normal for k in range(geometry.shape_zyx[0])]
+			if any(float(normals[0] @ normal) < 1.0 - 1e-6 for normal in normals[1:]):
+				raise ValueError("DICOM export requires one consistently oriented slice normal")
+			if geometry.shape_zyx[0] > 1:
+				projected = geometry.origins_xyz @ normals[0]
+				steps = np.diff(projected)
+				if np.any(steps == 0.0) or not (np.all(steps > 0.0) or np.all(steps < 0.0)):
+					raise ValueError("DICOM export rejects duplicate or ambiguous slice positions")
+		else:
+			raise ValueError("DICOM export supports only regular G1/G2 or representable parallel G3 geometry")
+		for index, item in enumerate(metadata):
+			x = np.asarray(item.axis_x, dtype=np.float64)
+			y = np.asarray(item.axis_y, dtype=np.float64)
+			position = np.asarray(item.image_position_patient, dtype=np.float64)
+			if (x.shape != (3,) or y.shape != (3,) or position.shape != (3,)
+					or not np.isfinite(x).all() or not np.isfinite(y).all()
+					or not np.isfinite(position).all()
+					or not np.isclose(np.linalg.norm(x), 1.0, atol=1e-6, rtol=0.0)
+					or not np.isclose(np.linalg.norm(y), 1.0, atol=1e-6, rtol=0.0)
+					or not np.isclose(float(x @ y), 0.0, atol=1e-6, rtol=0.0)
+					or np.asarray(item.pixel_spacing, dtype=np.float64).shape != (2,)
+					or not np.isfinite(np.asarray(item.pixel_spacing, dtype=np.float64)).all()
+					or np.any(np.asarray(item.pixel_spacing, dtype=np.float64) <= 0.0)):
+				raise ValueError(f"DICOM slice {index} has unrepresentable or invalid geometry")
+			if item.frame_of_reference != geometry.frame_of_reference:
+				raise ValueError(f"DICOM slice {index} FrameOfReferenceUID disagrees with authoritative geometry")
+			expected = geometry.slice_geometry(index).origin_xyz
+			if not np.allclose(position, expected, rtol=0.0, atol=1e-8):
+				raise ValueError(f"DICOM slice {index} metadata disagrees with authoritative geometry")
+		return geometry
+
+	@staticmethod
+	def _apply_frame_of_reference(ds, volumetric):
+		"""Keep the exported frame identity tied to authoritative geometry."""
+		frame_uid = volumetric.volume_geometry.frame_of_reference
+		if frame_uid is None:
+			ds.pop("FrameOfReferenceUID", None)
+		else:
+			ds.FrameOfReferenceUID = frame_uid
+
+	@staticmethod
+	def _source_templates_match_geometry(volumetric, templates):
+		"""Return whether retained source identity and geometry still match export order."""
+		geometry = volumetric.volume_geometry
+		if not templates or len(templates) != geometry.shape_zyx[0]:
+			return False
+		frames = {None if getattr(ds, "FrameOfReferenceUID", None) is None
+			else str(ds.FrameOfReferenceUID) for ds in templates}
+		studies = {None if getattr(ds, "StudyInstanceUID", None) is None
+			else str(ds.StudyInstanceUID) for ds in templates}
+		series = {None if getattr(ds, "SeriesInstanceUID", None) is None
+			else str(ds.SeriesInstanceUID) for ds in templates}
+		if len(frames) != 1 or len(studies) != 1 or len(series) != 1:
+			return False
+		if frames != {geometry.frame_of_reference}:
+			return False
+		for index, ds in enumerate(templates):
+			try:
+				position = np.asarray([float(value) for value in ds.ImagePositionPatient], dtype=np.float64)
+				orientation = np.asarray([float(value) for value in ds.ImageOrientationPatient], dtype=np.float64)
+				spacing_yx = np.asarray([float(value) for value in ds.PixelSpacing], dtype=np.float64)
+			except (AttributeError, TypeError, ValueError, OverflowError):
+				return False
+			m = volumetric.metadata[index]
+			expected_position = geometry.slice_geometry(index).origin_xyz
+			if (not np.allclose(position, expected_position, rtol=0.0, atol=1e-8)
+					or not np.allclose(position, m.image_position_patient, rtol=0.0, atol=1e-8)
+					or not np.allclose(orientation, ParserDICOM._orientation_from_metadata(m), rtol=0.0, atol=1e-6)
+					or not np.allclose(spacing_yx, [m.pixel_spacing[1], m.pixel_spacing[0]], rtol=0.0, atol=1e-8)):
+				return False
+		return True
+
+	@staticmethod
+	def _source_templates_have_safe_descriptive_metadata(volumetric, templates):
+		"""Allow safe source descriptions to survive geometry edits when order is retained."""
+		if not templates or len(templates) != volumetric.shape[0]:
+			return False
+		for name in ("StudyInstanceUID", "SeriesInstanceUID"):
+			values = {str(getattr(ds, name, "") or "") for ds in templates}
+			if len(values) != 1 or not next(iter(values)):
+				return False
+		return True
 
 	@staticmethod
 	def _build_minimal_dataset(volumetric, layer_idx, layer, output_path, study_uid, series_uid, timestamp):
@@ -591,6 +835,9 @@ class ParserDICOM(Parser):
 		ds.SOPInstanceUID = file_meta.MediaStorageSOPInstanceUID
 		ds.StudyInstanceUID = study_uid
 		ds.SeriesInstanceUID = series_uid
+		frame_uid = getattr(volumetric.volume_geometry, "frame_of_reference", None)
+		if frame_uid:
+			ds.FrameOfReferenceUID = frame_uid
 		ParserDICOM._mark_dataset_as_derived_ct(ds, description="pyDpVision derived CT export")
 		ds.PatientName = "Anonymous"
 		ds.PatientID = "pyDpVision"
@@ -615,7 +862,13 @@ class ParserDICOM(Parser):
 		ds.RescaleIntercept = float(rescale_intercept)
 		ds.RescaleSlope = float(rescale_slope)
 		ParserDICOM._apply_geometry_tags(ds, volumetric.metadata[layer_idx], layer_idx + 1)
+		frame_uid = volumetric.volume_geometry.frame_of_reference
+		if frame_uid is None:
+			ds.pop("FrameOfReferenceUID", None)
+		else:
+			ds.FrameOfReferenceUID = frame_uid
 		ParserDICOM._apply_metadata_overrides(ds, volumetric)
+		ParserDICOM._apply_frame_of_reference(ds, volumetric)
 		ds.PixelData = ParserDICOM._dataset_pixel_bytes_from_values(
 			layer,
 			ds,
@@ -630,27 +883,24 @@ class ParserDICOM(Parser):
 		if not isinstance(volumetric, Volumetric):
 			raise TypeError("Only Volumetric objects can be exported as DICOM.")
 
-		output_dir = Parser._normalize_path(output_dir)
-		os.makedirs(output_dir, exist_ok=True)
 		volume = np.asarray(volumetric.m_volume)
 		if volume.ndim != 3:
 			raise ValueError("Volumetric data must be a 3D array.")
-		if len(volumetric.metadata) != int(volume.shape[0]):
-			raise ValueError("Volume metadata must describe every slice before DICOM export.")
+		geometry = ParserDICOM._validate_export_geometry(volumetric, volume)
+		volumetric.validate_dicom_metadata_overrides(volumetric.get_dicom_metadata_overrides())
+		template_datasets = volumetric.get_original_dicom_datasets()
+		can_reuse_original_tags = (volumetric.can_export_with_original_dicom_tags()
+			and ParserDICOM._source_templates_have_safe_descriptive_metadata(volumetric, template_datasets))
+		output_dir = Parser._normalize_path(output_dir)
+		os.makedirs(output_dir, exist_ok=True)
 
 		output_paths = ParserDICOM._generate_output_paths(output_dir, file_base, ext, volume.shape[0])
 		if status_cb is not None:
 			status_cb(f"Eksport serii DICOM do {output_dir}")
 
-		template_datasets = []
-		can_reuse_original_tags = volumetric.can_export_with_original_dicom_tags()
 		written_datasets = []
 		image_min = float(np.min(volume))
 		image_max = float(np.max(volume))
-		if can_reuse_original_tags:
-			template_datasets = volumetric.get_original_dicom_datasets()
-			can_reuse_original_tags = len(template_datasets) == len(output_paths)
-
 		if can_reuse_original_tags:
 			series_uid = pydicom.uid.generate_uid()
 			series_rescale = ParserDICOM._resolved_series_rescale(
@@ -678,6 +928,9 @@ class ParserDICOM(Parser):
 					series_uid,
 					series_rescale,
 				)
+				if (isinstance(geometry, SliceStackGeometry)
+						and volumetric.geometry_classification.kind is GeometryKind.G3):
+					ds.pop("SpacingBetweenSlices", None)
 				ds.save_as(output_path, enforce_file_format=True)
 				written_datasets.append(ds)
 				if progress_cb is not None:
@@ -714,6 +967,9 @@ class ParserDICOM(Parser):
 					series_uid,
 					timestamp,
 				)
+				if (isinstance(geometry, SliceStackGeometry)
+						and volumetric.geometry_classification.kind is GeometryKind.G3):
+					ds.pop("SpacingBetweenSlices", None)
 				ds.save_as(output_path, enforce_file_format=True)
 				written_datasets.append(ds)
 				if progress_cb is not None:

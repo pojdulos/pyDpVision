@@ -1,5 +1,38 @@
 # Changelog
 
+## [1.89.2] - Locale-independent volumetric import
+
+- Set the process numeric locale to C before application workers and plugins start, while preserving localized Qt numeric input. Keep unsupported geometry notices visible in legacy rendering modes.
+- Historical accepted host verification recorded 2,113 passed, 2 skipped and two known GUI minimum-width failures. An intermittent native Image fingerprint crash remains a documented limitation. This is not a fresh run of the public snapshot.
+
+## [1.89.1] - Legacy volumetric rendering hotfix
+
+- Correct legacy slice-thickness lookup for a nonzero first slice with subsampling.
+
+## [1.89.0] - Volumetric geometry ownership and compatibility
+
+- Distinguish authoritative regular-grid and slice-stack geometry from renderer capability; preserve voxel storage during geometry edits and protect authoritative DICOM geometry. Treat unresolved NIfTI transform selection explicitly.
+
+## [1.88.0] - Shared volumetric geometry model
+
+- Introduce immutable regular affine and per-slice geometry values, coordinate transformations, conditioning checks and grid congruence.
+
+## [1.87.0] - Volumetric geometry and interoperability audit
+
+- Diagnostic milestone only; no production implementation changes in that stage.
+
+## [1.86.0] - BinaryVolume morphology
+
+- Add dilation, erosion, opening and closing with physical-radius semantics and bounded packed processing. Strong anisotropy and large radii can increase cost or hit explicit resource guards.
+
+## [1.85.0] - Seeded component extraction
+
+- Add six-connected extraction with inclusive threshold semantics, SciPy default and optional Numba backend.
+
+## [1.84.0] - BinaryVolume and Volumetric interoperability
+
+- Add independent bit-packed masks with grid geometry, persistence, rendering, bounded threshold conversion and scalar-volume masking.
+
 Public version numbering continues from the original 1.0.0 baseline.
 
 ## [1.83.0] - Optimize volumetric sampling, projections and memory usage

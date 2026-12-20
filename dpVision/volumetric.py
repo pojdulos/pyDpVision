@@ -21,6 +21,10 @@ from .shaders import load_and_compile_shader, compile_shader
 from .pointCloud import PointCloud
 from .mesh import Mesh
 from .performance import metrics_enabled, record_metric, record_upload
+from .volumeGeometry import (
+	GeometryError, GeometryKind, RegularGridGeometry, SliceStackGeometry,
+	classify_slice_stack,
+)
 
 _PERFORMANCE_LOGGER = logging.getLogger("dpVision.performance")
 _SURFACE_SPLAT_MAX_BYTES = 256 * 1024 * 1024
@@ -89,12 +93,17 @@ class SliceMetadata():
 		self.axis_x = [1.0, 0.0, 0.0]
 		self.axis_y = [0.0, 1.0, 0.0]
 		self.axis_z = [0.0, 0.0, 1.0]
+		self.slice_normal = None
 		self.voxel_spacing = [1.0, 1.0, 1.0]
 		self.slice_location = 0.0
 		self.pixel_spacing = [1.0, 1.0]
-		self.slice_thickness = 1.0
+		self.slice_thickness = None
 		self.slice_distance = 1.0
 		self.gantry_detector_tilt = 0.0
+		self.frame_of_reference = None
+		self.geometry_error = None
+		# Defaults are display/legacy placeholders, not measured physical geometry.
+		self.geometry_declared = False
 	
 	def __str__(self):
 		"""Return a short debug string with the current geometry."""
@@ -109,6 +118,27 @@ class SliceMetadata():
 	
 	def __repr__(self):
 		return self.__str__()
+
+
+class _FinalizedSliceMetadata(SliceMetadata):
+	"""Read-only compatibility snapshot derived from authoritative geometry."""
+	_ARRAY_FIELDS = frozenset(("image_position_patient", "axis_x", "axis_y", "axis_z",
+		"slice_normal", "voxel_spacing", "pixel_spacing"))
+
+	def __init__(self, source):
+		object.__setattr__(self, "_frozen", False)
+		for name, value in vars(source).items():
+			object.__setattr__(self, name, tuple(value) if name in self._ARRAY_FIELDS else value)
+		object.__setattr__(self, "_frozen", True)
+
+	def __setattr__(self, name, value):
+		if getattr(self, "_frozen", False):
+			raise TypeError("finalized slice metadata is read-only; use a geometry edit API")
+		object.__setattr__(self, name, value)
+
+	def __deepcopy__(self, memo):
+		memo[id(self)] = self
+		return self
 
 
 def _splat_eye_space_z(points_xyz, modelview):
@@ -260,9 +290,13 @@ class Volumetric(Object):
 		"m_dicom_files",
 		"_dicom_metadata_modified", "_dicom_geometry_modified",
 		"_dicom_pixel_data_modified",
+		"_metadata", "geometry_revision",
+		"_geometry_classification", "_syncing_metadata",
+		"_geometry_source_classification",
 	})
 
 	voiChanged = pyqtSignal()
+	geometryChanged = pyqtSignal()
 
 	def get_voi_bounds(self):
 		"""Return inclusive (minimum, maximum) voxel bounds in X, Y, Z order."""
@@ -321,16 +355,26 @@ class Volumetric(Object):
 		result.m_volume = np.stack([np.asarray(layer)[y0:y1+1, x0:x1+1]
 			for layer in self.m_volume[z0:z1+1]])
 		result.shape = result.m_volume.shape
-		_origin, basis, spacing = self.get_volume_geometry()
-		if len(self.metadata) == self.shape[0]:
-			result.metadata = copy.deepcopy(self.metadata[z0:z1+1])
-			for meta in result.metadata:
-				offset = (np.asarray(meta.axis_x) * spacing[0] * x0
-					+ np.asarray(meta.axis_y) * spacing[1] * y0)
-				meta.image_position_patient = (np.asarray(meta.image_position_patient) + offset).tolist()
+		geometry = self._volume_geometry
+		if isinstance(geometry, RegularGridGeometry):
+			origin = geometry.index_to_local([x0, y0, z0])
+			result.replace_geometry(RegularGridGeometry(
+				result.shape, origin, geometry.matrix_xyz,
+				None if geometry.acquisition_slice_thickness_mm is None else geometry.acquisition_slice_thickness_mm[z0:z1+1],
+				geometry.frame_of_reference, geometry.coordinate_convention, geometry.provenance,
+			))
+		elif isinstance(geometry, SliceStackGeometry):
+			origins = geometry.origins_xyz[z0:z1+1].copy()
+			origins += geometry._steps("step_x_xyz")[z0:z1+1] * x0
+			origins += geometry._steps("step_y_xyz")[z0:z1+1] * y0
+			result.replace_geometry(SliceStackGeometry(
+				result.shape, origins, geometry._steps("step_x_xyz")[z0:z1+1],
+				geometry._steps("step_y_xyz")[z0:z1+1],
+				None if geometry.acquisition_slice_thickness_mm is None else geometry.acquisition_slice_thickness_mm[z0:z1+1],
+				geometry.frame_of_reference, geometry.coordinate_convention, geometry.provenance,
+			))
 		else:
-			result.metadata = self._build_metadata_for_grid(
-				self.voxel_to_world([x0, y0, z0]), basis, spacing, result.shape)
+			result.metadata = []
 		result.copy_dicom_state_from(self, preserve_original_tags=False)
 		# Keep only the selected source headers; export regenerates pixels and
 		# geometry because this is explicitly marked as a derived volume.
@@ -356,7 +400,17 @@ class Volumetric(Object):
 		self._dicom_metadata_modified = False
 		self._dicom_geometry_modified = False
 		self._dicom_pixel_data_modified = False
-		self.m_volume = [[[]]]
+		self._volume_geometry = None
+		self._geometry_source_stack = None
+		self._geometry_source_classification = None
+		self._geometry_status = GeometryKind.UNKNOWN
+		self.geometry_revision = 0
+		self._geometry_classification = None
+		self.geometry_unresolved_reason = None
+		self._metadata = []
+		self._syncing_metadata = False
+		self._m_shape = (0, 0, 0)
+		self._m_volume = np.empty((0, 0, 0), dtype=np.float32)
 		self.i = 0
 		self.v_vbo = None
 		self.shader_program = None
@@ -399,7 +453,6 @@ class Volumetric(Object):
 		self.wboit_splat_shader = None
 		self._gl_share_group = None
 		self._gl_context_ids = set()
-		self.metadata : list[SliceMetadata] = []
 		self.m_minSlice = 0
 		self.m_maxSlice = 0
 		self.m_minRow = 0
@@ -437,8 +490,12 @@ class Volumetric(Object):
 		self._dicom_geometry_modified = False
 		self._dicom_pixel_data_modified = False
 
-	def copy_dicom_state_from(self, other, preserve_original_tags=None):
-		"""Copy DICOM-related source information from another volume."""
+	def copy_dicom_state_from(self, other, preserve_original_tags=None, *, include_pixel_data=True):
+		"""Copy DICOM source state, optionally retaining header-only templates.
+
+		Set ``include_pixel_data=False`` to preserve independent source headers
+		without duplicating PixelData, FloatPixelData, or DoubleFloatPixelData.
+		"""
 		if other is None:
 			self.m_dicom_files = []
 			self._dicom_original_datasets = []
@@ -454,7 +511,10 @@ class Volumetric(Object):
 		source_datasets = getattr(other, "_dicom_original_datasets", [])
 		if preserve_original_tags is False:
 			source_datasets = []
-		self._dicom_original_datasets = [copy.deepcopy(ds) for ds in source_datasets]
+		if include_pixel_data:
+			self._dicom_original_datasets = [copy.deepcopy(ds) for ds in source_datasets]
+		else:
+			self._dicom_original_datasets = [self._copy_dicom_header(ds) for ds in source_datasets]
 		self._dicom_metadata_overrides = dict(getattr(other, "_dicom_metadata_overrides", {}))
 		self._dicom_metadata_modified = bool(getattr(other, "_dicom_metadata_modified", False))
 		self._dicom_geometry_modified = bool(getattr(other, "_dicom_geometry_modified", False))
@@ -465,6 +525,23 @@ class Volumetric(Object):
 			self._dicom_original_datasets = []
 			self._dicom_geometry_modified = True
 			self._dicom_pixel_data_modified = True
+
+	@staticmethod
+	def _copy_dicom_header(dataset):
+		"""Deep-copy DICOM metadata while excluding potentially large pixel payloads."""
+		from pydicom.dataset import Dataset
+		pixel_tags = {0x7FE00008, 0x7FE00009, 0x7FE00010}
+		header = Dataset()
+		for element in dataset:
+			if int(element.tag) not in pixel_tags:
+				header.add(copy.deepcopy(element))
+		file_meta = getattr(dataset, "file_meta", None)
+		if file_meta is not None:
+			header.file_meta = copy.deepcopy(file_meta)
+		for attribute in ("preamble", "filename"):
+			if hasattr(dataset, attribute):
+				setattr(header, attribute, copy.deepcopy(getattr(dataset, attribute)))
+		return header
 
 	def mark_dicom_metadata_modified(self):
 		"""Mark the volume as metadata-edited without implying data or geometry changes."""
@@ -627,14 +704,35 @@ class Volumetric(Object):
 		return default
 
 	def set_dicom_metadata_overrides(self, overrides):
-		"""Store user-edited DICOM metadata fields that should override source values on save."""
+		"""Store descriptive DICOM overrides, rejecting geometry and structure tags."""
+		allowed = {
+			"PatientName", "PatientID", "PatientBirthDate", "PatientSex",
+			"StudyDate", "StudyDescription", "SeriesDescription",
+			"AccessionNumber", "StudyID",
+		}
 		normalized = {}
 		for key, value in (overrides or {}).items():
+			key = str(key)
+			if key not in allowed:
+				raise GeometryError(f"DICOM metadata override is not descriptive or is writer-owned: {key}")
 			if value is None:
 				continue
-			normalized[str(key)] = value
+			normalized[key] = value
 		self._dicom_metadata_overrides.update(normalized)
 		self.mark_dicom_metadata_modified()
+
+	@staticmethod
+	def validate_dicom_metadata_overrides(overrides):
+		"""Reject persisted or direct-call overrides outside the descriptive API."""
+		allowed = {
+			"PatientName", "PatientID", "PatientBirthDate", "PatientSex",
+			"StudyDate", "StudyDescription", "SeriesDescription",
+			"AccessionNumber", "StudyID",
+		}
+		for key in (overrides or {}):
+			if str(key) not in allowed:
+				raise GeometryError(f"DICOM metadata override is not descriptive or is writer-owned: {key}")
+		return True
 
 	def get_dicom_metadata_overrides(self):
 		"""Return the current per-series DICOM metadata overrides."""
@@ -647,6 +745,333 @@ class Volumetric(Object):
 	@shape.setter
 	def shape(self, _shape):
 		self.m_shape = _shape
+
+	@property
+	def m_shape(self):
+		return self._m_shape
+
+	@m_shape.setter
+	def m_shape(self, shape):
+		shape = tuple(self._validated_integer(value, "volume shape dimension") for value in shape)
+		if len(shape) != 3 or any(value < 0 for value in shape):
+			raise GeometryError("volume shape must contain three nonnegative integer dimensions")
+		if hasattr(self, "_m_volume") and self._storage_shape(self._m_volume) != shape:
+			raise GeometryError("declared shape must match the actual voxel storage shape")
+		geometry = getattr(self, "_volume_geometry", None)
+		if geometry is not None and shape != tuple(geometry.shape_zyx):
+			raise GeometryError("voxel shape cannot change without a matching geometry replacement")
+		self._m_shape = shape
+
+	@staticmethod
+	def _validated_integer(value, name):
+		if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+			raise GeometryError(f"{name} must be an integer")
+		return int(value)
+
+	@classmethod
+	def _storage_shape(cls, storage):
+		"""Inspect ndarray or nested slice-list dimensions without copying voxel data."""
+		if isinstance(storage, np.ndarray):
+			if storage.ndim != 3:
+				raise GeometryError("voxel storage must be a three-dimensional array")
+			return tuple(int(value) for value in storage.shape)
+		if not isinstance(storage, (list, tuple)):
+			raise GeometryError("voxel storage must be a 3D ndarray or rectangular slice sequence")
+		if not storage:
+			return (0, 0, 0)
+		layer_shapes = []
+		for layer in storage:
+			if isinstance(layer, np.ndarray):
+				if layer.ndim != 2:
+					raise GeometryError("each voxel slice must be two-dimensional")
+				layer_shapes.append(tuple(int(value) for value in layer.shape))
+			elif isinstance(layer, (list, tuple)):
+				rows = len(layer)
+				columns = len(layer[0]) if rows and isinstance(layer[0], (list, tuple)) else 0
+				if any(not isinstance(row, (list, tuple)) or len(row) != columns for row in layer):
+					raise GeometryError("voxel slice lists must be rectangular")
+				layer_shapes.append((rows, columns))
+			else:
+				raise GeometryError("each voxel slice must be a 2D array or list")
+		if any(shape != layer_shapes[0] for shape in layer_shapes[1:]):
+			raise GeometryError("voxel slice dimensions must agree")
+		return (len(layer_shapes), *layer_shapes[0])
+
+	@property
+	def m_volume(self):
+		return self._m_volume
+
+	@m_volume.setter
+	def m_volume(self, storage):
+		shape = self._storage_shape(storage)
+		geometry = getattr(self, "_volume_geometry", None)
+		if geometry is not None and shape != tuple(geometry.shape_zyx):
+			raise GeometryError("replacement voxel storage must match authoritative geometry shape")
+		old_storage = getattr(self, "_m_volume", None)
+		self._m_volume = storage
+		self._m_shape = shape
+		if old_storage is not None and old_storage is not storage and hasattr(self, "_volume_geometry"):
+			self.invalidate_surface_splats()
+			if hasattr(self, "_dicom_pixel_data_modified"):
+				self.mark_dicom_pixel_data_modified()
+
+	@property
+	def volume_geometry(self):
+		"""Return the immutable authoritative intrinsic geometry, if finalized."""
+		return self._volume_geometry
+
+	@property
+	def metadata(self):
+		return self._metadata
+
+	@metadata.setter
+	def metadata(self, values):
+		"""Ingest legacy metadata through the common geometry commit path."""
+		incoming = list(values or [])
+		if getattr(self, "_syncing_metadata", False):
+			self._metadata = incoming
+			return
+		if not incoming:
+			self._commit_geometry(None, GeometryKind.UNKNOWN, classify_slice_stack(None), incoming, None,
+				freeze_metadata=False)
+			return
+		if len(incoming) != self.shape[0]:
+			if any(bool(getattr(item, "geometry_declared", False)) for item in incoming):
+				raise GeometryError("assigned metadata count must match the voxel slice count")
+			self._commit_geometry(None, GeometryKind.INCOMPLETE, classify_slice_stack(None), incoming, None,
+				freeze_metadata=False)
+			return
+		if not all(bool(getattr(item, "geometry_declared", False)) for item in incoming):
+			self._commit_geometry(None, GeometryKind.UNKNOWN, classify_slice_stack(None), incoming, None,
+				freeze_metadata=False)
+			return
+		geometry, status, classification, source = self._geometry_from_metadata(incoming, self.shape)
+		self._commit_geometry(geometry, status, classification, self._metadata_for_geometry(geometry, incoming), source)
+
+	def _commit_geometry(self, geometry, status, classification, metadata, source_stack,
+			*, notify=True, mark_modified=True, freeze_metadata=True):
+		"""Publish a fully prepared geometry, compatibility view and dependent state once."""
+		metadata = tuple(metadata) if freeze_metadata and isinstance(metadata, (list, tuple)) else metadata
+		metadata_same_empty = not metadata and not self._metadata
+		changed = (geometry is not self._volume_geometry or status is not self._geometry_status
+			or (metadata is not self._metadata and not metadata_same_empty)
+			or source_stack is not self._geometry_source_stack)
+		if not changed:
+			return False
+		self._volume_geometry = geometry
+		self._geometry_source_stack = source_stack
+		self._geometry_status = status
+		self._geometry_classification = classification
+		if (source_stack is not None and classification is not None
+				and self._geometry_source_classification is None):
+			self._geometry_source_classification = classification
+		self._metadata = metadata
+		self.geometry_revision += 1
+		self.invalidate_surface_splats()
+		if mark_modified:
+			self.mark_dicom_geometry_modified()
+		if notify:
+			self.geometryChanged.emit()
+		return True
+
+	@staticmethod
+	def _metadata_for_geometry(geometry, source_metadata=None):
+		"""Build compatibility records from authority, retaining non-geometric source fields."""
+		if geometry is None:
+			return tuple(source_metadata or ())
+		source_metadata = list(source_metadata or ())
+		metadata = []
+		for z in range(geometry.shape_zyx[0]):
+			source = source_metadata[z] if z < len(source_metadata) else None
+			m = SliceMetadata()
+			if source is not None:
+				for name, value in vars(source).items():
+					setattr(m, name, list(value) if isinstance(value, (list, tuple)) else value)
+			slice_geometry = geometry.slice_geometry(z)
+			sx = slice_geometry.step_x_xyz
+			sy = slice_geometry.step_y_xyz
+			m.geometry_declared = True
+			m.image_position_patient = slice_geometry.origin_xyz.tolist()
+			m.axis_x = (sx / np.linalg.norm(sx)).tolist()
+			m.axis_y = (sy / np.linalg.norm(sy)).tolist()
+			if isinstance(geometry, RegularGridGeometry):
+				step_z = geometry.matrix_xyz[:, 2]
+				m.axis_z = (step_z / np.linalg.norm(step_z)).tolist()
+				m.voxel_spacing = geometry.step_lengths.tolist()
+				m.slice_distance = geometry.perpendicular_slice_separation
+			else:
+				if geometry.shape_zyx[0] > 1:
+					neighbor = z + 1 if z + 1 < geometry.shape_zyx[0] else z - 1
+					step_z = geometry.origins_xyz[neighbor] - geometry.origins_xyz[z]
+					step_length = float(np.linalg.norm(step_z))
+					m.axis_z = (step_z / step_length).tolist()
+					m.voxel_spacing = [float(np.linalg.norm(sx)), float(np.linalg.norm(sy)), step_length]
+					m.slice_distance = abs(float(np.dot(step_z, slice_geometry.normal)))
+				else:
+					m.axis_z = slice_geometry.normal.tolist()
+					m.voxel_spacing = [float(np.linalg.norm(sx)), float(np.linalg.norm(sy)), 0.0]
+					m.slice_distance = 0.0
+			m.slice_normal = slice_geometry.normal.tolist()
+			m.pixel_spacing = [float(np.linalg.norm(sx)), float(np.linalg.norm(sy))]
+			m.frame_of_reference = geometry.frame_of_reference
+			m.slice_location = float(np.dot(slice_geometry.origin_xyz, slice_geometry.normal))
+			m.slice_thickness = slice_geometry.acquisition_thickness_mm
+			metadata.append(_FinalizedSliceMetadata(m))
+		return tuple(metadata)
+
+	@staticmethod
+	def _geometry_from_metadata(metadata, shape, *, position_tolerance_mm=1e-8,
+								inplane_tolerance_mm=1e-8):
+		"""Interpret declared legacy slice fields without adopting a fitted affine."""
+		frames = {getattr(m, "frame_of_reference", None) for m in metadata}
+		if len(frames) > 1:
+			raise GeometryError("slice metadata contains inconsistent FrameOfReference identities")
+		positions = np.asarray([m.image_position_patient for m in metadata], dtype=np.float64)
+		sx = np.asarray([np.asarray(m.axis_x, dtype=np.float64) * float(m.pixel_spacing[0]) for m in metadata])
+		sy = np.asarray([np.asarray(m.axis_y, dtype=np.float64) * float(m.pixel_spacing[1]) for m in metadata])
+		thickness_values = [m.slice_thickness for m in metadata]
+		thickness = (np.asarray(thickness_values, dtype=np.float64)
+			if thickness_values and all(value is not None and float(value) > 0.0 for value in thickness_values)
+			else None)
+		frame = getattr(metadata[0], "frame_of_reference", None)
+		stack = SliceStackGeometry(shape, positions, sx, sy, thickness, frame)
+		if len(metadata) == 1:
+			m = metadata[0]
+			spacing = np.asarray(m.voxel_spacing, dtype=np.float64)
+			if spacing.shape != (3,) or not np.isfinite(spacing).all() or np.any(spacing <= 0.0):
+				raise GeometryError("single-slice declared affine requires positive XYZ center steps")
+			matrix = np.column_stack((sx[0], sy[0], np.asarray(m.axis_z, dtype=np.float64) * spacing[2]))
+			geometry = RegularGridGeometry(shape, positions[0], matrix, thickness, frame)
+			return geometry, geometry.kind, None, stack
+		# A complete legacy assignment declares the center step per slice. Use that
+		# exact declared column; never replace it with a least-squares fitted step.
+		first = metadata[0]
+		z_spacing = float(first.voxel_spacing[2])
+		z_axis = np.asarray(first.axis_z, dtype=np.float64)
+		if (np.isfinite(z_spacing) and z_spacing > 0.0 and z_axis.shape == (3,)
+				and np.isfinite(z_axis).all()):
+			z_step = z_axis * z_spacing
+			matrix = np.column_stack((sx[0], sy[0], z_step))
+			integer_positions = np.arange(len(metadata), dtype=np.float64)[:, None] * z_step
+			if (np.allclose(sx, sx[0], rtol=0.0, atol=1e-10)
+					and np.allclose(sy, sy[0], rtol=0.0, atol=1e-10)
+					and np.allclose(positions, positions[0] + integer_positions, rtol=0.0, atol=1e-8)
+					and all(np.isclose(float(m.voxel_spacing[2]), z_spacing, rtol=0.0, atol=1e-10)
+						for m in metadata)):
+				geometry = RegularGridGeometry(shape, positions[0], matrix,
+					thickness, frame, provenance="declared")
+				return geometry, geometry.kind, None, stack
+		classification = classify_slice_stack(stack,
+			position_tolerance_mm=position_tolerance_mm,
+			inplane_tolerance_mm=inplane_tolerance_mm)
+		return stack, classification.kind, classification, stack
+
+	@property
+	def geometry_status(self):
+		"""Return the current source classification; inspect volume_geometry for authority type."""
+		return self._geometry_status
+
+	@property
+	def geometry_classification(self):
+		"""Return cached diagnostics for the currently authoritative slice stack."""
+		return self._geometry_classification
+
+	@property
+	def source_geometry_stack(self):
+		"""Return the original per-slice source geometry retained as provenance."""
+		return self._geometry_source_stack
+
+	@property
+	def source_geometry_classification(self):
+		"""Return first captured source-stack classification diagnostics, independent of edits."""
+		return self._geometry_source_classification
+
+	def finalize_geometry(self, *, frame_of_reference=None, adopt_regular_fit=False,
+						  regular_fit_tolerance_mm=1e-8, regular_fit_corner_tolerance_mm=1e-8):
+		"""Validate and freeze currently assembled per-slice geometry atomically.
+
+		A tolerance-qualified affine fit is diagnostic only unless the caller
+		explicitly opts into adopting it. Declared regular center steps are built
+		directly from metadata rather than refitted. Repeated calls on a finalized
+		view are idempotent.
+		"""
+		if isinstance(self._metadata, tuple) and self._volume_geometry is not None:
+			return self._geometry_status
+		self._validate_volume_storage()
+		if not self.metadata or len(self.metadata) != self.shape[0]:
+			self._commit_geometry(None, GeometryKind.INCOMPLETE, classify_slice_stack(None),
+				self.metadata, None, freeze_metadata=False)
+			return self._geometry_status
+		if not all(bool(getattr(m, "geometry_declared", False)) for m in self.metadata):
+			incomplete = any(getattr(m, "geometry_error", None) for m in self.metadata)
+			status = GeometryKind.INCOMPLETE if incomplete else GeometryKind.UNKNOWN
+			self._commit_geometry(None, status, classify_slice_stack(None),
+				self.metadata, None, freeze_metadata=False)
+			return self._geometry_status
+		geometry, status, classification, source = self._geometry_from_metadata(
+			self.metadata, self.shape, position_tolerance_mm=regular_fit_tolerance_mm,
+			inplane_tolerance_mm=regular_fit_corner_tolerance_mm)
+		if frame_of_reference is not None:
+			if isinstance(geometry, RegularGridGeometry):
+				geometry = RegularGridGeometry(geometry.shape_zyx, geometry.origin_xyz,
+					geometry.matrix_xyz, geometry.acquisition_slice_thickness_mm,
+					frame_of_reference, geometry.coordinate_convention, geometry.provenance)
+			else:
+				geometry = SliceStackGeometry(geometry.shape_zyx, geometry.origins_xyz,
+					geometry.step_x_xyz, geometry.step_y_xyz,
+					geometry.acquisition_slice_thickness_mm, frame_of_reference,
+					geometry.coordinate_convention, geometry.provenance)
+		if adopt_regular_fit and classification is not None and classification.candidate is not None:
+			if (classification.max_fitted_position_residual_mm is None
+					or classification.max_fitted_sample_corner_displacement_mm is None
+					or classification.max_fitted_position_residual_mm > classification.position_tolerance_mm
+					or classification.max_fitted_sample_corner_displacement_mm > classification.inplane_tolerance_mm):
+				raise GeometryError("regular-fit adoption exceeds explicit source-preservation tolerances")
+			candidate = classification.candidate
+			geometry = RegularGridGeometry(candidate.shape_zyx, candidate.origin_xyz,
+				candidate.matrix_xyz, candidate.acquisition_slice_thickness_mm,
+				frame_of_reference or candidate.frame_of_reference,
+				candidate.coordinate_convention, "inferred")
+			status = geometry.kind
+		self._commit_geometry(geometry, status, classification,
+			self._metadata_for_geometry(geometry, self.metadata), source)
+		return self._geometry_status
+
+	def _validate_volume_storage(self):
+		"""Reject storage/shape/geometry disagreement before physical operations."""
+		actual = self._storage_shape(self.m_volume)
+		if actual != tuple(self.shape):
+			raise GeometryError("voxel storage dimensions differ from the declared volume shape")
+		if self._volume_geometry is not None and actual != tuple(self._volume_geometry.shape_zyx):
+			raise GeometryError("voxel storage dimensions differ from authoritative geometry")
+		return actual
+
+	def replace_geometry(self, geometry):
+		"""Atomically replace intrinsic geometry without touching voxel storage."""
+		self._validate_volume_storage()
+		if not isinstance(geometry, (RegularGridGeometry, SliceStackGeometry)):
+			raise TypeError("geometry must be RegularGridGeometry or SliceStackGeometry")
+		if tuple(geometry.shape_zyx) != tuple(self._storage_shape(self.m_volume)):
+			raise GeometryError("geometry shape must match the voxel array")
+		classification = None
+		if isinstance(geometry, RegularGridGeometry):
+			status = geometry.kind
+		else:
+			classification = classify_slice_stack(geometry)
+			status = classification.kind
+		metadata = self._metadata_for_geometry(geometry, self.metadata)
+		source_stack = self._geometry_source_stack
+		if source_stack is None and isinstance(geometry, SliceStackGeometry):
+			source_stack = geometry
+		self._commit_geometry(geometry, status, classification, metadata, source_stack)
+
+	def _sync_legacy_metadata_from_geometry(self):
+		"""Refresh legacy per-slice metadata as a derived compatibility view."""
+		geometry = self._volume_geometry
+		if geometry is None:
+			self._metadata = ()
+		else:
+			self._metadata = self._metadata_for_geometry(geometry, self.metadata)
 		
 
 	@property
@@ -1053,47 +1478,38 @@ class Volumetric(Object):
 		return right_world, up_world, normal_world
 
 	def get_volume_geometry(self):
-		"""Return origin, unit axes and voxel spacing for the current volume geometry."""
-		if not self.metadata:
-			return (
-				np.zeros(3, dtype=np.float32),
-				np.eye(3, dtype=np.float32),
-				np.ones(3, dtype=np.float32),
-			)
+		"""Return the legacy G1 origin, unit axes and XYZ spacing tuple.
 
-		metadata0 = self.metadata[0]
-		origin = np.asarray(metadata0.image_position_patient, dtype=np.float32)
-		axis_x = np.asarray(getattr(metadata0, "axis_x", [1.0, 0.0, 0.0]), dtype=np.float32)
-		axis_y = np.asarray(getattr(metadata0, "axis_y", [0.0, 1.0, 0.0]), dtype=np.float32)
-		axis_z = np.asarray(getattr(metadata0, "axis_z", [0.0, 0.0, 1.0]), dtype=np.float32)
+		G2 requires :meth:`get_volume_affine`; absent or incomplete geometry is
+		rejected rather than replaced with an identity grid.
+		"""
+		self._validate_volume_storage()
+		geometry = self._volume_geometry
+		if not isinstance(geometry, RegularGridGeometry):
+			raise GeometryError(f"regular grid geometry is unavailable ({self._geometry_status.value})")
+		if geometry.kind is not GeometryKind.G1:
+			raise GeometryError("get_volume_geometry supports orthogonal G1 grids only; use get_volume_affine for G2")
+		spacing = geometry.step_lengths.copy()
+		basis = (geometry.matrix_xyz / geometry.step_lengths[None, :]).copy()
+		return geometry.origin_xyz.copy(), basis, spacing
 
-		for axis in (axis_x, axis_y, axis_z):
-			norm = np.linalg.norm(axis)
-			if norm > 0.0:
-				axis /= norm
-
-		default_spacing = np.array([
-			float(metadata0.pixel_spacing[0]) if len(metadata0.pixel_spacing) > 0 else 1.0,
-			float(metadata0.pixel_spacing[1]) if len(metadata0.pixel_spacing) > 1 else 1.0,
-			float(metadata0.slice_distance or metadata0.slice_thickness or 1.0),
-		], dtype=np.float32)
-		stored_spacing = np.asarray(getattr(metadata0, "voxel_spacing", default_spacing), dtype=np.float32)
-		spacing = np.where(stored_spacing > 0.0, stored_spacing, default_spacing)
-
-		if len(self.metadata) > 1:
-			position0 = np.asarray(self.metadata[0].image_position_patient, dtype=np.float32)
-			position1 = np.asarray(self.metadata[1].image_position_patient, dtype=np.float32)
-			delta = position1 - position0
-			distance = float(np.linalg.norm(delta))
-			if distance > 1e-6:
-				axis_z = delta / distance
-				spacing[2] = distance
-
-		basis = np.column_stack((axis_x, axis_y, axis_z)).astype(np.float32)
-		return origin, basis, spacing
+	def get_volume_affine(self):
+		"""Return the authoritative regular-grid 4x4 affine for G1 or G2."""
+		self._validate_volume_storage()
+		if not isinstance(self._volume_geometry, RegularGridGeometry):
+			raise GeometryError(f"regular affine geometry is unavailable ({self._geometry_status.value})")
+		return self._volume_geometry.affine_4x4
 
 	def voxel_to_world(self, point_xyz):
-		"""Convert voxel indices [x, y, z] into world coordinates."""
+		"""Convert G1 voxel indices using the legacy coordinate convention."""
+		self._validate_volume_storage()
+		if isinstance(self._volume_geometry, RegularGridGeometry):
+			if self._volume_geometry.kind is not GeometryKind.G1:
+				raise GeometryError("voxel_to_world supports G1 only; use voxel_to_local_affine for G2")
+			points = np.asarray(point_xyz)
+			return (self._volume_geometry.index_to_local(points.T).T
+				if points.ndim > 1 and points.shape[0] == 3
+				else self._volume_geometry.index_to_local(points))
 		origin, basis, spacing = self.get_volume_geometry()
 		point_xyz = np.asarray(point_xyz, dtype=np.float32)
 		if point_xyz.ndim == 1:
@@ -1103,8 +1519,26 @@ class Volumetric(Object):
 		scaled = point_xyz * spacing[:, None]
 		return origin[:, None] + basis @ scaled
 
+	def voxel_to_local_affine(self, point_xyz):
+		"""Map XYZ indices through an explicit G1/G2 regular-grid affine."""
+		self._validate_volume_storage()
+		if not isinstance(self._volume_geometry, RegularGridGeometry):
+			raise GeometryError(f"regular affine geometry is unavailable ({self._geometry_status.value})")
+		points = np.asarray(point_xyz)
+		return (self._volume_geometry.index_to_local(points.T).T
+			if points.ndim > 1 and points.shape[0] == 3
+			else self._volume_geometry.index_to_local(points))
+
 	def world_to_voxel(self, point_world):
-		"""Convert world coordinates into fractional voxel indices [x, y, z]."""
+		"""Convert G1 points using the legacy coordinate convention."""
+		self._validate_volume_storage()
+		if isinstance(self._volume_geometry, RegularGridGeometry):
+			if self._volume_geometry.kind is not GeometryKind.G1:
+				raise GeometryError("world_to_voxel supports G1 only; use local_to_voxel_affine for G2")
+			points = np.asarray(point_world)
+			return (self._volume_geometry.local_to_index(points.T).T
+				if points.ndim > 1 and points.shape[0] == 3
+				else self._volume_geometry.local_to_index(points))
 		origin, basis, spacing = self.get_volume_geometry()
 		point_world = np.asarray(point_world, dtype=np.float32)
 		transform = basis @ np.diag(spacing)
@@ -1114,9 +1548,19 @@ class Volumetric(Object):
 
 		return inverse @ (point_world - origin[:, None])
 
+	def local_to_voxel_affine(self, point_world):
+		"""Map local XYZ points through an explicit G1/G2 regular-grid affine."""
+		self._validate_volume_storage()
+		if not isinstance(self._volume_geometry, RegularGridGeometry):
+			raise GeometryError(f"regular affine geometry is unavailable ({self._geometry_status.value})")
+		points = np.asarray(point_world)
+		return (self._volume_geometry.local_to_index(points.T).T
+			if points.ndim > 1 and points.shape[0] == 3
+			else self._volume_geometry.local_to_index(points))
+
 	def _normalize_basis_world(self, basis_world):
-		"""Return a basis matrix with unit-length world axes stored in columns."""
-		basis_world = np.asarray(basis_world, dtype=np.float32)
+		"""Return float64 unit directions with axes stored in columns."""
+		basis_world = np.asarray(basis_world, dtype=np.float64)
 		if basis_world.shape != (3, 3):
 			raise ValueError("target_basis_world must be a 3x3 matrix with axes in columns.")
 
@@ -1129,27 +1573,34 @@ class Volumetric(Object):
 			normalized_basis[:, axis_idx] = axis_vector / norm
 		return normalized_basis
 
-	def _build_metadata_for_grid(self, target_origin_world, target_basis_world, target_spacing_xyz, target_shape_zyx):
-		"""Create per-slice metadata that describes the supplied world-space voxel grid."""
-		target_origin_world = np.asarray(target_origin_world, dtype=np.float32)
-		target_basis_world = self._normalize_basis_world(target_basis_world)
-		target_spacing_xyz = np.asarray(target_spacing_xyz, dtype=np.float32)
-		layers, _rows, _columns = [int(v) for v in target_shape_zyx]
+	def _build_geometry_for_grid(self, target_origin_world, target_basis_world,
+							  target_spacing_xyz, target_shape_zyx):
+		"""Construct the declared target affine directly in float64."""
+		origin = np.asarray(target_origin_world, dtype=np.float64)
+		basis = self._normalize_basis_world(target_basis_world)
+		spacing = np.asarray(target_spacing_xyz, dtype=np.float64)
+		shape = tuple(self._validated_integer(v, "target shape dimension") for v in target_shape_zyx)
+		if origin.shape != (3,) or not np.isfinite(origin).all():
+			raise GeometryError("target origin must contain three finite coordinates")
+		if spacing.shape != (3,) or not np.isfinite(spacing).all() or np.any(spacing <= 0.0):
+			raise GeometryError("target spacing must contain three positive finite values")
+		if len(shape) != 3 or any(v < 0 for v in shape):
+			raise GeometryError("target shape must contain three nonnegative integers")
+		frame = getattr(self._volume_geometry, "frame_of_reference", None)
+		matrix = basis * spacing[None, :]
+		return RegularGridGeometry(shape, origin, matrix, None, frame,
+			"object-local-mm", "declared")
 
+	def _build_metadata_for_grid(self, target_origin_world, target_basis_world, target_spacing_xyz, target_shape_zyx):
+		"""Return compatibility metadata for a directly constructed float64 grid."""
+		geometry = self._build_geometry_for_grid(target_origin_world, target_basis_world,
+			target_spacing_xyz, target_shape_zyx)
 		metadata = []
-		for layer_idx in range(layers):
-			mdata = SliceMetadata()
-			slice_origin = target_origin_world + target_basis_world[:, 2] * (float(layer_idx) * target_spacing_xyz[2])
-			mdata.image_position_patient = slice_origin.astype(np.float32).tolist()
-			mdata.axis_x = target_basis_world[:, 0].astype(np.float32).tolist()
-			mdata.axis_y = target_basis_world[:, 1].astype(np.float32).tolist()
-			mdata.axis_z = target_basis_world[:, 2].astype(np.float32).tolist()
-			mdata.voxel_spacing = target_spacing_xyz.astype(np.float32).tolist()
-			mdata.pixel_spacing = target_spacing_xyz[:2].astype(np.float32).tolist()
-			mdata.slice_thickness = float(target_spacing_xyz[2])
-			mdata.slice_distance = float(target_spacing_xyz[2])
-			mdata.slice_location = float(layer_idx) * float(target_spacing_xyz[2])
-			metadata.append(mdata)
+		for source in self._metadata_for_geometry(geometry):
+			item = SliceMetadata()
+			for name, value in vars(source).items():
+				setattr(item, name, list(value) if isinstance(value, (list, tuple)) else value)
+			metadata.append(item)
 		return metadata
 
 	def _valid_voxel_mask(self, points_voxel, volume_shape):
@@ -1190,18 +1641,18 @@ class Volumetric(Object):
 		if source.ndim != 3:
 			raise ValueError("Volumetric data must be a 3D array.")
 
-		target_origin_world = np.asarray(target_origin_world, dtype=np.float32)
+		target_origin_world = np.asarray(target_origin_world, dtype=np.float64)
 		if target_origin_world.shape != (3,):
 			raise ValueError("target_origin_world must be a 3-element world coordinate.")
 
 		target_basis_world = self._normalize_basis_world(target_basis_world)
-		target_spacing_xyz = np.asarray(target_spacing_xyz, dtype=np.float32)
+		target_spacing_xyz = np.asarray(target_spacing_xyz, dtype=np.float64)
 		if target_spacing_xyz.shape != (3,):
 			raise ValueError("target_spacing_xyz must be a 3-element spacing vector.")
 		if np.any(target_spacing_xyz <= 0.0):
 			raise ValueError("target_spacing_xyz must contain only positive values.")
 
-		layers, rows, columns = [int(v) for v in target_shape_zyx]
+		layers, rows, columns = tuple(self._validated_integer(v, "target shape dimension") for v in target_shape_zyx)
 		if layers <= 0 or rows <= 0 or columns <= 0:
 			raise ValueError("target_shape_zyx must contain positive dimensions.")
 
@@ -1274,12 +1725,12 @@ class Volumetric(Object):
 		resampled.description = self.description
 		resampled.m_volume = output_volume
 		resampled.shape = output_volume.shape
-		resampled.metadata = self._build_metadata_for_grid(
+		resampled.replace_geometry(self._build_geometry_for_grid(
 			target_origin_world=target_origin_world,
 			target_basis_world=target_basis_world,
 			target_spacing_xyz=target_spacing_xyz,
 			target_shape_zyx=output_volume.shape,
-		)
+		))
 		resampled.copy_dicom_state_from(self, preserve_original_tags=False)
 		resampled.adjustMinMax()
 		if return_valid_mask:
@@ -1564,12 +2015,12 @@ class Volumetric(Object):
 		merged.description = "Merged volumetric"
 		merged.m_volume = merged_volume
 		merged.shape = merged_volume.shape
-		merged.metadata = source_volumes[0]._build_metadata_for_grid(
-			target_origin_world=np.asarray(target_origin_world, dtype=np.float32),
-			target_basis_world=np.asarray(target_basis_world, dtype=np.float32),
-			target_spacing_xyz=np.asarray(target_spacing_xyz, dtype=np.float32),
+		merged.replace_geometry(source_volumes[0]._build_geometry_for_grid(
+			target_origin_world=target_origin_world,
+			target_basis_world=target_basis_world,
+			target_spacing_xyz=target_spacing_xyz,
 			target_shape_zyx=merged_volume.shape,
-		)
+		))
 		merged.copy_dicom_state_from(source_volumes[0], preserve_original_tags=False)
 		merged.adjustMinMax()
 		return merged
@@ -1622,12 +2073,12 @@ class Volumetric(Object):
 		merged.description = "Merged volumetric"
 		merged.m_volume = merged_volume
 		merged.shape = merged_volume.shape
-		merged.metadata = reference_volume._build_metadata_for_grid(
+		merged.replace_geometry(reference_volume._build_geometry_for_grid(
 			target_origin_world=target_origin_world,
 			target_basis_world=target_basis_world,
 			target_spacing_xyz=target_spacing_xyz,
 			target_shape_zyx=merged_volume.shape,
-		)
+		))
 		merged.copy_dicom_state_from(reference_volume, preserve_original_tags=False)
 		merged.adjustMinMax()
 		return merged
@@ -2108,6 +2559,8 @@ class Volumetric(Object):
 
 	def _render_surface_splats(self):
 		"""Draw prepared opaque surface points; camera state never affects preparation."""
+		if not self._has_supported_surface_render_geometry():
+			return
 		import ctypes
 		context = QOpenGLContext.currentContext()
 		context_id = self._native_context_id(context) if context is not None else None
@@ -2655,6 +3108,8 @@ class Volumetric(Object):
 
 	def _render_splat(self):
 		"""Renderowanie wokseli jako Gaussian splaty (analogicznie do SphereGrid)."""
+		if not self._has_supported_legacy_render_geometry():
+			return
 		if self.m_splat_hq_sort and not self.m_splat_transparent:
 			self._render_splat_hq()
 			return
@@ -2794,7 +3249,7 @@ class Volumetric(Object):
 				voxel_size = [
 					metadata.pixel_spacing[0],
 					metadata.pixel_spacing[1],
-					metadata.slice_thickness
+					self._visual_slice_thickness(true_index)
 				]
 				glUniform3fv(image_position_loc, 1, imagePosition)
 				glUniform3fv(voxel_size_loc, 1, voxel_size)
@@ -2927,6 +3382,8 @@ class Volumetric(Object):
 		return sorted_points
 
 	def _render_splat_hq(self):
+		if not self._has_supported_legacy_render_geometry():
+			return
 		import ctypes
 
 		if self.splat_hq_shader is None:
@@ -2975,7 +3432,7 @@ class Volumetric(Object):
 		glUniform1f(glGetUniformLocation(self.splat_hq_shader, "u_focal_y"), float(projection[1, 1]))
 		px = float(self.metadata[0].pixel_spacing[0]) if self.metadata else 1.0
 		py = float(self.metadata[0].pixel_spacing[1]) if self.metadata else 1.0
-		pz = float(self.metadata[0].slice_thickness) if self.metadata else 1.0
+		pz = self._visual_slice_thickness(0) if self.metadata else 1.0
 		glUniform3f(glGetUniformLocation(self.splat_hq_shader, "u_voxel_size"), px * factor, py * factor, pz * factor)
 		glUniform1f(glGetUniformLocation(self.splat_hq_shader, "u_splat_scale"), float(self.m_splat_scale))
 		glUniform3fv(glGetUniformLocation(self.splat_hq_shader, "u_tint"), 1,
@@ -3067,6 +3524,8 @@ class Volumetric(Object):
 
 	def render_wboit(self, pass_idx):
 		"""WBOIT rendering of gaussian splats (called by workspace in WBOIT passes)."""
+		if not self._has_supported_legacy_render_geometry():
+			return
 		self._track_current_gl_context()
 		if not self.m_renderSplats:
 			return
@@ -3161,7 +3620,7 @@ class Volumetric(Object):
 			voxel_size = [
 				metadata.pixel_spacing[0],
 				metadata.pixel_spacing[1],
-				metadata.slice_thickness
+				self._visual_slice_thickness(true_index)
 			]
 			glUniform3fv(image_position_loc, 1, imagePosition)
 			glUniform3fv(voxel_size_loc, 1, voxel_size)
@@ -3218,8 +3677,53 @@ class Volumetric(Object):
 			not wboit_suppresses_hq and self.m_renderSplats
 			and self.m_splat_hq_sort and not self.m_splat_transparent)
 
+	def _has_supported_legacy_render_geometry(self):
+		"""Legacy OpenGL paths support positive axis-aligned XY placement only."""
+		try:
+			self._validate_volume_storage()
+			geometry = self._volume_geometry
+			if not isinstance(geometry, RegularGridGeometry) or geometry.kind is not GeometryKind.G1:
+				return False
+			steps = geometry.matrix_xyz
+			lengths = geometry.step_lengths
+			axes = steps / lengths[None, :]
+			# The legacy shaders advance image samples along positive world X/Y.
+			# Slice placement itself uses the full per-slice physical origin.
+			return (np.allclose(axes[:, 0], (1., 0., 0.), rtol=0., atol=1e-8)
+				and np.allclose(axes[:, 1], (0., 1., 0.), rtol=0., atol=1e-8))
+		except (GeometryError, TypeError, ValueError):
+			return False
+
+	def _has_supported_surface_render_geometry(self):
+		"""Surface splats map each slice's full in-plane axes and origin."""
+		try:
+			self._validate_volume_storage()
+			geometry = self._volume_geometry
+			return (isinstance(geometry, (RegularGridGeometry, SliceStackGeometry))
+				and self._geometry_status in (GeometryKind.G1, GeometryKind.G2))
+		except (GeometryError, TypeError, ValueError):
+			return False
+
+	def _visual_slice_thickness(self, slice_index):
+		"""Return a rendering footprint only; never treats it as acquisition thickness."""
+		geometry = self._volume_geometry
+		if isinstance(geometry, RegularGridGeometry):
+			if geometry.acquisition_slice_thickness_mm is not None:
+				return float(geometry.acquisition_slice_thickness_mm[slice_index])
+			return float(np.linalg.norm(geometry.matrix_xyz[:, 2]))
+		if isinstance(geometry, SliceStackGeometry) and geometry.shape_zyx[0] > 1:
+			neighbor = slice_index + 1 if slice_index + 1 < geometry.shape_zyx[0] else slice_index - 1
+			return float(np.linalg.norm(geometry.origins_xyz[neighbor] - geometry.origins_xyz[slice_index]))
+		return 1.0
+
 	def renderSelf(self):
 		from .globals import AP
+		if self.m_renderSurfaceSplats:
+			supported = self._has_supported_surface_render_geometry()
+		else:
+			supported = self._has_supported_legacy_render_geometry()
+		if not supported:
+			return
 		self._track_current_gl_context()
 		if (os.environ.get("DPVISION_SURFACE_DIAGNOSTICS") == "1"
 				and not self.m_renderSurfaceSplats and self.m_renderSplats):
@@ -3386,7 +3890,7 @@ class Volumetric(Object):
 			voxel_size = [
 				metadata.pixel_spacing[0],
 				metadata.pixel_spacing[1],
-				metadata.slice_thickness
+				self._visual_slice_thickness(true_index_of_slice)
 			]
 
 			glUniform3fv( imagePosition_loc, 1, imagePosition )
@@ -3407,23 +3911,13 @@ class Volumetric(Object):
 	# edgeThreshold - Próg eliminacji kluczowych punktów na krawędziach. Domyślnie 10
 	# sigma - Początkowa sigma dla Gaussowskiego rozmycia. Domyślnie 1.6
 	def sift_cloud(self, nfeatures = 0, nOctaveLayers = 3, contrastThreshold = 0.04, edgeThreshold = 10, sigma = 1.6, factor=1):
+		self._validate_volume_storage()
+		if not isinstance(self._volume_geometry, RegularGridGeometry) or self._geometry_status is not GeometryKind.G1:
+			raise GeometryError("SIFT physical point output requires explicit orthogonal G1 geometry")
 		vertices = []
 
 		for idx_of_slice in range(self.m_minSlice, self.m_maxSlice+1):
 			image = self.m_volume[idx_of_slice][self.m_minRow:self.m_maxRow+1, self.m_minColumn:self.m_maxColumn+1]
-
-			pixel_spacing = list( self.metadata[idx_of_slice].pixel_spacing )
-			
-			position = [
-				self.metadata[idx_of_slice].image_position_patient[0] + pixel_spacing[0] * float(self.m_minColumn),
-				self.metadata[idx_of_slice].image_position_patient[1] + pixel_spacing[1] * float(self.m_minRow),
-				self.metadata[idx_of_slice].image_position_patient[2]
-			]
-
-			# position = self.metadata[idx_of_slice].image_position_patient
-
-			print(f"slice {idx_of_slice}: position = {position}")
-			
 
 			# if gauss:
 			# 	image = gaussian_filter(image, sigma=gauss)
@@ -3462,13 +3956,9 @@ class Volumetric(Object):
 			# keypoints, descriptors = orb.detectAndCompute(obraz, None)
 
 			for key in keypoints:
-				point = [
-							float(position[0]) + pixel_spacing[0] * key.pt[0],
-							float(position[1]) + pixel_spacing[1] * key.pt[1],
-							float(position[2])
-				]
-				
-				vertices.append(np.array(point, dtype=np.float32))
+				indices = np.asarray((self.m_minColumn + key.pt[0],
+					self.m_minRow + key.pt[1], idx_of_slice), dtype=np.float64)
+				vertices.append(np.asarray(self.voxel_to_local_affine(indices), dtype=np.float32))
 
 		cloud = PointCloud()
 		cloud.m_vertices = np.array(vertices, dtype=np.float32)
@@ -3490,6 +3980,18 @@ class Volumetric(Object):
 	                          threshold_min=300.0, min_volume=50, sharpening=False,
 	                          taubin_iterations=10, denoise=True, fill_holes=True, denoise_iter=50,
 	                          denoise_3d=False, progress_cb=None, status_cb=None):
+		self._validate_volume_storage()
+		geometry = self._volume_geometry
+		if not isinstance(geometry, RegularGridGeometry) or self._geometry_status is not GeometryKind.G1:
+			raise GeometryError("marching cubes physical output requires an explicitly supported G1 grid")
+		if geometry.shape_zyx[0] < 2:
+			raise GeometryError("marching cubes requires at least two slices")
+		matrix = geometry.matrix_xyz
+		if (np.any(np.diag(matrix) <= 0.0)
+				or not np.allclose(matrix, np.diag(np.diag(matrix)), rtol=0.0, atol=1e-12)
+				or not np.isclose(matrix[0, 0], matrix[1, 1], rtol=0.0, atol=1e-12)
+				or any(abs(float(meta.gantry_detector_tilt)) > 1e-12 for meta in self.metadata)):
+			raise GeometryError("marching cubes currently supports positive axis-aligned isotropic XY G1 geometry")
 		"""Całkowite obliczenia MC – bez Qt. Bezpieczne do uruchomienia w wątku.
 		Zwraca (vertices, faces) gotowe do Mesh.create()."""
 		import time
@@ -3647,7 +4149,9 @@ class Volumetric(Object):
 		for l in range(layers):
 			mdata = SliceMetadata()
 			mdata.image_position_patient[2] = float(l)
+			mdata.geometry_declared = True
 			volum.metadata.append(mdata)
+		volum.finalize_geometry()
 
 		volum.m_min, volum.m_max = 0., 0.
 		volum.adjustMinMax(calc_color=False)
@@ -3789,23 +4293,60 @@ class Volumetric(Object):
 		self.m_volume = promoted
 
 	def set_pixel_size(self, image_x=1.0, image_y=1.0, slice_thickness=1.0):
-		"""Update spacing metadata for procedurally created or edited volumes."""
-		for n,mdata in enumerate(self.metadata):
-			mdata.pixel_spacing = [image_x, image_y]
-			mdata.voxel_spacing = [image_x, image_y, slice_thickness]
-			mdata.slice_thickness = slice_thickness
-			mdata.slice_distance = slice_thickness
-			mdata.slice_location = slice_thickness*n
-			mdata.image_position_patient[2] = slice_thickness*n
-		self.mark_dicom_geometry_modified()
+		"""Scale regular-grid center steps, retaining direction and origin.
+
+		The historical third argument is the Z center-to-center step. Existing
+		acquisition thickness is retained independently.
+		"""
+		self.set_voxel_spacing_xyz((image_x, image_y, slice_thickness))
+
+	def set_voxel_spacing_xyz(self, spacing_xyz):
+		"""Set positive XYZ center-step lengths while retaining affine directions."""
+		geometry = self._volume_geometry
+		if not isinstance(geometry, RegularGridGeometry):
+			raise GeometryError("spacing edits require a regular G1/G2 affine")
+		spacing = np.asarray(spacing_xyz, dtype=np.float64)
+		if spacing.shape != (3,) or not np.all(np.isfinite(spacing)) or np.any(spacing <= 0.0):
+			raise GeometryError("spacing_xyz must contain three positive finite values")
+		old = geometry.step_lengths
+		matrix = geometry.matrix_xyz * (spacing / old)[None, :]
+		self.replace_geometry(RegularGridGeometry(
+			geometry.shape_zyx, geometry.origin_xyz, matrix,
+			geometry.acquisition_slice_thickness_mm, geometry.frame_of_reference,
+			geometry.coordinate_convention, geometry.provenance,
+		))
+
+	def set_acquisition_thickness(self, thickness_mm):
+		"""Edit per-slice acquisition thickness without changing voxel center steps."""
+		geometry = self._volume_geometry
+		if not isinstance(geometry, RegularGridGeometry):
+			raise GeometryError("thickness edits require regular G1/G2 geometry")
+		self.replace_geometry(RegularGridGeometry(
+			geometry.shape_zyx, geometry.origin_xyz, geometry.matrix_xyz,
+			thickness_mm, geometry.frame_of_reference,
+			geometry.coordinate_convention, geometry.provenance,
+		))
 
 	def set_position(self, x=0.0, y=0.0, z=0.0):
-		for n,mdata in enumerate(self.metadata):
-			mdata.image_position_patient[0] = x
-			mdata.image_position_patient[1] = y
-			mdata.image_position_patient[2] = z + mdata.slice_distance*n
-			mdata.slice_location = mdata.image_position_patient[2]
-		self.mark_dicom_geometry_modified()
+		geometry = self._volume_geometry
+		if isinstance(geometry, RegularGridGeometry):
+			self.replace_geometry(RegularGridGeometry(
+				geometry.shape_zyx, (float(x), float(y), float(z)), geometry.matrix_xyz,
+				geometry.acquisition_slice_thickness_mm, geometry.frame_of_reference,
+				geometry.coordinate_convention, geometry.provenance,
+			))
+		elif isinstance(geometry, SliceStackGeometry):
+			if geometry.shape_zyx[0] == 0:
+				return
+			translation = np.asarray((x, y, z), dtype=np.float64) - geometry.origins_xyz[0]
+			self.replace_geometry(SliceStackGeometry(
+				geometry.shape_zyx, geometry.origins_xyz + translation,
+				geometry.step_x_xyz, geometry.step_y_xyz,
+				geometry.acquisition_slice_thickness_mm, geometry.frame_of_reference,
+				geometry.coordinate_convention, geometry.provenance,
+			))
+		else:
+			raise GeometryError(f"position edit requires known geometry ({self._geometry_status.value})")
 
 	# def export(self, dir="v:/test/", file_base="image_", ext=".png"):
 	# 	from PIL import Image

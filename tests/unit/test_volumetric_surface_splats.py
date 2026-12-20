@@ -51,11 +51,15 @@ def _volume(data):
 	volume.metadata = []
 	for z in range(data.shape[0]):
 		meta = SliceMetadata()
-		meta.image_position_patient = [float(z * 2), 3.0, float(z * 5)]
-		meta.axis_x = [0.0, 1.0, 0.0]
-		meta.axis_y = [-1.0, 0.0, 0.0]
-		meta.pixel_spacing = [0.5, 2.0]
+		meta.image_position_patient = [0.0, 0.0, float(z * 2)]
+		meta.axis_x = [1.0, 0.0, 0.0]
+		meta.axis_y = [0.0, 1.0, 0.0]
+		meta.axis_z = [0.0, 0.0, 1.0]
+		meta.pixel_spacing = [1.0, 1.0]
+		meta.voxel_spacing = [1.0, 1.0, 2.0]
+		meta.geometry_declared = True
 		volume.metadata.append(meta)
+	volume.finalize_geometry()
 	volume.m_minSlice, volume.m_maxSlice = 0, data.shape[0] - 1
 	volume.m_minRow, volume.m_maxRow = 0, data.shape[1] - 1
 	volume.m_minColumn, volume.m_maxColumn = 0, data.shape[2] - 1

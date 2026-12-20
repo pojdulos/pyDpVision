@@ -258,5 +258,3 @@ def test_unprojection_permits_finite_depth_extrapolation(depth_mode, depth):
 	assert result.valid
 	assert result.depth == pytest.approx(expected_ndc)
 	assert not result.inside_clip
-
-

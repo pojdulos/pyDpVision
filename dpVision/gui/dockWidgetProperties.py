@@ -10,6 +10,7 @@ from PyQt5.QtWidgets import QDockWidget, QSizePolicy, QScrollArea, QVBoxLayout, 
 from PyQt5 import uic
 
 from .propVolumetric import PropVolumetric
+from .propBinaryVolume import PropBinaryVolume
 from .propMotion import PropMotion
 from .propWidget import PropWidget
 from .propViewer import PropViewer
@@ -66,6 +67,7 @@ class DockWidgetProperties(QDockWidget):
 				'Image': PropImage,
 				'Motion': PropMotion,
 				'Volumetric': PropVolumetric,
+				'BinaryVolume': PropBinaryVolume,
 				# 'VirtualXRay' is injected here by the virtRTG plugin at runtime.
 				'default': PropBaseObject,
 			},

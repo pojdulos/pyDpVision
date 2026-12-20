@@ -8,6 +8,7 @@ from PyQt5.QtCore import QCoreApplication
 from PyQt5 import sip
 
 from dpVision import AP, Volumetric, Transform
+from dpVision.volumeGeometry import SliceStackGeometry
 from dpVision.gui.propVolumetric import PropVolumetric
 from dpVision.gui.dialogVolumetricPreview import DialogVolumetricPreview, SliceViewLabel
 
@@ -36,7 +37,12 @@ def test_extract_preserves_values_geometry_and_independence(list_backed):
 	if list_backed:
 		volume.m_volume = list(volume.m_volume)
 	# Preserve an irregular per-slice position as well as orientation and spacing.
-	volume.metadata[3].image_position_patient[2] += 0.25
+	geometry = volume.volume_geometry
+	origins = np.stack([geometry.slice_geometry(i).origin_xyz for i in range(volume.shape[0])])
+	origins[3, 2] += 0.25
+	volume.replace_geometry(SliceStackGeometry(
+		volume.shape, origins, geometry.matrix_xyz[:, 0], geometry.matrix_xyz[:, 1],
+		geometry.acquisition_slice_thickness_mm))
 	volume.set_voi_bounds(((2, 105), (1, 4), (2, 3)))
 	crop = volume.extract_voi()
 	assert crop.shape == (2, 4, 104)
@@ -48,7 +54,8 @@ def test_extract_preserves_values_geometry_and_independence(list_backed):
 	assert crop.get_voi_bounds() == ((0, 103), (0, 3), (0, 1))
 	assert crop.requires_derived_dicom_export()
 	crop.m_volume[0, 0, 0] = -1
-	crop.metadata[0].axis_x[0] = 99
+	with pytest.raises(TypeError):
+		crop.metadata[0].axis_x[0] = 99
 	assert volume.m_volume[2][1, 2] != -1
 	assert volume.metadata[2].axis_x[0] == 0
 

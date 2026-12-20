@@ -8,7 +8,7 @@ from .. import (
     Parser,
     AnnotationElipsoide, AnnotationPath, AnnotationPlane, AnnotationPoint, AnnotationSphere, AnnotationTriangle,
     BaseObject, DHJoint, Image, Object, Transform, Motion,
-    Mesh, PointCloud, Volumetric,
+    BinaryVolume, Mesh, PointCloud, Volumetric,
 )
 
 import os
@@ -22,6 +22,7 @@ from PyQt5.QtCore import *
 from PyQt5.QtWidgets import *
 import re
 import numpy as np
+from pathlib import Path
 
 
 _ATMDL_NUMBER = re.compile(
@@ -1715,6 +1716,87 @@ def _atmdl_write_shell(writer_cls, stream, obj, indent, context):
 	return True
 
 
+def _atmdl_write_binary_volume(writer_cls, stream, obj, indent, context):
+	"""Store packed data in a content-addressed DPV companion archive."""
+	from ..fingerprint import fingerprint_value
+	from .parserDPV import ParserDPV
+
+	def companion_fingerprint(volume):
+		# This explicit projection matches the state ParserDPV persists for this
+		# node. Generic content fingerprints intentionally omit checked state.
+		return fingerprint_value({
+			"type": "BinaryVolume-companion-v1",
+			"shape_zyx": volume.shape_zyx,
+			"origin_xyz": volume.origin_xyz,
+			"spacing_xyz": volume.spacing_xyz,
+			"basis_xyz": volume.basis_xyz,
+			"packed": volume._packed,
+			"label": volume.label,
+			"description": volume.description,
+			"checked": volume.checked,
+			"show_self": volume.m_showSelf,
+			"show_kids": volume.m_showKids,
+			"show_bounds": volume.m_showBB,
+			"locked": volume.locked,
+			"keywords": tuple(sorted(str(item) for item in getattr(volume, "keywords", ()))),
+			"surface_display_enabled": volume.surface_display_enabled,
+			"surface_lighting_enabled": volume.surface_lighting_enabled,
+			"surface_color": volume.surface_color,
+			"surface_scale": volume.surface_scale,
+			"surface_budget_mib": volume.surface_budget_mib,
+		})
+
+	# The companion contains the BinaryVolume node, not its ATMDL descendants.
+	# Name and validate it from exactly that persisted subtree projection.
+	asset_object = obj.deep_copy() if obj.children() else obj
+	result = companion_fingerprint(asset_object)
+	if not result.supported:
+		writer_cls._diagnose(obj, "content fingerprint is unavailable for companion naming")
+		return False
+	base_dir = Path(context['base_dir'])
+	asset_dir = base_dir / (Path(context['path']).stem + ".assets")
+	asset_dir.mkdir(parents=True, exist_ok=True)
+	filename = f"binary-volume-{result.digest}.dpvision"
+	asset_path = asset_dir / filename
+	if asset_path.exists():
+		existing = ParserDPV.load(asset_path)
+		if (not isinstance(existing, BinaryVolume)
+				or companion_fingerprint(existing).digest != result.digest):
+			writer_cls._diagnose(obj, f"existing companion asset conflicts: {asset_path}")
+			return False
+	else:
+		try:
+			fd = os.open(asset_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+			os.close(fd)
+			if not ParserDPV.save(asset_object, asset_path):
+				asset_path.unlink(missing_ok=True)
+				writer_cls._diagnose(obj, f"could not save companion archive: {asset_path}")
+				return False
+		except Exception as exc:
+			try:
+				asset_path.unlink(missing_ok=True)
+			except OSError:
+				pass
+			writer_cls._diagnose(obj, f"could not create companion archive: {exc}")
+			return False
+	asset_value = os.path.relpath(asset_path, base_dir) if context.get('use_relative_paths', True) else str(asset_path)
+	previous_resolver = context.get('shell_path_resolver')
+	def resolve_binary_volume(target, resolver_context):
+		if target is obj:
+			return asset_value
+		if previous_resolver is not None:
+			return previous_resolver(target, resolver_context)
+		return _default_shell_resolver(target, resolver_context)
+	context['shell_path_resolver'] = resolve_binary_volume
+	try:
+		return _atmdl_write_shell(writer_cls, stream, obj, indent, context)
+	finally:
+		if previous_resolver is None:
+			context.pop('shell_path_resolver', None)
+		else:
+			context['shell_path_resolver'] = previous_resolver
+
+
 def _atmdl_write_object(writer_cls, stream, obj, indent, context):
 	"""Zapisuje ogolny kontener sceny jako pusty shell bez referencji do pliku."""
 	ind = writer_cls._ind(indent)
@@ -1873,6 +1955,10 @@ WriterATMDL.register_writer(
 WriterATMDL.register_writer(
 	lambda obj: isinstance(obj, (PointCloud, Volumetric, Image)),
 	_atmdl_write_shell,
+)
+WriterATMDL.register_writer(
+	lambda obj: isinstance(obj, BinaryVolume),
+	_atmdl_write_binary_volume,
 )
 WriterATMDL.register_writer(
 	lambda obj: type(obj) is Object,

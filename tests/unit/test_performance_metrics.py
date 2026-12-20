@@ -95,5 +95,3 @@ def test_export_preserves_collected_results_after_toggle(tmp_path):
         assert performance.metric_snapshot()["counts_full_session"]["export.probe"] == 3
     finally:
         performance.reset_metrics()
-
-

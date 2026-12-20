@@ -79,7 +79,7 @@ load a conventional triangle mesh. Those readers may triangulate quads and
 therefore lose authoritative polygon mode, polygon face records, and any
 attribute association that OBJ/MTL cannot represent. Retaining the legacy
 representation increases archive size and save/load work; the exact overhead
-depends on compression and the OBJ/MTL representation.
+depends on compression and the OBJ/MTL representation. The overhead is workload-dependent.
 
 The public [`ParserDPV.cpp`](https://github.com/pojdulos/dpVision/blob/dpworks/src/core/ParserDPV.cpp),
 [`ParserDPV_load.cpp`](https://github.com/pojdulos/dpVision/blob/dpworks/src/core/ParserDPV_load.cpp),

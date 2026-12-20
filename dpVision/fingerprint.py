@@ -27,7 +27,7 @@ import numpy as np
 # Version 3 adds deterministic encoding for pydicom datasets retained by volumes.
 # Version 4 makes generic DICOM dataset encoding complete and narrows exclusions
 # to the Volumetric external-content projection.
-FINGERPRINT_ENCODING_VERSION = "object-content-v4"
+FINGERPRINT_ENCODING_VERSION = "object-content-v5"
 _CHUNK_BYTES = 1024 * 1024
 
 
@@ -284,6 +284,21 @@ def _encode(value, digest, active: set[int], path: str,
             raise FingerprintUnsupported(f"{path}: enum value needs an explicit adapter")
         _frame(digest, b"enum-type", _type_name(typ))
         _encode(value.value, digest, active, path + ".value", dicom_exclusions)
+    elif typ.__module__ == "dpVision.volumeGeometry" and typ.__name__ in (
+            "RegularGridGeometry", "SliceStackGeometry"):
+        # These immutable values intentionally override __getattribute__ to
+        # expose bytes-backed read-only arrays, so encode their public contract
+        # through a reviewed field list rather than generic object inspection.
+        names = (("shape_zyx", "origin_xyz", "matrix_xyz", "acquisition_slice_thickness_mm",
+                  "frame_of_reference", "coordinate_convention", "provenance")
+                 if typ.__name__ == "RegularGridGeometry" else
+                 ("shape_zyx", "origins_xyz", "step_x_xyz", "step_y_xyz",
+                  "acquisition_slice_thickness_mm", "frame_of_reference",
+                  "coordinate_convention", "provenance"))
+        _frame(digest, b"volume-geometry-type", _type_name(typ))
+        for name in names:
+            _frame(digest, b"volume-geometry-field", name.encode("ascii"))
+            _encode(getattr(value, name), digest, active, path + "." + name, dicom_exclusions)
     elif isinstance(value, np.generic):
         if typ is not value.dtype.type or not _dtype_supported(value.dtype):
             raise FingerprintUnsupported(f"{path}: unsupported NumPy scalar representation")

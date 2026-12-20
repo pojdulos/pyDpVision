@@ -21,6 +21,7 @@ from .propAnnotationElipsoide import PropAnnotationElipsoide
 from .propAnnotationPoint import PropAnnotationPoint
 from .propAnnotationSphere import PropAnnotationSphere
 from .propBaseObject import PropBaseObject
+from .propBinaryVolume import PropBinaryVolume
 from .propImage import PropImage
 from .propMesh import PropMesh
 from .propMotion import PropMotion
@@ -41,6 +42,6 @@ __all__ = [
 			"MainWindow",
 			"MdiChild",
 			"ProgressIndicator",
-			"PropAnnotation", "PropAnnotationElipsoide", "PropAnnotationPoint", "PropAnnotationSphere", "PropBaseObject",
+			"PropAnnotation", "PropAnnotationElipsoide", "PropAnnotationPoint", "PropAnnotationSphere", "PropBaseObject", "PropBinaryVolume",
 			"PropMesh", "PropMotion", "PropPointCloud", "PropTransform", "PropViewer", "PropVolumetric", "PropWidget",
 		]
